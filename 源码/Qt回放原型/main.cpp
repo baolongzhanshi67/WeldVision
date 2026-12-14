@@ -1,0 +1,491 @@
+#include "replay_data.h"
+#include "scan_window.h"
+#include "live_panel.h"
+
+#include <QtWidgets>
+#include <QFutureWatcher>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QtConcurrentRun>
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+struct ReplayOutcome
+{
+    QJsonObject result;
+    QString error;
+};
+
+namespace {
+
+bool hasPixelPoint(const QJsonObject &row)
+{
+    return row["u"].isDouble() && row["v"].isDouble();
+}
+
+QString recordedStatus(const QJsonObject &row)
+{
+    const auto reason = row["reason"].toString();
+    static const QHash<QString, QString> labels{
+        {"joint", "有效折点"},
+        {"manual_end", "人工标记终点"},
+        {"start_confirmed", "起点候选已确认"},
+        {"outside_rough_search", "候选超出粗定位范围或无法换算"},
+        {"invalid_laser_intersection", "光平面求交失败"},
+        {"insufficient_stripe_rows", "可用条纹行数不足"},
+        {"junction_local_support_missing", "折点附近条纹支持不足"},
+        {"no_supported_two_branch_joint", "未找到符合条件的两段条纹"},
+    };
+    return labels.value(reason, reason);
+}
+
+}  // namespace
+
+class ReplayWindow : public QWidget
+{
+public:
+    ReplayWindow()
+    {
+        setWindowTitle("焊缝精定位 · 离线回放");
+        resize(1150, 740);
+        layout = new QVBoxLayout(this);
+        layout->setContentsMargins(22, 18, 22, 16);
+        layout->setSpacing(11);
+        auto title = new QLabel("焊缝识别回放");
+        title->setObjectName("title");
+        layout->addWidget(title);
+
+        auto sources = new QHBoxLayout;
+        folderField.setReadOnly(true);
+        folderField.setPlaceholderText("选择包含逐帧识别结果或原图的实验目录");
+        openButton.setText("打开采集目录");
+        demoButton.setText("加载旧扫描示例");
+        demoButton.setObjectName("demoButton");
+        demoButton.setVisible(QFileInfo::exists(QDir(sampleRecordingFolder()).filePath("frames.csv")));
+        sources->addWidget(&folderField, 1);
+        sources->addWidget(&openButton);
+        sources->addWidget(&demoButton);
+        layout->addLayout(sources);
+
+        auto controls = new QGridLayout(&startControls);
+        addControl(controls, 0, "起始帧", first);
+        addControl(controls, 1, "结束帧", last);
+        addControl(controls, 2, "拟合起始行 (px)", roiTop);
+        addControl(controls, 3, "拟合结束行 (px)", roiBottom);
+        addControl(controls, 4, "下半条纹方向", direction);
+        for (auto field : {&roiTop, &roiBottom})
+            field->setRange(0, 65535);
+        roiTop.setValue(950);
+        roiBottom.setValue(1450);
+        direction.addItem("向右倾斜", 1);
+        direction.addItem("向左倾斜", -1);
+        runButton.setText("运行 5 秒窗口回放");
+        runButton.setObjectName("runButton");
+        runButton.setEnabled(false);
+        controls->addWidget(&runButton, 1, 5);
+        layout->addWidget(&startControls);
+
+        auto *transportLayout = new QHBoxLayout(&transport);
+        transportLayout->setContentsMargins(0, 0, 0, 0);
+        play.setText("播放");
+        play.setObjectName("playRecording");
+        nextMiss.setText("下一处漏检");
+        nextMiss.setObjectName("nextMiss");
+        transportLayout->addWidget(&play);
+        transportLayout->addWidget(&nextMiss);
+        transportLayout->addStretch();
+        transport.hide();
+        layout->addWidget(&transport);
+        playbackTimer.setSingleShot(true);
+        playbackTimer.setTimerType(Qt::PreciseTimer);
+
+        status.setObjectName("status");
+        status.setText("打开实验目录，回看已保存的逐帧结果或原图。");
+        status.setWordWrap(true);
+        status.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(&status);
+        table.setColumnCount(4);
+        table.setHorizontalHeaderLabels({"帧序号", "相机帧号", "相对时间 (s)", "结果"});
+        table.verticalHeader()->hide();
+        table.horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        table.horizontalHeader()->setStretchLastSection(true);
+        table.setSelectionBehavior(QAbstractItemView::SelectRows);
+        table.setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table.setAlternatingRowColors(true);
+
+        auto panel = new QWidget;
+        auto previewLayout = new QVBoxLayout(panel);
+        previewLayout->setContentsMargins(0, 0, 0, 0);
+        preview.setMinimumSize(355, 225);
+        previewLayout->addWidget(&preview, 1);
+        caption.setWordWrap(true);
+        caption.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        previewLayout->addWidget(&caption);
+        auto split = new QSplitter;
+        split->setChildrenCollapsible(false);
+        split->addWidget(&table);
+        split->addWidget(panel);
+        split->setStretchFactor(1, 1);
+        split->setSizes({405, 695});
+        layout->addWidget(split, 1);
+        setStyleSheet(R"(
+            QWidget { font: 14px "Microsoft YaHei UI"; color: #20313d; }
+            ReplayWindow, QWidget { background-color: #f4f7fa; }
+            QLabel#title { font-size: 26px; font-weight: bold; color: #17313d; }
+            QLabel#status { background: #e7eef4; border-radius: 5px; padding: 10px; }
+            QPushButton, QLineEdit, QSpinBox, QComboBox { min-height: 28px; padding: 2px 7px; }
+            QPushButton#runButton { background: #12665d; color: white; border-radius: 4px; padding: 4px 14px; }
+            QPushButton#runButton:disabled { background: #c4d3d2; color: #344c4b; }
+            QTableWidget { background: white; alternate-background-color: #eef4f8; }
+            QTableWidget::item:selected { color: white; background: #28786e; }
+        )");
+
+        connect(&openButton, &QPushButton::clicked, this, [this] {
+            const QString base = activeFolder.isEmpty() ? defaultExperimentFolder() : activeFolder;
+            auto folder = QFileDialog::getExistingDirectory(this, "选择实验目录", base);
+            if (!folder.isEmpty())
+                loadFolder(folder, false);
+        });
+        connect(&demoButton, &QPushButton::clicked, this, [this] { loadFolder(sampleRecordingFolder(), true); });
+        connect(&runButton, &QPushButton::clicked, this, [this] { runReplay(); });
+        connect(&table, &QTableWidget::itemSelectionChanged, this, [this] { updatePreview(); });
+        connect(&play, &QPushButton::clicked, this, [this] {
+            if (playing) {
+                stopPlayback();
+                return;
+            }
+            if (table.currentRow() >= table.rowCount() - 1)
+                table.selectRow(0);
+            playing = true;
+            play.setText("暂停");
+            queueNextFrame();
+        });
+        connect(&playbackTimer, &QTimer::timeout, this, [this] {
+            const int next = table.currentRow() + 1;
+            if (next < table.rowCount())
+                table.selectRow(next);
+            else
+                stopPlayback();
+        });
+        connect(&nextMiss, &QPushButton::clicked, this, [this] {
+            stopPlayback();
+            const int next = nextMissRow();
+            if (next >= 0)
+                table.selectRow(next);
+        });
+        connect(&replayWatcher, &QFutureWatcher<ReplayOutcome>::finished, this, [this] {
+            const auto outcome = replayWatcher.result();
+            if (outcome.error.isEmpty())
+                showResult(outcome.result);
+            else
+                status.setText(outcome.error);
+            setBusy(false);
+        });
+    }
+
+    void openRecording(const QString &folder)
+    {
+        if (!replayWatcher.isRunning())
+            loadFolder(folder, false);
+    }
+
+private:
+    void addControl(QGridLayout *grid, int column, const QString &label, QWidget &field)
+    {
+        grid->addWidget(new QLabel(label), 0, column);
+        grid->addWidget(&field, 1, column);
+    }
+
+    void setBusy(bool busy)
+    {
+        openButton.setEnabled(!busy);
+        demoButton.setEnabled(!busy);
+        runButton.setEnabled(!busy && !recordedResults && !paths.isEmpty());
+        for (auto field : {&first, &last, &roiTop, &roiBottom})
+            field->setEnabled(!busy);
+        direction.setEnabled(!busy);
+    }
+
+    void loadFolder(const QString &folder, bool demo)
+    {
+        stopPlayback();
+        try {
+            const QString analysisPath = demo ? QString() : recordedAnalysisPath(folder);
+            const bool showRecordedResults = !analysisPath.isEmpty();
+            auto analysisRows = showRecordedResults ? loadRecordedAnalysis(analysisPath) : QJsonArray();
+            std::vector<RecordedFrame> sourceFrames;
+            QString manifestError;
+            if (!showRecordedResults || QDir(folder).exists("frames.csv")) {
+                try {
+                    sourceFrames = loadRecordedFrames(folder);
+                } catch (const std::exception &error) {
+                    if (!showRecordedResults)
+                        throw;
+                    manifestError = QString::fromUtf8(error.what());
+                }
+            }
+
+            activeFolder = folder;
+            frames = std::move(sourceFrames);
+            recordedResults = showRecordedResults;
+            startControls.setVisible(!recordedResults);
+            transport.setVisible(recordedResults);
+            preview.showRegions({});
+            preview.setEmptyMessage(recordedResults ? "本帧原图不可用" : "等待读取原图");
+            folderField.setText(QDir::toNativeSeparators(activeFolder));
+            if (recordedResults)
+                showRecordedResultsTable(std::move(analysisRows), manifestError);
+            else
+                showManifest(demo);
+        } catch (const std::exception &error) {
+            status.setText(QString::fromUtf8(error.what()));
+        }
+        setBusy(false);
+    }
+
+    void showRecordedResultsTable(QJsonArray rows, const QString &manifestError)
+    {
+        paths.clear();
+        QHash<int, const RecordedFrame *> imageFrames;
+        for (const auto &frame : frames)
+            imageFrames.insert(frame.number, &frame);
+        int found = 0;
+        missedStarts.clear();
+        bool previousFound = true;
+        for (int index = 0; index < rows.size(); ++index) {
+            const auto row = rows[index].toObject();
+            const bool hasPoint = hasPixelPoint(row);
+            if (!hasPoint && previousFound)
+                missedStarts.push_back(index);
+            previousFound = hasPoint;
+            found += hasPoint;
+            const auto *imageFrame = imageFrames.value(row["pair"].toInt());
+            if (imageFrame && imageFrame->deviceId == row["device_id"].toInteger())
+                paths.insert(imageFrame->number, imageFrame->imagePath);
+        }
+        const QRect region = recordedAnalysisRegion(activeFolder);
+        preview.showRegions({region, QRect()});
+        tableResults = std::move(rows);
+        const int missed = tableResults.size() - found;
+        QString summary = QString("共 %1 帧，检出 %2 帧，漏检 %3 帧。")
+                              .arg(tableResults.size()).arg(found).arg(missed);
+        if (!manifestError.isEmpty())
+            summary += " 原图索引读取失败。" + manifestError;
+        else if (paths.isEmpty())
+            summary += " 这组未保存原图，可查看逐帧结果。";
+        status.setText(summary);
+        play.setEnabled(tableResults.size() > 1);
+        showTable(-1, -1, true);
+    }
+
+    void runReplay()
+    {
+        if (!paths.contains(first.value()) || !paths.contains(last.value()) ||
+            first.value() > last.value() || roiTop.value() >= roiBottom.value()) {
+            status.setText("请检查起止帧与拟合行范围。");
+            return;
+        }
+        const int begin = first.value();
+        const int end = last.value();
+        const weld::FitOptions options{roiTop.value(), roiBottom.value(), direction.currentData().toInt()};
+        setBusy(true);
+        status.setText("正在读取原图并拟合条纹…");
+        replayWatcher.setFuture(QtConcurrent::run([recording = frames, begin, end, options]() -> ReplayOutcome {
+            try {
+                return {replayFrames(recording, begin, end, options), {}};
+            } catch (const std::exception &error) {
+                return {{}, QString::fromUtf8(error.what())};
+            }
+        }));
+    }
+
+    void showManifest(bool demo)
+    {
+        paths.clear();
+        tableResults = {};
+        const double origin = frames.front().elapsedSeconds;
+        for (const auto &frame : frames) {
+            paths.insert(frame.number, frame.imagePath);
+            tableResults.append(QJsonObject{{"pair", frame.number}, {"device_id", frame.deviceId},
+                                {"arrival_s", frame.elapsedSeconds - origin}});
+        }
+        const int begin = frames.front().number;
+        const int end = frames.back().number;
+        first.setRange(begin, end);
+        last.setRange(begin, end);
+        demo = demo && paths.contains(26) && paths.contains(50);
+        first.setValue(demo ? 26 : begin);
+        last.setValue(demo ? 50 : end);
+        if (demo) {
+            roiTop.setValue(950);
+            roiBottom.setValue(1450);
+            direction.setCurrentIndex(0);
+        }
+        status.setText(QString("已加载 %1 帧。请根据原图确认拟合行范围和条纹方向。").arg(frames.size()));
+        showTable(first.value(), -1, false);
+    }
+
+    void showResult(const QJsonObject &result)
+    {
+        const int candidate = result["candidate_frame"].toInt(-1);
+        const int confirmation = result["confirmation_frame"].toInt(-1);
+        tableResults = result["frames"].toArray();
+        QString summary;
+        if (candidate >= 0) {
+            summary = QString("起点候选第 %1 帧，确认第 %2 帧。像素 (%3, %4)，离线估算 %5 s。")
+                          .arg(candidate).arg(confirmation)
+                          .arg(result["candidate_u_px"].toDouble(), 0, 'f', 1)
+                          .arg(result["candidate_v_px"].toDouble(), 0, 'f', 1)
+                          .arg(result["modeled_result_s"].toDouble(), 0, 'f', 2);
+        } else {
+            const QHash<QString, QString> messages = {
+                {"insufficient_initial_baseline", "起点前的稳定参照不足"},
+                {"no_observed_transition", "窗口内未发现起点变化"},
+                {"transition_not_confirmed_before_deadline", "发现变化，窗口内未确认"},
+                {"processing_crosses_deadline", "按录制时间回放时，处理超出窗口"},
+            };
+            summary = messages.value(result["status"].toString(), "起点未确认") + "。";
+        }
+        status.setText(summary + QString("分析 %1 帧，读图与拟合中位耗时 %2 ms/帧。")
+                       .arg(tableResults.size()).arg(result["median_fit_ms"].toDouble(), 0, 'f', 0));
+        showTable(candidate, confirmation, true);
+    }
+
+    void showTable(int selected, int confirmation, bool analyzed)
+    {
+        table.blockSignals(true);
+        table.clearContents();
+        table.setRowCount(tableResults.size());
+        int selectedRow = 0;
+        for (int index = 0; index < tableResults.size(); ++index) {
+            const auto row = tableResults[index].toObject();
+            const int number = row["pair"].toInt();
+            if (number == selected)
+                selectedRow = index;
+            QString state;
+            if (recordedResults)
+                state = recordedStatus(row);
+            else if (analyzed) {
+                if (number == selected)
+                    state = "起点候选";
+                else if (number == confirmation)
+                    state = "确认帧";
+                else
+                    state = row["u"].isDouble() ? "拟合成功" : "未检出折点";
+            }
+            const QStringList fields = {QString::number(number), QString::number(row["device_id"].toInteger()),
+                                        QString::number(row["arrival_s"].toDouble(), 'f', 3), state};
+            for (int col = 0; col < fields.size(); ++col) {
+                auto *item = new QTableWidgetItem(fields[col]);
+                if (recordedResults && !hasPixelPoint(row))
+                    item->setForeground(QColor("#a52723"));
+                if (recordedResults && col == 3)
+                    item->setToolTip(row["reason"].toString());
+                table.setItem(index, col, item);
+            }
+        }
+        table.selectRow(selectedRow);
+        table.blockSignals(false);
+        updatePreview();
+    }
+
+    void updatePreview()
+    {
+        if (table.currentRow() < 0 || table.currentRow() >= tableResults.size())
+            return;
+        const auto row = tableResults[table.currentRow()].toObject();
+        const int number = row["pair"].toInt();
+        const QString file = paths.value(number);
+        const bool hasPoint = hasPixelPoint(row);
+        preview.showFrame(file, {row["u"].toDouble(), row["v"].toDouble()}, hasPoint);
+        if (recordedResults) {
+            const QString detail = hasPoint
+                ? QString("折点 (%1, %2) px").arg(row["u"].toDouble(), 0, 'f', 1).arg(row["v"].toDouble(), 0, 'f', 1)
+                : recordedStatus(row);
+            const QString image = preview.currentImage().isNull() ? "本帧原图不可用" : QFileInfo(file).fileName();
+            caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
+            nextMiss.setEnabled(nextMissRow() >= 0);
+            queueNextFrame();
+        } else {
+            caption.setText(QString("第 %1 帧  ·  %2").arg(number).arg(QFileInfo(file).fileName()));
+        }
+    }
+
+    int nextMissRow() const
+    {
+        const auto next = std::upper_bound(missedStarts.begin(), missedStarts.end(), table.currentRow());
+        return next == missedStarts.end() ? -1 : *next;
+    }
+
+    void stopPlayback()
+    {
+        playbackTimer.stop();
+        playing = false;
+        play.setText("播放");
+    }
+
+    void queueNextFrame()
+    {
+        if (!playing)
+            return;
+        const int index = table.currentRow();
+        if (index < 0 || index + 1 >= tableResults.size()) {
+            stopPlayback();
+            return;
+        }
+        const double delta = tableResults[index + 1].toObject()["arrival_s"].toDouble() -
+                             tableResults[index].toObject()["arrival_s"].toDouble();
+        playbackTimer.start(qRound(std::clamp(1000 * delta, 1.0, double(std::numeric_limits<int>::max()))));
+    }
+
+    QVBoxLayout *layout;
+    QLineEdit folderField;
+    QWidget startControls, transport;
+    QPushButton openButton, demoButton, runButton, play, nextMiss;
+    QTimer playbackTimer;
+    QSpinBox first, last, roiTop, roiBottom;
+    QComboBox direction;
+    QLabel status, caption;
+    QTableWidget table;
+    ImagePreview preview;
+    QFutureWatcher<ReplayOutcome> replayWatcher;
+    std::vector<RecordedFrame> frames;
+    QJsonArray tableResults;
+    QHash<int, QString> paths;
+    std::vector<int> missedStarts;
+    QString activeFolder;
+    bool recordedResults = false;
+    bool playing = false;
+};
+
+int main(int argc, char **argv)
+{
+    QApplication app(argc, argv);
+    QPointer<ReplayWindow> replay;
+    const auto openReplay = [&replay] {
+        if (!replay) {
+            replay = new ReplayWindow;
+            replay->setAttribute(Qt::WA_DeleteOnClose);
+        }
+        replay->show();
+        replay->raise();
+        replay->activateWindow();
+    };
+    QTabWidget workbench;
+    workbench.setWindowTitle("焊缝线扫精定位 · 实验工作台");
+    workbench.resize(1240, 825);
+    LivePanel livePanel([&](const QString &folder) {
+        openReplay();
+        replay->openRecording(folder);
+    });
+    ScanWindow scanWindow(openReplay);
+    workbench.addTab(&livePanel, "实机实验");
+    workbench.addTab(&scanWindow, "双侧流程仿真");
+    auto *replayButton = new QPushButton("打开回放");
+    QObject::connect(replayButton, &QPushButton::clicked, &workbench, openReplay);
+    workbench.setCornerWidget(replayButton);
+    workbench.show();
+    return app.exec();
+}

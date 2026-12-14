@@ -1,0 +1,442 @@
+#include "weld_start.h"
+
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace weld {
+namespace {
+
+constexpr int stableFrameCount = 3;
+constexpr double timeTolerance = 1e-9;
+constexpr double stablePixels = 3;
+
+double roundPixels(double value)
+{
+    return std::round(value * 1000) / 1000;
+}
+
+double median(std::vector<double> values)
+{
+    auto middle = values.begin() + values.size() / 2;
+    std::nth_element(values.begin(), middle, values.end());
+    if (values.size() % 2 != 0)
+        return *middle;
+    return (*middle + *std::max_element(values.begin(), middle)) / 2;
+}
+
+std::vector<PixelPoint> stripeProfile(const cv::Mat &gray, const FitOptions &options)
+{
+    cv::Mat blurred;
+    cv::GaussianBlur(gray, blurred, {3, 3}, 0);
+    std::vector<PixelPoint> points;
+    for (int y = options.firstRow; y < options.endRow; ++y) {
+        const auto *row = blurred.ptr<unsigned char>(y);
+        const auto *maximum = std::max_element(row, row + gray.cols);
+        const int x = static_cast<int>(maximum - row);
+        if (*maximum < options.minPeak || x < 4 || x >= gray.cols - 4)
+            continue;
+        const double threshold = std::max(6.0, *maximum * 0.30);
+        int left = x;
+        int right = x + 1;
+        while (left > 0 && row[left - 1] >= threshold)
+            --left;
+        while (right < gray.cols && row[right] >= threshold)
+            ++right;
+        if (right - left > 50 || right - left < 2 || left <= 1 || right >= gray.cols - 1)
+            continue;
+        double weightedX = 0;
+        double weightSum = 0;
+        for (int column = left; column < right; ++column) {
+            const int intensity = std::max(0, row[column] - 3);
+            const int weight = intensity * intensity;
+            weightedX += weight * column;
+            weightSum += weight;
+        }
+        if (weightSum > 0)
+            points.push_back({weightedX / weightSum, static_cast<double>(y)});
+    }
+    return points;
+}
+
+struct Line
+{
+    double slope;
+    double intercept;
+    double rmse = 0;
+    double coverage = 0;
+
+    double residual(const PixelPoint &point) const
+    {
+        return point.u - (slope * point.v + intercept);
+    }
+};
+
+using PointIterator = std::vector<PixelPoint>::const_iterator;
+
+Line leastSquares(PointIterator first, const std::vector<int> &indices)
+{
+    // The degree-one fit uses v as the predictor and u as the measured value.
+    double meanV = 0;
+    double meanU = 0;
+    for (int index : indices) {
+        meanV += first[index].v;
+        meanU += first[index].u;
+    }
+    meanV /= indices.size();
+    meanU /= indices.size();
+    double variance = 0;
+    double covariance = 0;
+    for (int index : indices) {
+        const auto &point = first[index];
+        const double dv = point.v - meanV;
+        variance += dv * dv;
+        covariance += dv * (point.u - meanU);
+    }
+    const double slope = covariance / variance;
+    return {slope, meanU - slope * meanV};
+}
+
+std::optional<Line> fitLine(PointIterator first, PointIterator last)
+{
+    const int count = static_cast<int>(last - first);
+    if (count < 45 || (last - 1)->v - first->v < 60)
+        return std::nullopt;
+    std::vector<int> inliers;
+    inliers.reserve(count);
+    for (int i = 0; i < count; ++i)
+        inliers.push_back(i);
+
+    std::vector<double> residuals;
+    residuals.reserve(count);
+    std::vector<int> next;
+    next.reserve(count);
+    for (int iteration = 0; iteration < 4; ++iteration) {
+        if (inliers.size() < 35)
+            return std::nullopt;
+        const Line line = leastSquares(first, inliers);
+        residuals.clear();
+        for (int index : inliers)
+            residuals.push_back(line.residual(first[index]));
+        const double center = median(residuals);
+        for (double &residual : residuals)
+            residual = std::abs(residual - center);
+        const double limit = std::max(1.5, 3.5 * 1.4826 * median(residuals));
+
+        next.clear();
+        for (int i = 0; i < count; ++i) {
+            if (std::abs(line.residual(first[i])) < limit)
+                next.push_back(i);
+        }
+        if (inliers == next)
+            break;
+        inliers.swap(next);
+    }
+
+    if (inliers.size() < 45 || first[inliers.back()].v - first[inliers.front()].v < 60)
+        return std::nullopt;
+    Line line = leastSquares(first, inliers);
+    double squaredError = 0;
+    for (int index : inliers) {
+        const double residual = line.residual(first[index]);
+        squaredError += residual * residual;
+    }
+    line.rmse = std::sqrt(squaredError / inliers.size());
+    line.coverage = static_cast<double>(inliers.size()) / count;
+    return line;
+}
+
+int localSupport(const std::vector<PixelPoint> &points, const Line &line, double low, double high)
+{
+    return static_cast<int>(std::count_if(points.begin(), points.end(), [&](const PixelPoint &point) {
+        return point.v >= low && point.v <= high && std::abs(line.residual(point)) <= 3;
+    }));
+}
+
+double meanAt(const unsigned char *row, int x)
+{
+    return (row[x - 1] + row[x] + row[x + 1]) / 3.0;
+}
+
+JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFit result)
+{
+    constexpr int upperSpan = 85;
+    constexpr int firstSample = 24;
+    constexpr int lastSample = 116;
+    constexpr int sampleStep = 4;
+    if (roi.rows <= upperSpan + lastSample)
+        return result;
+
+    cv::Mat blurred;
+    cv::GaussianBlur(roi, blurred, {3, 3}, 0);
+    std::vector<PixelPoint> brightCore;
+    brightCore.reserve(roi.rows);
+    for (int y = 0; y < roi.rows; ++y) {
+        const auto *row = blurred.ptr<unsigned char>(y);
+        const auto *peak = std::max_element(row, row + roi.cols);
+        if (*peak < options.minPeak)
+            continue;
+        // Use the bright core so the center of a saturated stripe includes its entire plateau.
+        const double cutoff = std::max(options.minPeak, 0.88 * *peak);
+        int left = static_cast<int>(peak - row);
+        int right = left;
+        while (left > 0 && row[left - 1] >= cutoff)
+            --left;
+        while (right + 1 < roi.cols && row[right + 1] >= cutoff)
+            ++right;
+        if (left > 1 && right < roi.cols - 2 && right > left && right - left < 60)
+            brightCore.push_back({(left + right) / 2.0, static_cast<double>(y)});
+    }
+
+    const auto beforeRow = [&](int y) {
+        return std::lower_bound(brightCore.cbegin(), brightCore.cend(), y,
+                                [](const PixelPoint &point, int row) { return point.v < row; });
+    };
+    const double minContrast = std::max(4.0, options.minPeak * 0.20);
+    double bestScore = 0;
+    for (int y = upperSpan; y + lastSample < roi.rows; ++y) {
+        const auto upper = fitLine(beforeRow(y - upperSpan), beforeRow(y - 12));
+        if (!upper || std::abs(upper->slope) > 0.55 || upper->rmse > 2 || upper->coverage < 0.75)
+            continue;
+        const int upperHits = localSupport(brightCore, *upper, y - 60, y - 15);
+        if (upperHits < 30)
+            continue;
+
+        const double x = upper->slope * y + upper->intercept;
+        for (int slopeStep = 18; slopeStep <= 80; ++slopeStep) {
+            const double slope = options.lowerSlopeSign * slopeStep * 0.025;
+            const double angle = std::abs(std::atan(slope) - std::atan(upper->slope)) * 180 / CV_PI;
+            if (angle <= 15 || angle >= 75)
+                continue;
+
+            // A diagonal stripe must be brighter than both flanks along a continuous span.
+            // A near-vertical reflection can explain a few rows but cannot follow this span.
+            int lowerHits = 0;
+            int nearHits = 0;
+            double score = 0;
+            for (int offset = firstSample; offset <= lastSample; offset += sampleStep) {
+                const int center = cvRound(x + slope * offset);
+                const int flank = cvRound(5 + 0.15 * offset);
+                if (center - flank < 1 || center + flank >= roi.cols - 1)
+                    break;
+                const auto *row = blurred.ptr<unsigned char>(y + offset);
+                const double level = meanAt(row, center);
+                const double contrast = level - std::max(meanAt(row, center - flank), meanAt(row, center + flank));
+                if (level < options.minPeak || contrast < minContrast)
+                    continue;
+                ++lowerHits;
+                nearHits += offset <= 56;
+                score += std::min(contrast, 60.0);
+            }
+            if (lowerHits < 16 || nearHits < 5)
+                continue;
+
+            ++result.structuralCandidates;
+            if (score <= bestScore)
+                continue;
+            bestScore = score;
+            result.point = PixelPoint{roundPixels(x + options.firstColumn), static_cast<double>(y + options.firstRow)};
+            result.reason = "";
+            result.stripeRows = static_cast<int>(brightCore.size());
+            result.upperSupport = upperHits;
+            result.lowerSupport = lowerHits;
+            result.angleDeg = roundPixels(angle);
+            result.maxFitRmse = roundPixels(upper->rmse);
+        }
+    }
+    return result;
+}
+
+double verticalSpread(const std::deque<Observation> &frames, double v)
+{
+    double low = v;
+    double high = v;
+    for (const Observation &frame : frames) {
+        low = std::min(low, frame.point->v);
+        high = std::max(high, frame.point->v);
+    }
+    return high - low;
+}
+
+}  // namespace
+
+JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
+{
+    if (gray.empty() || gray.type() != CV_8UC1)
+        throw std::invalid_argument("Expected a Mono8 image.");
+    if (options.firstRow < 0 || options.endRow <= options.firstRow || options.endRow > gray.rows)
+        throw std::invalid_argument("Fit rows are outside the image.");
+    const int endColumn = options.endColumn == 0 ? gray.cols : options.endColumn;
+    if (options.firstColumn < 0 || endColumn <= options.firstColumn || endColumn > gray.cols)
+        throw std::invalid_argument("Fit columns are outside the image.");
+    if (options.lowerSlopeSign != 1 && options.lowerSlopeSign != -1)
+        throw std::invalid_argument("Lower slope sign must be +1 or -1.");
+
+    const auto stripeImage = options.firstColumn == 0 && endColumn == gray.cols
+        ? gray : gray.colRange(options.firstColumn, endColumn);
+    const auto points = stripeProfile(stripeImage, options);
+    JointFit result;
+    result.stripeRows = static_cast<int>(points.size());
+    const auto tryBoxedFit = [&](JointFit rejected) {
+        if (options.endColumn == 0)
+            return rejected;
+        return detectBoxedJoint(stripeImage.rowRange(options.firstRow, options.endRow), options, rejected);
+    };
+    if (points.size() < 110)
+        return tryBoxedFit(result);
+
+    bool insufficientLocalSupport = false;
+    double bestScore = std::numeric_limits<double>::infinity();
+    const int lastSplit = options.endColumn == 0 ? std::min(options.endRow - 65, options.firstRow + 330)
+                                                : options.endRow - 65;
+    for (int split = options.firstRow + 65; split < lastSplit; split += 4) {
+        const auto topEnd = std::lower_bound(points.begin(), points.end(), split - 12,
+                                             [](const PixelPoint &point, double row) { return point.v < row; });
+        const auto bottomStart = std::upper_bound(points.begin(), points.end(), split + 12,
+                                                  [](double row, const PixelPoint &point) { return row < point.v; });
+        const auto upper = fitLine(points.begin(), topEnd);
+        const auto lower = fitLine(bottomStart, points.end());
+        if (!upper || !lower)
+            continue;
+        const double slope = options.lowerSlopeSign * lower->slope;
+        if (std::abs(upper->slope) > 0.18 || slope <= 0.25 || slope >= 2)
+            continue;
+        const double maxRmse = std::max(upper->rmse, lower->rmse);
+        if (maxRmse > 1.5 || std::min(upper->coverage, lower->coverage) < 0.70)
+            continue;
+
+        const double v = (lower->intercept - upper->intercept) / (upper->slope - lower->slope);
+        const double u = upper->slope * v + upper->intercept;
+        if (v <= options.firstRow + 55 || v >= options.endRow - 55 || std::abs(v - split) > 35 ||
+            u <= 12 || u >= stripeImage.cols - 12)
+            continue;
+        const double angle = std::abs(std::atan(lower->slope) - std::atan(upper->slope)) * 180 / CV_PI;
+        if (angle <= 15 || angle >= 75)
+            continue;
+        ++result.structuralCandidates;
+        const int upperHits = localSupport(points, *upper, v - 60, v - 15);
+        const int lowerHits = localSupport(points, *lower, v + 15, v + 60);
+        if (std::min(upperHits, lowerHits) < 22) {
+            insufficientLocalSupport = true;
+            continue;
+        }
+
+        const double score = upper->rmse + lower->rmse +
+                             2 * (2 - upper->coverage - lower->coverage) + 0.01 * std::abs(v - split);
+        if (score < bestScore) {
+            bestScore = score;
+            result.point = PixelPoint{roundPixels(u + options.firstColumn), roundPixels(v)};
+            result.reason = "";
+            result.upperSupport = upperHits;
+            result.lowerSupport = lowerHits;
+            result.angleDeg = roundPixels(angle);
+            result.maxFitRmse = roundPixels(maxRmse);
+        }
+    }
+    if (result.point)
+        return result;
+    result.reason = insufficientLocalSupport ? "junction_local_support_missing" : "no_supported_two_branch_joint";
+    return tryBoxedFit(result);
+}
+
+const char *statusName(EntryStatus status)
+{
+    switch (status) {
+    case EntryStatus::Confirmed: return "confirmed_candidate";
+    case EntryStatus::ProcessingCrossesDeadline: return "processing_crosses_deadline";
+    case EntryStatus::InsufficientInitialBaseline: return "insufficient_initial_baseline";
+    case EntryStatus::TransitionNotConfirmed: return "transition_not_confirmed_before_deadline";
+    case EntryStatus::NoObservedTransition: return "no_observed_transition";
+    }
+    return "unknown";
+}
+
+EntryDetector::EntryDetector(double windowStartSeconds, double windowEndSeconds)
+    : windowStart(windowStartSeconds), windowEnd(windowEndSeconds), readyTime(windowStartSeconds)
+{
+}
+
+bool EntryDetector::push(const Observation &frame)
+{
+    if (ended)
+        return true;
+    if (frame.arrivalSeconds < windowStart - timeTolerance)
+        return false;
+    if (frame.arrivalSeconds > windowEnd + timeTolerance) {
+        ended = true;
+        return true;
+    }
+    readyTime = std::max(readyTime, frame.arrivalSeconds) + frame.processingSeconds;
+    if (readyTime > windowEnd + timeTolerance) {
+        processingCrossedDeadline = true;
+        ended = true;
+        return true;
+    }
+    if (!frame.point) {
+        proposal.clear();
+        if (baseline.size() < stableFrameCount)
+            baseline.clear();
+        return false;
+    }
+
+    const double v = frame.point->v;
+    if (baseline.size() < stableFrameCount || frame.arrivalSeconds - baseline.back().arrivalSeconds > 1.2) {
+        if (baseline.size() == stableFrameCount)
+            baseline.clear();
+        proposal.clear();
+        if (!baseline.empty() && (frame.sequence != baseline.back().sequence + 1 ||
+                                  verticalSpread(baseline, v) > stablePixels))
+            baseline.clear();
+        baseline.push_back(frame);
+        hadBaseline = hadBaseline || baseline.size() == stableFrameCount;
+        return false;
+    }
+
+    const double baselineV = median({baseline[0].point->v, baseline[1].point->v, baseline[2].point->v});
+    const double shift = std::abs(v - baselineV);
+    if (shift <= stablePixels) {
+        baseline.pop_front();
+        baseline.push_back(frame);
+        proposal.clear();
+        return false;
+    }
+    if (shift < 12) {
+        proposal.clear();
+        return false;
+    }
+    sawShift = true;
+    if (!proposal.empty() && (frame.sequence != proposal.back().sequence + 1 ||
+                              std::abs(frame.point->u - proposal.back().point->u) > 8 ||
+                              verticalSpread(proposal, v) > stablePixels))
+        proposal.clear();
+    proposal.push_back(frame);
+    if (proposal.size() < stableFrameCount)
+        return false;
+
+    confirmed = {EntryStatus::Confirmed, proposal.front(), frame.sequence, baselineV,
+                 frame.arrivalSeconds - windowStart, readyTime - windowStart};
+    ended = true;
+    return true;
+}
+
+EntryResult EntryDetector::result() const
+{
+    if (confirmed.candidate)
+        return confirmed;
+    EntryResult current;
+    if (processingCrossedDeadline)
+        current.status = EntryStatus::ProcessingCrossesDeadline;
+    else if (!hadBaseline)
+        current.status = EntryStatus::InsufficientInitialBaseline;
+    else if (sawShift)
+        current.status = EntryStatus::TransitionNotConfirmed;
+    else
+        current.status = EntryStatus::NoObservedTransition;
+    return current;
+}
+
+}  // namespace weld

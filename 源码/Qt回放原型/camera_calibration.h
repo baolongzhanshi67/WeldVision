@@ -1,0 +1,24 @@
+#pragma once
+
+#include "scan_workflow.h"
+
+#include <QJsonObject>
+#include <opencv2/core.hpp>
+
+struct CameraCalibration
+{
+    QString serial;
+    int width;
+    int height;
+    cv::Matx33d intrinsic;
+    std::vector<double> distortion;
+    std::optional<cv::Vec4d> plane;
+    std::optional<cv::Matx44d> fixedBaseFromCamera;
+};
+
+QJsonObject readCameraCalibrationFile(const QString &fileName);
+std::optional<cv::Vec4d> parseLaserPlane(const QJsonValue &field);
+CameraCalibration parseCameraCalibration(const QJsonObject &fields);
+QJsonObject calibrationOutputFields(const CameraCalibration &calibration);
+std::optional<ScanPosition> projectLaserPixel(const CameraCalibration &calibration, weld::PixelPoint pixel);
+ScanPosition toFixedBase(const CameraCalibration &calibration, ScanPosition point);

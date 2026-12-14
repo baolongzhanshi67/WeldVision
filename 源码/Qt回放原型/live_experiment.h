@@ -1,0 +1,59 @@
+#pragma once
+
+#include "camera_calibration.h"
+
+#include <QImage>
+#include <QString>
+
+#include <atomic>
+#include <functional>
+
+struct CameraDevice
+{
+    QString model;
+    QString serial;
+};
+
+enum class ExperimentMode { Preview, Capture, FindStart, Track };
+
+struct ExperimentSettings
+{
+    ExperimentMode mode = ExperimentMode::Preview;
+    QString serial;
+    double fps = 10;
+    bool manualExposure = false;
+    double exposureUs = 1000;
+    double gainDb = 0;
+    int frameLimit = 0;
+    QString outputRoot;
+    bool saveTrackingImages = false;
+    weld::FitOptions fit;
+    QSize fitImageSize;
+    std::optional<CameraCalibration> calibration;
+    bool useFixedBase = false;
+    ScanPosition rough{0, 0, 0};
+    double searchRadiusMm = 10;
+};
+
+struct ExperimentFrame
+{
+    int index = 0;
+    quint64 deviceId = 0;
+    double elapsedSeconds = 0;
+    std::optional<weld::PixelPoint> pixel;
+    std::optional<ScanPosition> position;
+    QString coordinateFrame;
+    QString status;
+    QImage image;
+};
+
+struct ExperimentSummary
+{
+    QString message;
+    QString folder;
+};
+
+std::vector<CameraDevice> discoverCameras();
+ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const std::atomic_bool &stop,
+                                     const std::atomic_bool &markEnd,
+                                     const std::function<void(const ExperimentFrame &)> &publish);

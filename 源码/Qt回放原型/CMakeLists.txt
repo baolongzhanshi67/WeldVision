@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.21)
+project(WeldReplay LANGUAGES CXX)
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
+set(OPENCV_SDK "D:/opencv/opencv/build" CACHE PATH "OpenCV Windows SDK build directory")
+set(WELD_REPLAY_EXECUTABLE "WeldReplay" CACHE STRING "Built executable name")
+set(GALAXY_DEVELOPMENT_DEFAULT "$ENV{GALAXY_SDK_DEVELOPMENT}")
+if(NOT GALAXY_DEVELOPMENT_DEFAULT)
+    set(GALAXY_DEVELOPMENT_DEFAULT "D:/GalaxySDK/Development")
+endif()
+set(GALAXY_DEVELOPMENT "${GALAXY_DEVELOPMENT_DEFAULT}" CACHE PATH "Galaxy SDK Development directory")
+file(TO_CMAKE_PATH "${GALAXY_DEVELOPMENT}" GALAXY_DEVELOPMENT)
+set(GALAXY_SHARED "${CMAKE_CURRENT_SOURCE_DIR}/../C++练习/大恒SDK共用")
+
+add_executable(WeldReplay WIN32
+    main.cpp
+    replay_data.cpp
+    weld_start.cpp
+    scan_workflow.cpp
+    scan_window.cpp
+    live_experiment.cpp
+    live_panel.cpp
+    camera_calibration.cpp
+    "${GALAXY_SHARED}/GalaxyCapture.cpp"
+)
+set_target_properties(WeldReplay PROPERTIES OUTPUT_NAME "${WELD_REPLAY_EXECUTABLE}")
+target_compile_features(WeldReplay PRIVATE cxx_std_17)
+target_compile_definitions(WeldReplay PRIVATE NOMINMAX)
+target_compile_options(WeldReplay PRIVATE /utf-8 /Zc:__cplusplus /permissive-)
+target_include_directories(WeldReplay PRIVATE "${GALAXY_SHARED}" "${GALAXY_DEVELOPMENT}/C++ SDK/inc" "${OPENCV_SDK}/include")
+target_link_options(WeldReplay PRIVATE /DELAYLOAD:GxIAPICPPEx.dll)
+target_link_libraries(WeldReplay PRIVATE Qt6::Widgets Qt6::Concurrent delayimp
+    "${GALAXY_DEVELOPMENT}/C++ SDK/lib/x64/GxIAPICPPEx.lib"
+    "${OPENCV_SDK}/x64/vc15/lib/opencv_world450.lib"
+)
