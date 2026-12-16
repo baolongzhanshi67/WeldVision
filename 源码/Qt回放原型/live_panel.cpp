@@ -112,12 +112,52 @@ void configure(QDoubleSpinBox &box, double min, double max, double current, int 
 
 }  // namespace
 
-LivePanel::LivePanel(const std::function<void(const QString &)> &replayResult)
+LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<void(const QString &)> &replayResult)
+    : log(logger)
 {
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(20, 14, 20, 14);
-    root->setSpacing(8);
-    auto *devices = new QGridLayout(&inputs);
+    root->setContentsMargins(14, 8, 14, 8);
+    root->setSpacing(6);
+    auto *header = new QHBoxLayout;
+    auto *title = new QLabel("焊缝视觉精定位");
+    title->setObjectName("brand");
+    header->addWidget(title);
+    header->addStretch();
+    header->addWidget(&deviceState);
+    header->addSpacing(12);
+    header->addWidget(new QLabel("机械臂通信 · 未接入"));
+    header->addSpacing(12);
+    stop.setText("停止采集");
+    stop.setToolTip("停止当前相机采集任务，包括实时定位和跟踪。");
+    stop.setObjectName("stopStream");
+    stop.setEnabled(false);
+    header->addWidget(&stop);
+    root->addLayout(header);
+    tabs = new QTabWidget;
+    tabs->setObjectName("pages");
+    auto *live = new QWidget;
+    auto *device = new QWidget;
+    calibrationPage = new QWidget;
+    tabs->addTab(live, "实时定位");
+    tabs->addTab(device, "设备调试");
+    tabs->addTab(calibrationPage, "系统标定");
+    tabs->addTab(replayPage, "实验回放");
+    auto *stack = new QSplitter(Qt::Vertical);
+    stack->setChildrenCollapsible(false);
+    stack->addWidget(tabs);
+    stack->addWidget(log);
+    stack->setStretchFactor(0,1);
+    stack->setStretchFactor(1,0);
+    stack->setSizes({620,150});
+    stack->setHandleWidth(8);
+    root->addWidget(stack, 1);
+    auto *run = new QVBoxLayout(live);
+    auto *debug = new QVBoxLayout(device);
+    run->setSpacing(6);
+    debug->setSpacing(7);
+    inputs = new QWidget;
+    debug->addWidget(inputs);
+    auto *devices = new QGridLayout(inputs);
     devices->setContentsMargins(0, 0, 0, 0);
     auto *refresh = new QPushButton("刷新相机");
     refresh->setObjectName("refreshCameras");
@@ -148,10 +188,10 @@ LivePanel::LivePanel(const std::function<void(const QString &)> &replayResult)
     trackingImages.setToolTip("勾选后保存每一帧原图，包括漏检帧，供回放核对。");
     addField(devices, 2, 0, "独立存图张数", imageCount);
     addField(devices, 2, 3, "跟踪帧数", trackingLimit);
-    devices->addWidget(&trackingImages, 2, 5);
+    devices->addWidget(&trackingImages, 2, 5, 1, 2);
     appearance.setText("从缝外进入（试验）");
     appearance.setToolTip("仅用于实时找起点。先拍至少 5 帧有条纹但无折点的画面，再进入焊缝。建议 10 帧/秒。仅提示候选，需回放核实。");
-    devices->addWidget(&appearance, 2, 6);
+
 
     outputFolder.setText(QDir::toNativeSeparators(defaultExperimentFolder()));
     auto *chooseFolder = new QPushButton("选择目录");
@@ -159,76 +199,82 @@ LivePanel::LivePanel(const std::function<void(const QString &)> &replayResult)
     openOutput.setEnabled(false);
     devices->addWidget(new QLabel("输出目录"), 3, 0);
     devices->addWidget(&outputFolder, 3, 1, 1, 4);
-    devices->addWidget(chooseFolder, 3, 5);
-    devices->addWidget(&openOutput, 3, 6);
-
-    devices->addWidget(new QLabel("粗起点（mm）"), 4, 0);
-    auto *coordinates = new QHBoxLayout;
-    coordinates->setSpacing(8);
-    const QStringList axes{"X", "Y", "Z"};
-    for (int index = 0; index < 3; ++index) {
-        auto &input = rough[index];
-        configure(input, -100000, 100000, 0, 3);
-        input.setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        input.setAccessibleName(QString("粗起点 %1（mm）").arg(axes[index]));
-        input.setToolTip("用于基座坐标下的粗起点核验。像素试验时可沿用默认值。");
-        auto *axis = new QLabel(axes[index]);
-        axis->setAlignment(Qt::AlignCenter);
-        axis->setFixedWidth(18);
-        axis->setBuddy(&input);
-        coordinates->addWidget(axis);
-        coordinates->addWidget(&input);
-    }
-    coordinates->addStretch();
-    devices->addLayout(coordinates, 4, 1, 1, 6);
-    configure(searchRadius, 0.1, 1000, 10);
-    searchRadius.setToolTip("实机找起点启用固定基座变换时，核验起点候选与粗起点的距离。");
-    addField(devices, 5, 0, "粗点搜索半径 mm", searchRadius);
-    fixedBase.setText("使用固定相机到基座变换");
-    fixedBase.setToolTip("相机相对基座固定时使用。移动相机的机器人位姿由后续接口接入。");
-    devices->addWidget(&fixedBase, 5, 2, 1, 3);
-    auto *fitButton = new QPushButton("两条激光线选区");
-    auto *calibrationButton = new QPushButton("标定配置");
-    fitButton->setObjectName("fitSettings");
-    calibrationButton->setObjectName("calibrationSettings");
-    devices->addWidget(fitButton, 5, 5);
-    devices->addWidget(calibrationButton, 5, 6);
+    devices->addWidget(chooseFolder, 3, 5, 1, 2);
     devices->setColumnStretch(2, 1);
     devices->setColumnStretch(4, 1);
     devices->setColumnStretch(6, 1);
-    root->addWidget(&inputs);
-
-    calibrationState.setText("一台相机共用一份内参。为两条激光线分别标定光平面后可输出相机 XYZ。");
-    calibrationState.setWordWrap(true);
-    root->addWidget(&calibrationState);
-
-    auto *actions = new QHBoxLayout;
+    gain.setMinimumWidth(86);
+    auto *fitButton = new QPushButton("两条激光线选区");
+    fitButton->setObjectName("fitSettings");
     preview.setText("预览图像");
     capture.setText("采集图像");
     capture.setObjectName("captureImages");
-    seek.setText("实时找起点（5 秒）");
+    devices->addWidget(&preview, 4, 0);
+    devices->addWidget(&capture, 4, 1);
+    devices->addWidget(fitButton, 4, 2);
+    devices->addWidget(&regionState, 4, 3, 1, 4);
+    deviceView.setMinimumSize(290, 155);
+    debug->addWidget(&deviceView, 1);
+    deviceLatest.setText("刷新相机并预览，停止采集后框选激光线。");
+    debug->addWidget(&deviceLatest);
+
+    taskInputs = new QWidget;
+    auto *grid = new QGridLayout(taskInputs);
+    grid->setContentsMargins(0,0,0,0);
+    const QStringList axes{"X","Y","Z"};
+    for (int col : {2,4,6})
+        grid->setColumnStretch(col, 1);
+    for (int row = 0; row < 2; ++row) {
+        const QString name = row ? "粗终点" : "粗起点";
+        grid->addWidget(new QLabel(name + "（mm）"), row, 0);
+        for (int i = 0; i < 3; ++i) {
+            auto &field = row ? roughEnd[i] : rough[i];
+            configure(field, -100000, 100000, 0, 3);
+            field.setAccessibleName(name + axes[i]);
+            field.setToolTip(row ? "随实验参数记录，尚未参与终点控制。" : "启用固定相机基座变换后用于核验候选。");
+            addField(grid, row, 2*i+1, axes[i], field);
+        }
+    }
+    configure(searchRadius, 0.1, 1000, 10);
+    searchRadius.setMinimumWidth(96);
+    addField(grid,0,7,"搜索半径 mm",searchRadius);
+    fixedBase.setText("固定相机基座变换");
+    fixedBase.setToolTip("仅限相机相对基座固定。机械臂带相机运动时需接入实时位姿。");
+    grid->addWidget(&fixedBase,1,7,1,2);
+    grid->addWidget(&appearance,0,9);
+    grid->addWidget(new QLabel("粗终点仅记录"),1,9);
+    run->addWidget(taskInputs);
+    auto *actions = new QHBoxLayout;
+    seek.setText("起点精定位（5 秒）");
     seek.setObjectName("liveFindStart");
-    track.setText("实时跟踪出点");
+    track.setText("实时跟踪");
     track.setObjectName("liveTrack");
     markEnd.setText("标记试验终点");
-    markEnd.setToolTip("把跟踪到的有效折点记录为本轮终点事件。");
+    markEnd.setToolTip("把下一条有效折点记录为本轮终点事件。");
     markEnd.setEnabled(false);
-    stop.setText("停止");
-    stop.setEnabled(false);
-    replayOutput.setText("回放本次结果");
-    replayOutput.setEnabled(false);
-    for (auto *button : {&preview, &capture, &seek, &track, &markEnd, &stop, &replayOutput})
+    for (auto *button : {&seek, &track, &markEnd})
         actions->addWidget(button);
-    root->addLayout(actions);
-
-    status.setObjectName("liveStatus");
-    status.setWordWrap(true);
-    status.setText("连接相机后刷新设备表并选择序列号。台架移动由现场操作，图像和逐帧结果在这里查看。");
+    actions->addStretch();
+    auto *setup = new QPushButton("前往设备调试");
+    connect(setup, &QPushButton::clicked, this, [this]{ tabs->setCurrentIndex(1); });
+    actions->addWidget(&counts);
+    actions->addWidget(setup);
+    run->addLayout(actions);
     latest.setText("等待图像");
     latest.setObjectName("liveLatest");
     latest.setWordWrap(true);
-    root->addWidget(&status);
-    root->addWidget(&latest);
+    run->addWidget(&latest);
+    status.setObjectName("liveStatus");
+    status.setWordWrap(true);
+    status.setText("请先到「设备调试」刷新相机、预览并框选激光线。");
+    replayOutput.setText("回放本次结果");
+    replayOutput.setEnabled(false);
+    auto *footer = new QHBoxLayout;
+    footer->addWidget(&status,1);
+    footer->addWidget(&openOutput);
+    footer->addWidget(&replayOutput);
+    root->insertLayout(1,footer);
+    setupCalibration();
 
     trajectory.setObjectName("liveTrajectory");
     trajectory.setColumnCount(7);
@@ -239,26 +285,40 @@ LivePanel::LivePanel(const std::function<void(const QString &)> &replayResult)
     trajectory.setEditTriggers(QAbstractItemView::NoEditTriggers);
     trajectory.setAlternatingRowColors(true);
     auto *split = new QSplitter;
-    sensorView.setMinimumSize(290, 210);
+    sensorView.setMinimumSize(290, 160);
+    sensorView.setEmptyMessage("等待相机图像");
+    deviceView.setEmptyMessage("等待预览");
     split->addWidget(&sensorView);
     split->addWidget(&trajectory);
     split->setSizes({510, 675});
     split->setChildrenCollapsible(false);
-    root->addWidget(split, 1);
+    run->addWidget(split, 1);
 
     setStyleSheet(R"(
-        QWidget { font: 14px "Microsoft YaHei UI"; color: #20313d; }
-        QLabel#liveStatus { background: #e7eef4; border-radius: 5px; padding: 8px; }
-        QPushButton { min-height: 26px; padding: 3px 9px; }
-        QPushButton#captureImages, QPushButton#liveTrack { background: #12665d; color: white; border-radius: 4px; }
-        QPushButton#captureImages:disabled, QPushButton#liveTrack:disabled { background: #c4d3d2; color: #344c4b; }
-        QTableWidget { background: white; alternate-background-color: #eef4f8; }
+        QWidget {font: 14px "Microsoft YaHei UI"; color:#1b3749;}
+        LivePanel, QTabWidget::pane {background:#f3f7fa;}
+        QTabWidget::pane {border:1px solid #ccd9e1;}
+        QTabBar::tab {padding:8px 26px; background:#dde8ef; border-right:2px solid #f3f7fa;}
+        QTabBar::tab:selected {background:#173e55; color:white;}
+        QLabel#brand {font-size:21px;font-weight:bold;color:#143f56;}
+        QLabel#section {font-size:16px;font-weight:bold;}
+        QLabel#liveStatus {background:#dfedf2; padding:6px;}
+        QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox {min-height:25px;}
+        QPushButton {min-height:24px; padding:3px 10px; border-radius:4px; border:1px solid #b4c7d2; background:white;}
+        QPushButton:hover {border-color:#14746c;}
+        QPushButton#captureImages, QPushButton#liveTrack, QPushButton#liveFindStart {background:#12695e;color:white;border-color:#12695e;}
+        QPushButton#stopStream:enabled {background:#ac382a;color:white;}
+        QPushButton:disabled, QPushButton#captureImages:disabled, QPushButton#liveTrack:disabled, QPushButton#liveFindStart:disabled {background:#e1e9ed;color:#72848c;border-color:#d0dce1;}
+        QTableWidget {background:white;alternate-background-color:#eff5f8;}
+        QSplitter::handle {background:#ccdae1;}
     )");
-
+    connect(&camera, &QComboBox::currentIndexChanged, this, [this]{updateReadiness();});
+    updateReadiness();
+    log->add("系统", "工作台已启动。当前为视觉试验模式，机械臂通信未接入。");
     connect(refresh, &QPushButton::clicked, this, [this] { refreshDevices(); });
     connect(chooseFolder, &QPushButton::clicked, this, [this] { selectOutputFolder(); });
     connect(fitButton, &QPushButton::clicked, this, [this] { editFitSettings(); });
-    connect(calibrationButton, &QPushButton::clicked, this, [this] { editCalibration(); });
+
     connect(&manualExposure, &QCheckBox::toggled, &exposure, &QWidget::setEnabled);
     connect(&manualExposure, &QCheckBox::toggled, &gain, &QWidget::setEnabled);
     connect(&preview, &QPushButton::clicked, this, [this] { start(ExperimentMode::Preview); });
@@ -268,20 +328,28 @@ LivePanel::LivePanel(const std::function<void(const QString &)> &replayResult)
     connect(&markEnd, &QPushButton::clicked, this, [this] {
         markEndRequested = true;
         markEnd.setEnabled(false);
-        status.setText("等待下一条有效折点作为本次试验终点…");
+        notify("等待下一条有效折点作为本次试验终点…");
     });
     connect(&stop, &QPushButton::clicked, this, [this] {
         stopRequested = true;
         stop.setEnabled(false);
-        status.setText("正在停止并保存本次记录…");
+        notify("正在停止并保存本次记录…");
     });
-    connect(&openOutput, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(lastFolder)); });
-    connect(&replayOutput, &QPushButton::clicked, this, [this, replayResult] { replayResult(lastFolder); });
+    connect(&openOutput, &QPushButton::clicked, this, [this] {
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(lastFolder)))
+            log->add("文件", "无法打开实验目录 " + lastFolder, Severity::Error);
+    });
+    connect(&replayOutput, &QPushButton::clicked, this, [this, replayResult] { tabs->setCurrentIndex(3); replayResult(lastFolder); });
     connect(&worker, &QFutureWatcher<ExperimentSummary>::finished, this, [this] {
         const auto result = worker.result();
         if (!result.folder.isEmpty())
             lastFolder = result.folder;
-        status.setText(result.message + (result.folder.isEmpty() ? QString() : "  " + QDir::toNativeSeparators(result.folder)));
+        if (mode == ExperimentMode::Preview || mode == ExperimentMode::Capture)
+            deviceLatest.setText(result.message);
+        notify(result.message, result.outcome == ExperimentSummary::Failure ? Severity::Error :
+                               result.outcome == ExperimentSummary::Notice ? Severity::Warning : Severity::Info);
+        if (!result.folder.isEmpty())
+            log->add("文件", "实验目录 " + QDir::toNativeSeparators(result.folder));
         setBusy(false, false);
     });
 }
@@ -294,7 +362,9 @@ LivePanel::~LivePanel()
 
 void LivePanel::setBusy(bool busy, bool activeStream)
 {
-    inputs.setEnabled(!busy);
+    inputs->setEnabled(!busy);
+    taskInputs->setEnabled(!busy);
+    calibrationPage->setEnabled(!busy);
     for (auto *button : {&preview, &capture, &seek, &track})
         button->setEnabled(!busy);
     stop.setEnabled(activeStream);
@@ -306,7 +376,8 @@ void LivePanel::setBusy(bool busy, bool activeStream)
 
 void LivePanel::refreshDevices()
 {
-    status.setText("正在枚举大恒相机…");
+    mode = ExperimentMode::Preview;
+    notify("正在枚举大恒相机…");
     // Enumeration has a short SDK timeout. The capture/analysis worker remains independent.
     try {
         const auto devices = discoverCameras();
@@ -318,11 +389,14 @@ void LivePanel::refreshDevices()
             camera.addItem("未发现设备");
         else if (const int match = camera.findData(previous); match >= 0)
             camera.setCurrentIndex(match);
-        status.setText(devices.empty() ? "SDK 枚举到 0 台相机。请检查网口链路和相机 IP，再刷新。"
+        deviceLatest.setText(devices.empty() ? "等待相机连接" : "选择相机后点「预览图像」，再停止采集并框选激光线。");
+        notify(devices.empty() ? "SDK 枚举到 0 台相机。请检查网口链路和相机 IP，再刷新。"
                        : QString("发现 %1 台相机。选择实验相机，预览画面后为两条激光线分别框选区域。")
-                             .arg(static_cast<qulonglong>(devices.size())));
+                             .arg(static_cast<qulonglong>(devices.size())), devices.empty() ? Severity::Warning : Severity::Info);
     } catch (const std::exception &error) {
-        status.setText(QString::fromUtf8(error.what()));
+        camera.clear();
+        camera.addItem("刷新失败");
+        notify(QString::fromUtf8(error.what()), Severity::Error);
     }
 }
 
@@ -337,6 +411,7 @@ void LivePanel::editFitSettings()
 {
     const auto &image = sensorView.currentImage();
     if (image.isNull() || imageCameraSerial != camera.currentData().toString()) {
+        log->add("设备调试","没有当前相机的预览图，无法框选。",Severity::Warning);
         QMessageBox::information(this, "两条激光线选区", "先预览这台相机的画面，能看到激光线后点「停止」，再来框选。");
         return;
     }
@@ -415,20 +490,24 @@ void LivePanel::editFitSettings()
     regionCameraSerial = imageCameraSerial;
     regionImageSize = image.size();
     sensorView.showRegions(bounds);
+    deviceView.showRegions(bounds);
+    updateReadiness();
+    log->add("设备调试",regionState.text());
+    status.setText("已更新选区，可返回「实时定位」选择起点精定位或实时跟踪。");
 }
 
-void LivePanel::editCalibration()
+void LivePanel::setupCalibration()
 {
-    QDialog dialog(this);
-    dialog.setWindowTitle("标定配置");
-    dialog.resize(670, 250);
-    QVBoxLayout layout(&dialog);
+    auto *layout = new QVBoxLayout(calibrationPage);
+    layout->setContentsMargins(22,18,22,18);
+    layout->setSpacing(18);
     auto *description = new QLabel("相机内参只需导入一次。每条激光线各用自己的光平面。完成光平面标定后，可在导出的 JSON 中填入对应的系数，再导入这个文件。");
     description->setWordWrap(true);
-    layout.addWidget(description);
-    auto *summary = new QLabel;
+    layout->addWidget(description);
+    auto *summary = &calibrationState;
+    summary->setObjectName("section");
     summary->setWordWrap(true);
-    layout.addWidget(summary);
+    layout->addWidget(summary);
     auto *actions = new QHBoxLayout;
     auto *load = new QPushButton("导入标定文件");
     auto *save = new QPushButton("导出标定 JSON");
@@ -436,20 +515,34 @@ void LivePanel::editCalibration()
     actions->addWidget(load);
     actions->addWidget(save);
     actions->addWidget(clear);
-    layout.addLayout(actions);
-    const auto updateSummary = [&] {
+    layout->addLayout(actions);
+    const auto updateSummary = [this,summary,save,clear] {
         const auto description = QString("相机内参 %1　·　起点光平面 %2　·　跟踪光平面 %3")
             .arg(calibration ? calibration->serial : QString("待导入"),
                  laserPlanes[0] ? "已导入" : "待导入", laserPlanes[1] ? "已导入" : "待导入");
-        summary->setText(description);
-        calibrationState.setText(description);
+        QStringList details;
+        if (calibration) {
+            const auto &k = calibration->intrinsic;
+            details << QString("图像尺寸    %1 × %2 px").arg(calibration->width).arg(calibration->height)
+                    << QString("焦距    fx %1 px    fy %2 px").arg(value(k(0,0)),value(k(1,1)))
+                    << QString("主点    cx %1 px    cy %2 px").arg(value(k(0,2)),value(k(1,2)));
+            for (int i=0;i<2;++i)
+                if (laserPlanes[i]) {
+                    const auto &plane = *laserPlanes[i];
+                    details << QString("%1光平面    [%2, %3, %4, %5]").arg(i ? "跟踪" : "起点")
+                        .arg(plane[0]).arg(plane[1]).arg(plane[2]).arg(plane[3]);
+                }
+            details << (calibration->fixedBaseFromCamera ? "固定相机基座变换已导入" : "固定相机基座变换未导入");
+        }
+        details << "移动相机手眼标定及机器人位姿同步待接入。";
+        summary->setText(description + "\n\n" + details.join("\n"));
         save->setEnabled(calibration.has_value());
         clear->setEnabled(calibration.has_value());
     };
     updateSummary();
 
-    connect(load, &QPushButton::clicked, &dialog, [&] {
-        const auto path = QFileDialog::getOpenFileName(&dialog, "打开相机标定文件", {}, "相机标定 (*.yml *.yaml *.json)");
+    connect(load, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
+        const auto path = QFileDialog::getOpenFileName(calibrationPage, "打开相机标定文件", {}, "相机标定 (*.yml *.yaml *.json)");
         if (path.isEmpty())
             return;
         try {
@@ -457,17 +550,18 @@ void LivePanel::editCalibration()
             const QString selected = camera.currentData().toString();
             const auto serialInFile = fields["camera_serial"].toString().trimmed();
             if (!selected.isEmpty() && !serialInFile.isEmpty() && selected != serialInFile) {
-                QMessageBox::warning(&dialog, "标定配置", "文件中的序列号与当前选择的相机不一致。");
+                log->add("系统标定","序列号不匹配 " + path,Severity::Error);
+                QMessageBox::warning(calibrationPage, "标定配置", "文件中的序列号与当前选择的相机不一致。");
                 return;
             }
-            if (!fillCalibrationMetadata(fields, selected, &dialog))
+            if (!fillCalibrationMetadata(fields, selected, calibrationPage))
                 return;
             auto loaded = parseCameraCalibration(fields);
             std::array planes{parseLaserPlane(fields["start_laser_plane"]), parseLaserPlane(fields["tracking_laser_plane"])};
             if (loaded.plane && !fields.contains("start_laser_plane") && !fields.contains("tracking_laser_plane")) {
                 bool accepted = false;
                 const QStringList choices{"起点激光线", "跟踪激光线"};
-                const auto choice = QInputDialog::getItem(&dialog, "导入单个光平面",
+                const auto choice = QInputDialog::getItem(calibrationPage, "导入单个光平面",
                     "这个光平面对应哪条激光线？", choices, 0, false, &accepted);
                 if (!accepted)
                     return;
@@ -481,12 +575,14 @@ void LivePanel::editCalibration()
             calibration = std::move(loaded);
             laserPlanes = std::move(planes);
             updateSummary();
+            log->add("系统标定","已导入 " + path + "  " + calibrationState.text());
         } catch (const std::exception &error) {
-            QMessageBox::warning(&dialog, "标定配置", QString::fromUtf8(error.what()));
+            log->add("系统标定",path + "  " + QString::fromUtf8(error.what()),Severity::Error);
+            QMessageBox::warning(calibrationPage, "标定配置", QString::fromUtf8(error.what()));
         }
     });
-    connect(save, &QPushButton::clicked, &dialog, [&] {
-        const auto path = QFileDialog::getSaveFileName(&dialog, "保存标定 JSON", "dual_laser_calibration.json", "标定 JSON (*.json)");
+    connect(save, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
+        const auto path = QFileDialog::getSaveFileName(calibrationPage, "保存标定 JSON", "dual_laser_calibration.json", "标定 JSON (*.json)");
         if (path.isEmpty())
             return;
         auto fields = calibrationOutputFields(*calibration);
@@ -501,36 +597,67 @@ void LivePanel::editCalibration()
         }
         QSaveFile file(path);
         const auto bytes = QJsonDocument(fields).toJson();
-        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-            QMessageBox::warning(&dialog, "标定配置", "保存标定 JSON 失败，请检查路径。");
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+            log->add("系统标定", "导出失败 " + path + "  " + file.errorString(), Severity::Error);
+            QMessageBox::warning(calibrationPage, "标定配置", "保存标定 JSON 失败，请检查路径。");
+        } else log->add("系统标定","已导出 " + path);
     });
-    connect(clear, &QPushButton::clicked, &dialog, [&] {
+    connect(clear, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
+        log->add("系统标定", "已清除当前标定配置。");
         calibration.reset();
         laserPlanes = {};
         updateSummary();
     });
-    QDialogButtonBox buttons(QDialogButtonBox::Close);
-    layout.addWidget(&buttons);
-    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    dialog.exec();
+    actions->addStretch();
+    layout->addStretch();
+}
+
+QString LivePanel::module() const
+{
+    switch (mode) {
+    case ExperimentMode::Track: return "实时跟踪";
+    case ExperimentMode::FindStart: return "起点定位";
+    case ExperimentMode::Capture: return "原图采集";
+    default: return "相机";
+    }
+}
+
+void LivePanel::notify(const QString &text, Severity severity)
+{
+    status.setText(text);
+    log->add(module(), text, severity);
+}
+
+void LivePanel::updateReadiness()
+{
+    const QString sn = camera.currentData().toString();
+    deviceState.setText(sn.isEmpty() ? "相机未选择" : "已选择 " + sn);
+    const auto ready = [&](int i) {
+        return !sn.isEmpty() && sn == regionCameraSerial && !fitRegion(fit[i]).isEmpty()
+            ? (fit[i].lowerSlopeSign > 0 ? "已选 · 向右" : "已选 · 向左") : "待框选";
+    };
+    regionState.setText(QString("起点线 %1　跟踪线 %2").arg(ready(0), ready(1)));
+    if (!worker.isRunning())
+        latest.setText(regionState.text());
 }
 
 void LivePanel::start(ExperimentMode requested)
 {
-    if (worker.isRunning())
+    if (worker.isRunning() || !taskInputs->isEnabled())
         return;
     const bool analyze = requested == ExperimentMode::FindStart || requested == ExperimentMode::Track;
     const int line = requested == ExperimentMode::Track ? 1 : 0;
     ExperimentSettings settings;
+    mode = requested;
     settings.mode = requested;
     settings.appearanceTrial = requested == ExperimentMode::FindStart && appearance.isChecked();
     settings.serial = camera.currentData().toString();
     if (settings.serial.isEmpty()) {
-        status.setText("请先刷新相机并选择本次使用的相机序列号。");
+        notify("请先到「设备调试」刷新相机并选择本次使用的相机序列号。", Severity::Warning);
         return;
     }
     if (analyze && (settings.serial != regionCameraSerial || fitRegion(fit[line]).isEmpty())) {
-        status.setText("请先预览整张图像，停止预览后，在「两条激光线选区」中框选本次要用的激光线。");
+        notify("请先到「设备调试」预览并停止，再框选本次要用的激光线。", Severity::Warning);
         return;
     }
     settings.fps = fps.value();
@@ -550,16 +677,30 @@ void LivePanel::start(ExperimentMode requested)
     }
     settings.useFixedBase = analyze && fixedBase.isChecked();
     settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
+    settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
     settings.searchRadiusMm = searchRadius.value();
-    mode = requested;
     stopRequested = false;
     markEndRequested = false;
     shownPreviewFrame.reset();
     imageCameraSerial = settings.serial;
     sensorView.showImage({});
+    deviceView.showImage({});
+    detected = converted = missing = 0;
+    intersectionFailed = false;
+    counts.clear();
+    deviceLatest.setText("等待相机首帧");
+    if (requested != ExperimentMode::Preview)
+        lastFolder.clear();
+    log->add(module(),QString("相机 %1  目标 %2 fps  %3").arg(settings.serial).arg(settings.fps)
+        .arg(settings.manualExposure ? QString("曝光 %1 µs  增益 %2 dB").arg(settings.exposureUs).arg(settings.gainDb) : "沿用相机曝光和增益"));
+    if (analyze)
+        log->add(module(), QString("选区 %1,%2 至 %3,%4  下半向%5  灰度阈值 %6  %7")
+            .arg(settings.fit.firstColumn).arg(settings.fit.firstRow).arg(settings.fit.endColumn).arg(settings.fit.endRow)
+            .arg(settings.fit.lowerSlopeSign > 0 ? "右" : "左").arg(settings.fit.minPeak)
+            .arg(settings.calibration && settings.calibration->plane ? "启用三维换算" : "仅像素"));
     trajectory.setRowCount(0);
     latest.setText("等待相机首帧");
-    status.setText(analyze && !settings.useFixedBase && mode == ExperimentMode::FindStart
+    notify(analyze && !settings.useFixedBase && mode == ExperimentMode::FindStart
         ? "正在接入相机。请在粗起点附近手动移动台架，搜索范围以你的实际扫描为准。"
         : "正在打开相机并开始采集…");
     setBusy(true, true);
@@ -579,6 +720,9 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
             sensorView.showRegions({});
         const QPointF marker = frame.pixel ? QPointF(frame.pixel->u, frame.pixel->v) : QPointF();
         sensorView.showImage(frame.image, marker, frame.pixel.has_value());
+        deviceView.showRegions(imageCameraSerial == regionCameraSerial && frame.image.size() == regionImageSize
+            ? std::array<QRect,2>{fitRegion(fit[0]),fitRegion(fit[1])} : std::array<QRect,2>{});
+        deviceView.showImage(frame.image, marker, frame.pixel.has_value());
         shownPreviewFrame = frame.deviceId;
     }
     const QString shown = shownPreviewFrame ? QString("  ·  画面帧号 %1").arg(*shownPreviewFrame) : QString();
@@ -587,8 +731,33 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     else
         latest.setText(QString("记录 %1 张，最新帧号 %2，采集后 %3 s%4。").arg(frame.index).arg(frame.deviceId)
                        .arg(value(frame.elapsedSeconds), shown));
+    deviceLatest.setText(latest.text());
+    const bool candidate = frame.status == "start_confirmed" || frame.status == "appearance_candidate";
+    if (frame.index == 1 && !candidate)
+        log->add("相机",QString("首帧 %1  %2 × %3  %4 s").arg(frame.deviceId).arg(frame.image.width()).arg(frame.image.height()).arg(value(frame.elapsedSeconds)));
+    if (!candidate && frame.index > 1 && !(frame.deviceId > previousFrame && frame.deviceId - previousFrame == 1)
+        && !(previousFrame == 65535 && frame.deviceId == 1))
+        log->add("相机",QString("帧号不连续 %1 → %2").arg(previousFrame).arg(frame.deviceId),Severity::Warning);
+    previousFrame = frame.deviceId;
     if (mode != ExperimentMode::Track && mode != ExperimentMode::FindStart)
         return;
+    if (!candidate) {
+        if (frame.pixel) {
+            if (!detected || missing)
+                log->add(module(),QString("帧 %1 检出折点 (%2, %3) px，前段未检出 %4 帧")
+                    .arg(frame.deviceId).arg(value(frame.pixel->u),value(frame.pixel->v)).arg(missing));
+            ++detected;
+            missing = 0;
+            converted += frame.position.has_value();
+            if (frame.status == "invalid_laser_intersection" && !intersectionFailed)
+                log->add("系统标定",QString("帧 %1 光平面求交失败，请检查标定及选区。").arg(frame.deviceId),Severity::Warning);
+            intersectionFailed = frame.status == "invalid_laser_intersection";
+        } else if (++missing == 1 || missing == 10) {
+            log->add(module(),QString("帧 %1 连续 %2 帧未检出 · %3").arg(frame.deviceId).arg(missing).arg(fitLabel(frame.status)),
+                     detected || (mode == ExperimentMode::Track && missing >= 10) ? Severity::Warning : Severity::Info);
+        }
+        counts.setText(QString("折点 %1 / %2    三维点 %3").arg(detected).arg(frame.index).arg(converted));
+    }
     if (mode == ExperimentMode::Track && frame.pixel && !markEndRequested && worker.isRunning())
         markEnd.setEnabled(true);
     QStringList fields{QString::number(frame.deviceId), value(frame.elapsedSeconds), {}, {}, {}, {}, fitLabel(frame.status)};

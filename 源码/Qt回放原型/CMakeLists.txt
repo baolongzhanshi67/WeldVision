@@ -3,7 +3,7 @@ project(WeldReplay LANGUAGES CXX)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
 set(OPENCV_SDK "D:/opencv/opencv/build" CACHE PATH "OpenCV Windows SDK build directory")
-set(WELD_REPLAY_EXECUTABLE "WeldReplay" CACHE STRING "Built executable name")
+set(WELD_REPLAY_EXECUTABLE "WeldVision" CACHE STRING "Built executable name")
 set(GALAXY_DEVELOPMENT_DEFAULT "$ENV{GALAXY_SDK_DEVELOPMENT}")
 if(NOT GALAXY_DEVELOPMENT_DEFAULT)
     set(GALAXY_DEVELOPMENT_DEFAULT "D:/GalaxySDK/Development")
@@ -16,8 +16,7 @@ add_executable(WeldReplay WIN32
     main.cpp
     replay_data.cpp
     weld_start.cpp
-    scan_workflow.cpp
-    scan_window.cpp
+    run_log.cpp
     live_experiment.cpp
     live_panel.cpp
     camera_calibration.cpp

@@ -127,6 +127,8 @@ public:
             {"fixed_camera_base_transform", settings.useFixedBase}, {"calibration_loaded", settings.calibration.has_value()},
             {"laser_plane_loaded", settings.calibration && settings.calibration->plane.has_value()},
             {"rough_x_mm", settings.rough.x}, {"rough_y_mm", settings.rough.y}, {"rough_z_mm", settings.rough.z},
+            {"rough_end_x_mm", settings.roughEnd.x}, {"rough_end_y_mm", settings.roughEnd.y},
+            {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
             {"rough_search_radius_mm", settings.searchRadiusMm}
         };
         QSaveFile setup(QDir(folder).filePath("experiment.json"));
@@ -252,7 +254,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             return QString::fromLocal8Bit(device.GetSN().c_str()) == settings.serial;
         });
         if (selected == devices.end())
-            return {QString("采集前未找到序列号 %1 的相机，请刷新相机并重新选择。").arg(settings.serial), {}};
+            return {QString("采集前未找到序列号 %1 的相机，请刷新相机并重新选择。").arg(settings.serial), {}, ExperimentSummary::Failure};
         if (stop)
             return {"已停止。", {}};
         operation = "打开所选相机";
@@ -263,14 +265,18 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             camera.setExposureAndGain(settings.exposureUs, settings.gainDb);
         camera.setFrameRate(settings.fps);
         const quint64 tickHz = camera.cameraTickHz();
-        if (!findStart)
+        if (!findStart) {
+            operation = "创建实验记录";
             files.open(settings, tickHz);
+        }
         operation = "启动图像采集";
         camera.start();
         const auto started = HostClock::now();
         operation = "读取相机图像";
-        if (findStart)
+        if (findStart) {
+            operation = "创建实验记录";
             files.open(settings, tickHz);
+        }
         weld::EntryDetector detector(0, deadline);
         std::deque<std::pair<int, ExperimentFrame>> recent;
         int sequence = 0;
@@ -284,6 +290,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                     break;
                 timeout = std::min(timeout, static_cast<std::uint32_t>(std::max(1.0, 1000 * remaining)));
             }
+            operation = "读取相机图像";
             CapturedFrame frame;
             try {
                 frame = camera.grabFrame(timeout);
@@ -310,6 +317,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             record.status = "frame";
             const QImage raw(frame.pixels.data(), frame.width, frame.height, frame.width, QImage::Format_Grayscale8);
             if (analyze) {
+                operation = "识别与坐标换算";
                 if (settings.calibration && (frame.width != settings.calibration->width || frame.height != settings.calibration->height))
                     throw std::runtime_error("实时图像尺寸与标定文件不一致，请核对相机图像设置。");
                 if (QSize(frame.width, frame.height) != settings.fitImageSize)
@@ -342,6 +350,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 record.image = findStart ? recent.back().second.image : raw.copy();
                 lastPreview = elapsed;
             }
+            operation = "保存实验数据";
             files.writeImage(frame, record, raw, tickHz);
             files.writeAnalysis(record);
             publish(record);
@@ -350,6 +359,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                         .arg(record.deviceId).arg(coordinateCount), files.folder};
 
             if (found) {
+                operation = "核验并保存起点";
                 auto item = std::find_if(recent.begin(), recent.end(), [&](const auto &sample) {
                     return sample.first == found->candidate->sequence;
                 });
@@ -362,7 +372,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                     if (!p || std::hypot(p->x - settings.rough.x, p->y - settings.rough.y, p->z - settings.rough.z) > settings.searchRadiusMm) {
                         candidate.status = "outside_rough_search";
                         files.writeAnalysis(candidate);
-                        return {"找起点结束，候选超出粗起点的搜索范围或无法换算。", files.folder};
+                        return {"找起点结束，候选超出粗起点的搜索范围或无法换算。", files.folder, ExperimentSummary::Notice};
                     }
                 }
                 files.writeAnalysis(candidate);
@@ -375,15 +385,15 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             }
         }
     } catch (CGalaxyException &error) {
-        return {sdkError(error, operation), files.folder};
+        return {sdkError(error, operation), files.folder, ExperimentSummary::Failure};
     } catch (const std::exception &error) {
-        return {QString::fromUtf8(error.what()), files.folder};
+        return {operation + " · " + QString::fromUtf8(error.what()), files.folder, ExperimentSummary::Failure};
     }
 
     if (findStart && settings.appearanceTrial && !stop)
-        return {appearanceMessage(appearance.result().status), files.folder};
+        return {appearanceMessage(appearance.result().status), files.folder, ExperimentSummary::Notice};
     if (findStart)
-        return {stop ? "已停止找起点。" : "实时精扫 5 秒内未确认起点，请检查条纹和扫描范围。", files.folder};
+        return {stop ? "已停止找起点。" : "实时精扫 5 秒内未确认起点，请检查条纹和扫描范围。", files.folder, ExperimentSummary::Notice};
     if (analyze)
         return {QString("跟踪结束。收到 %1 帧，有效折点 %2 个，毫米坐标 %3 个。")
                     .arg(frameCount).arg(validCount).arg(coordinateCount), files.folder};
@@ -393,5 +403,5 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
         summary += QString(" 实测 %1 帧/秒，帧号不连续 %2 次。")
             .arg((frameCount - 1) / (lastArrival - firstArrival), 0, 'f', 2).arg(discontinuities);
     }
-    return {summary, files.folder};
+    return {summary, files.folder, discontinuities ? ExperimentSummary::Notice : ExperimentSummary::Success};
 }

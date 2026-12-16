@@ -33,6 +33,7 @@ struct ExperimentSettings
     std::optional<CameraCalibration> calibration;
     bool useFixedBase = false;
     ScanPosition rough{0, 0, 0};
+    ScanPosition roughEnd{0, 0, 0};
     double searchRadiusMm = 10;
 };
 
@@ -52,6 +53,7 @@ struct ExperimentSummary
 {
     QString message;
     QString folder;
+    enum Outcome { Success, Notice, Failure } outcome = Success;
 };
 
 std::vector<CameraDevice> discoverCameras();

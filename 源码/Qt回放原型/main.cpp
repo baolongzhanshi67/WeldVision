@@ -1,5 +1,5 @@
 #include "replay_data.h"
-#include "scan_window.h"
+#include "run_log.h"
 #include "live_panel.h"
 
 #include <QtWidgets>
@@ -47,17 +47,13 @@ QString recordedStatus(const QJsonObject &row)
 class ReplayWindow : public QWidget
 {
 public:
-    ReplayWindow()
+    explicit ReplayWindow(RunLog *logger) : log(logger)
     {
         setWindowTitle("焊缝精定位 · 离线回放");
         resize(1150, 740);
         layout = new QVBoxLayout(this);
-        layout->setContentsMargins(22, 18, 22, 16);
-        layout->setSpacing(11);
-        auto title = new QLabel("焊缝识别回放");
-        title->setObjectName("title");
-        layout->addWidget(title);
-
+        layout->setContentsMargins(12, 10, 12, 10);
+        layout->setSpacing(6);
         auto sources = new QHBoxLayout;
         folderField.setReadOnly(true);
         folderField.setPlaceholderText("选择包含逐帧识别结果或原图的实验目录");
@@ -143,7 +139,7 @@ public:
         auto panel = new QWidget;
         auto previewLayout = new QVBoxLayout(panel);
         previewLayout->setContentsMargins(0, 0, 0, 0);
-        preview.setMinimumSize(355, 225);
+        preview.setMinimumSize(300, 155);
         previewLayout->addWidget(&preview, 1);
         caption.setWordWrap(true);
         caption.setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -211,7 +207,7 @@ public:
             const int sign = refitDirection.currentData().toInt();
             setBusy(true);
             const QString previous = status.text();
-            status.setText("正在按原选区逐帧重算，原始记录保持不变…");
+            report("正在按原选区逐帧重算，原始记录保持不变…");
             replayWatcher.setFuture(QtConcurrent::run([folder = activeFolder, input = frames, sign, previous]() -> ReplayOutcome {
                 try {
                     return {QJsonObject{{"refit", sign}, {"frames", refitRecording(folder, input, sign)}}, {}};
@@ -223,7 +219,7 @@ public:
         connect(&replayWatcher, &QFutureWatcher<ReplayOutcome>::finished, this, [this] {
             const auto outcome = replayWatcher.result();
             if (!outcome.error.isEmpty())
-                status.setText(outcome.error);
+                report(outcome.error, Severity::Error);
             else if (outcome.result.contains("refit"))
                 showRecordedResultsTable(outcome.result["frames"].toArray(), {}, outcome.result["refit"].toInt());
             else
@@ -236,6 +232,15 @@ public:
     {
         if (openButton.isEnabled() && !replayWatcher.isRunning())
             loadFolder(folder, false);
+        else
+            report("回放正在计算，完成后请再次点击回放本次结果。", Severity::Warning);
+    }
+
+protected:
+    void hideEvent(QHideEvent *event) override
+    {
+        stopPlayback();
+        QWidget::hideEvent(event);
     }
 
 private:
@@ -276,6 +281,7 @@ private:
                 }
             }
 
+            log->add("实验回放", "加载 " + QDir::toNativeSeparators(folder));
             activeFolder = folder;
             frames = std::move(sourceFrames);
             recordedResults = showRecordedResults;
@@ -291,7 +297,7 @@ private:
             else
                 showManifest(demo);
         } catch (const std::exception &error) {
-            status.setText(QString::fromUtf8(error.what()));
+            report(QString::fromUtf8(error.what()), Severity::Error);
         }
         setBusy(false);
     }
@@ -339,7 +345,7 @@ private:
             summary += " 这组未保存原图，可查看逐帧结果。";
         else if (!complete)
             summary += QString(" 仅匹配 %1 张原图，无法整组重算。").arg(paths.size());
-        status.setText(summary);
+        report(summary, manifestError.isEmpty() && found > 0 ? Severity::Info : Severity::Warning);
         summarizeScan();
         play.setEnabled(tableResults.size() > 1);
         showTable(-1, -1, true);
@@ -373,20 +379,21 @@ private:
         if (lastGood+1 < tableResults.size())
             detail += QString("到第 %1 帧时出现中断，需核实是否已离开焊缝。").arg(tableResults[lastGood+1].toObject()["pair"].toInt());
         analysis.setText(prefix + detail);
+        log->add("实验回放", detail);
     }
 
     void runReplay()
     {
         if (!paths.contains(first.value()) || !paths.contains(last.value()) ||
             first.value() > last.value() || roiTop.value() >= roiBottom.value()) {
-            status.setText("请检查起止帧与拟合行范围。");
+            report("请检查起止帧与拟合行范围。");
             return;
         }
         const int begin = first.value();
         const int end = last.value();
         const weld::FitOptions options{roiTop.value(), roiBottom.value(), direction.currentData().toInt()};
         setBusy(true);
-        status.setText("正在读取原图并拟合条纹…");
+        report("正在读取原图并拟合条纹…");
         replayWatcher.setFuture(QtConcurrent::run([recording = frames, begin, end, options]() -> ReplayOutcome {
             try {
                 return {replayFrames(recording, begin, end, options), {}};
@@ -418,7 +425,7 @@ private:
             roiBottom.setValue(1450);
             direction.setCurrentIndex(0);
         }
-        status.setText(QString("已加载 %1 帧。请根据原图确认拟合行范围和条纹方向。").arg(frames.size()));
+        report(QString("已加载 %1 帧。请根据原图确认拟合行范围和条纹方向。").arg(frames.size()));
         showTable(first.value(), -1, false);
     }
 
@@ -443,7 +450,7 @@ private:
             };
             summary = messages.value(result["status"].toString(), "起点未确认") + "。";
         }
-        status.setText(summary + QString("分析 %1 帧，读图与拟合中位耗时 %2 ms/帧。")
+        report(summary + QString("分析 %1 帧，读图与拟合中位耗时 %2 ms/帧。")
                        .arg(tableResults.size()).arg(result["median_fit_ms"].toDouble(), 0, 'f', 0));
         showTable(candidate, confirmation, true);
     }
@@ -538,6 +545,13 @@ private:
         playbackTimer.start(qRound(std::clamp(1000 * delta, 1.0, double(std::numeric_limits<int>::max()))));
     }
 
+    RunLog *log;
+    void report(const QString &text, Severity level = Severity::Info)
+    {
+        status.setText(text);
+        log->add("实验回放", text, level);
+    }
+
     QVBoxLayout *layout;
     QLineEdit folderField;
     QWidget startControls, transport;
@@ -564,29 +578,12 @@ private:
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
-    QPointer<ReplayWindow> replay;
-    const auto openReplay = [&replay] {
-        if (!replay) {
-            replay = new ReplayWindow;
-            replay->setAttribute(Qt::WA_DeleteOnClose);
-        }
-        replay->show();
-        replay->raise();
-        replay->activateWindow();
-    };
-    QTabWidget workbench;
-    workbench.setWindowTitle("焊缝线扫精定位 · 实验工作台 · 12.16");
-    workbench.resize(1240, 825);
-    LivePanel livePanel([&](const QString &folder) {
-        openReplay();
-        replay->openRecording(folder);
-    });
-    ScanWindow scanWindow(openReplay);
-    workbench.addTab(&livePanel, "实机实验");
-    workbench.addTab(&scanWindow, "双侧流程仿真");
-    auto *replayButton = new QPushButton("打开回放");
-    QObject::connect(replayButton, &QPushButton::clicked, &workbench, openReplay);
-    workbench.setCornerWidget(replayButton);
+    app.setApplicationName("WeldVision");
+    auto *log = new RunLog;
+    auto *replay = new ReplayWindow(log);
+    LivePanel workbench(replay, log, [replay](const QString &folder) { replay->openRecording(folder); });
+    workbench.setWindowTitle("焊缝视觉精定位系统");
+    workbench.resize(QSize(1280, 840).boundedTo(app.primaryScreen()->availableGeometry().size() - QSize(24, 60)));
     workbench.show();
     return app.exec();
 }

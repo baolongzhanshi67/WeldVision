@@ -1,6 +1,7 @@
 #pragma once
 
 #include "image_preview.h"
+#include "run_log.h"
 #include "live_experiment.h"
 
 #include <QtWidgets>
@@ -12,24 +13,35 @@
 class LivePanel : public QWidget
 {
 public:
-    explicit LivePanel(const std::function<void(const QString &)> &replayResult);
+    LivePanel(QWidget *replayPage, RunLog *log, const std::function<void(const QString &)> &replayResult);
     ~LivePanel() override;
 
 private:
     void refreshDevices();
     void selectOutputFolder();
     void editFitSettings();
-    void editCalibration();
+    void setupCalibration();
+    void updateReadiness();
+    void notify(const QString &text, Severity severity = Severity::Info);
+    QString module() const;
     void start(ExperimentMode mode);
     void showFrame(const ExperimentFrame &frame);
     void setBusy(bool busy, bool activeStream);
 
-    QWidget inputs;
+    RunLog *log;
+    QTabWidget *tabs;
+    QWidget *taskInputs, *calibrationPage;
+    QLabel deviceState, counts, regionState, deviceLatest;
+    ImagePreview deviceView;
+    int detected = 0, converted = 0, missing = 0;
+    quint64 previousFrame = 0;
+    bool intersectionFailed = false;
+    QWidget *inputs;
     QComboBox camera;
     QCheckBox manualExposure, trackingImages, fixedBase, appearance;
     QDoubleSpinBox fps, exposure, gain, searchRadius;
     QSpinBox imageCount, trackingLimit;
-    std::array<QDoubleSpinBox, 3> rough;
+    std::array<QDoubleSpinBox, 3> rough, roughEnd;
     QLineEdit outputFolder;
     QLabel status, latest, calibrationState;
     QPushButton preview, capture, seek, track, markEnd, stop, openOutput, replayOutput;
