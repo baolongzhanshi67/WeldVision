@@ -44,6 +44,58 @@ QString recordedStatus(const QJsonObject &row)
 
 }  // namespace
 
+class FrameStrip : public QSlider
+{
+public:
+    FrameStrip() : QSlider(Qt::Horizontal)
+    {
+        setFixedHeight(24);
+        setToolTip("拖动定位。青色表示检出折点，橙色表示未检出，灰色表示未分析。");
+        setAccessibleName("回放进度");
+    }
+    void setFrames(const QJsonArray &rows,bool analyzed)
+    {
+        colors.clear();
+        for (const auto &row : rows)
+            colors.push_back(!analyzed ? QColor("#99afbf") :
+                hasPixelPoint(row.toObject()) ? QColor("#198577") : QColor("#dca46c"));
+        setRange(0,std::max(0,int(colors.size())-1));
+        update();
+    }
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        const double w=width()-12;
+        p.fillRect(QRectF(6,7,w,10),QColor("#c6d5df"));
+        if(colors.empty()) return;
+        for (int i=0;i<int(colors.size());++i)
+            p.fillRect(QRectF(6+w*i/colors.size(),7,w/colors.size()+.5,10),colors[i]);
+        const double x=6+w*(value()+.5)/colors.size();
+        p.setPen(QPen(Qt::white,1.5));
+        p.setBrush(QColor("#173e55"));
+        p.drawRoundedRect(QRectF(x-4,1,8,22),3,3);
+    }
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button()==Qt::LeftButton) {
+            setSliderDown(true);
+            seekAt(event->position().x());
+        }
+    }
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (isSliderDown()) seekAt(event->position().x());
+    }
+    void mouseReleaseEvent(QMouseEvent *) override { setSliderDown(false); }
+private:
+    void seekAt(double x)
+    {
+        setValue(std::clamp(int((x-6)*colors.size()/std::max(1,width()-12)),0,maximum()));
+    }
+    std::vector<QColor> colors;
+};
+
 class ReplayWindow : public QWidget
 {
 public:
@@ -51,9 +103,30 @@ public:
     {
         setWindowTitle("焊缝精定位 · 离线回放");
         resize(1150, 740);
-        layout = new QVBoxLayout(this);
-        layout->setContentsMargins(12, 10, 12, 10);
+        auto *root = new QHBoxLayout(this);
+        root->setContentsMargins(9,8,9,8);
+        auto *split = new QSplitter;
+        split->setChildrenCollapsible(false);
+        root->addWidget(split);
+        auto *panel = new QWidget;
+        auto *imageArea = new QVBoxLayout(panel);
+        imageArea->setContentsMargins(0,0,0,0);
+        imageArea->setSpacing(4);
+        preview.setMinimumSize(310,220);
+        preview.setObjectName("replayPreview");
+        preview.setEmptyMessage("选择实验目录或加载手推示例");
+        imageArea->addWidget(&preview,1);
+        imageArea->addWidget(preview.viewTools(true));
+        split->addWidget(panel);
+        auto *sidebar = new QWidget;
+        sidebar->setMinimumWidth(425);
+        layout = new QVBoxLayout(sidebar);
+        layout->setContentsMargins(6,0,0,0);
         layout->setSpacing(6);
+        split->addWidget(sidebar);
+        split->setStretchFactor(0,3);
+        split->setStretchFactor(1,2);
+        split->setSizes({640,465});
         auto sources = new QHBoxLayout;
         folderField.setReadOnly(true);
         folderField.setPlaceholderText("选择包含逐帧识别结果或原图的实验目录");
@@ -61,7 +134,7 @@ public:
         demoButton.setText("加载旧扫描示例");
         demoButton.setObjectName("demoButton");
         demoButton.setVisible(QFileInfo::exists(QDir(sampleRecordingFolder()).filePath("frames.csv")));
-        sources->addWidget(&folderField, 1);
+        folderField.setMinimumWidth(0);
         sources->addWidget(&openButton);
         sources->addWidget(&demoButton);
         const auto handSample = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../样例/单激光手推");
@@ -75,6 +148,8 @@ public:
             handButton.hide();
         }
         layout->addLayout(sources);
+        layout->addWidget(&folderField);
+        startControls.hide();
 
         auto controls = new QGridLayout(&startControls);
         addControl(controls, 0, "起始帧", first);
@@ -91,10 +166,11 @@ public:
         runButton.setText("运行 5 秒窗口回放");
         runButton.setObjectName("runButton");
         runButton.setEnabled(false);
-        controls->addWidget(&runButton, 1, 5);
+        controls->setContentsMargins(0,0,0,0);
+        controls->addWidget(&runButton, 3, 2);
         layout->addWidget(&startControls);
 
-        auto *transportLayout = new QHBoxLayout(&transport);
+        auto *transportLayout = new QGridLayout(&transport);
         transportLayout->setContentsMargins(0, 0, 0, 0);
         play.setText("播放");
         play.setObjectName("playRecording");
@@ -109,13 +185,45 @@ public:
         analysis.setTextInteractionFlags(Qt::TextSelectableByMouse);
         analysis.hide();
         nextMiss.setObjectName("nextMiss");
-        transportLayout->addWidget(&play);
-        transportLayout->addWidget(&nextMiss);
-        transportLayout->addWidget(&jumpEntry);
-        transportLayout->addStretch();
-        transportLayout->addWidget(&refitDirection);
-        transportLayout->addWidget(&refit);
-        transportLayout->addWidget(&restore);
+        auto *jump = new QHBoxLayout;
+        jump->addWidget(&jumpEntry);
+        jump->addWidget(&nextMiss);
+        transportLayout->addLayout(jump,0,0,1,3);
+        transportLayout->addWidget(&refitDirection,1,0);
+        transportLayout->addWidget(&refit,1,1);
+        transportLayout->addWidget(&restore,1,2);
+        auto *navigation = new QHBoxLayout;
+        back.setText("上一帧");
+        forward.setText("下一帧");
+        speed.addItem("0.25 ×",.25);
+        speed.addItem("0.5 ×",.5);
+        speed.addItem("1 ×",1.);
+        speed.addItem("2 ×",2.);
+        speed.setCurrentIndex(2);
+        for (auto *button : {&back,&play,&forward})
+            navigation->addWidget(button);
+        navigation->addWidget(&speed);
+        navigation->addStretch();
+        auto *legend = new QLabel("<span style='color:#107267'>■ 检出</span>　<span style='color:#975119'>■ 未检出</span>");
+        legend->setStyleSheet("font-size:12px");
+        navigation->addWidget(legend);
+        navigation->addSpacing(8);
+        navigation->addWidget(&counter);
+        imageArea->addWidget(&strip);
+        imageArea->addLayout(navigation);
+        strip.setObjectName("timeline");
+        play.setEnabled(false);
+        back.setEnabled(false);
+        forward.setEnabled(false);
+        strip.setEnabled(false);
+        connect(&back,&QPushButton::clicked,this,[this]{ step(-1); });
+        connect(&forward,&QPushButton::clicked,this,[this]{ step(1); });
+        connect(&strip,&QSlider::sliderPressed,this,[this]{stopPlayback();});
+        connect(&strip,&QSlider::valueChanged,this,[this](int row){
+            stopPlayback();
+            if (row>=0 && row<table.rowCount()) table.selectRow(row);
+        });
+        connect(&speed,&QComboBox::currentIndexChanged,this,[this]{queueNextFrame();});
         transport.hide();
         layout->addWidget(&transport);
         playbackTimer.setSingleShot(true);
@@ -136,27 +244,20 @@ public:
         table.setEditTriggers(QAbstractItemView::NoEditTriggers);
         table.setAlternatingRowColors(true);
 
-        auto panel = new QWidget;
-        auto previewLayout = new QVBoxLayout(panel);
-        previewLayout->setContentsMargins(0, 0, 0, 0);
-        preview.setMinimumSize(300, 155);
-        previewLayout->addWidget(&preview, 1);
+        table.setMinimumHeight(74);
+        table.setSelectionMode(QAbstractItemView::SingleSelection);
+        table.setHorizontalHeaderLabels({"序号","帧号","时间 s","识别状态"});
+        table.setWordWrap(false);
+        layout->addWidget(&table,1);
         caption.setWordWrap(true);
         caption.setTextInteractionFlags(Qt::TextSelectableByMouse);
-        previewLayout->addWidget(&caption);
-        auto split = new QSplitter;
-        split->setChildrenCollapsible(false);
-        split->addWidget(&table);
-        split->addWidget(panel);
-        split->setStretchFactor(1, 1);
-        split->setSizes({405, 695});
-        layout->addWidget(split, 1);
+        layout->addWidget(&caption);
         setStyleSheet(R"(
             QWidget { font: 14px "Microsoft YaHei UI"; color: #20313d; }
-            ReplayWindow, QWidget { background-color: #f4f7fa; }
+
             QLabel#title { font-size: 26px; font-weight: bold; color: #17313d; }
-            QLabel#status { background: #e7eef4; border-radius: 5px; padding: 10px; }
-            QPushButton, QLineEdit, QSpinBox, QComboBox { min-height: 28px; padding: 2px 7px; }
+            QLabel#status { background: #e7eef4; border-radius: 5px; padding: 6px; }
+            QPushButton, QLineEdit, QSpinBox, QComboBox { min-height: 24px; padding: 2px 7px; }
             QPushButton#runButton { background: #12665d; color: white; border-radius: 4px; padding: 4px 14px; }
             QPushButton#runButton:disabled { background: #c4d3d2; color: #344c4b; }
             QTableWidget { background: white; alternate-background-color: #eef4f8; }
@@ -198,8 +299,10 @@ public:
         });
         connect(&jumpEntry, &QPushButton::clicked, this, [this] {
             stopPlayback();
-            if (entryRow >= 0)
+            if (entryRow >= 0) {
                 table.selectRow(entryRow);
+                table.scrollToItem(table.item(entryRow,0),QAbstractItemView::PositionAtCenter);
+            }
         });
         connect(&restore, &QPushButton::clicked, this, [this] { loadFolder(activeFolder, false); });
         connect(&refit, &QPushButton::clicked, this, [this] {
@@ -246,13 +349,16 @@ protected:
 private:
     void addControl(QGridLayout *grid, int column, const QString &label, QWidget &field)
     {
-        grid->addWidget(new QLabel(label), 0, column);
-        grid->addWidget(&field, 1, column);
+        grid->addWidget(new QLabel(label), (column/3)*2, column%3);
+        grid->addWidget(&field, (column/3)*2+1, column%3);
     }
 
     void setBusy(bool busy)
     {
+        if (busy) stopPlayback();
         transport.setEnabled(!busy);
+        play.setEnabled(!busy && tableResults.size()>1);
+        strip.setEnabled(!busy && tableResults.size()>1);
         openButton.setEnabled(!busy);
         demoButton.setEnabled(!busy);
         handButton.setEnabled(!busy);
@@ -289,9 +395,11 @@ private:
             transport.setVisible(recordedResults);
             analysis.setVisible(recordedResults);
             refitDirection.setCurrentIndex(recordedDirection(folder) == -1 ? 1 : 0);
+            preview.resetZoom();
             preview.showRegions({});
             preview.setEmptyMessage(recordedResults ? "本帧原图不可用" : "等待读取原图");
             folderField.setText(QDir::toNativeSeparators(activeFolder));
+            folderField.setToolTip(folderField.text());
             if (recordedResults)
                 showRecordedResultsTable(std::move(analysisRows), manifestError);
             else
@@ -356,7 +464,7 @@ private:
         entryRow = stableRow = -1;
         const auto entry = replayAppearance(tableResults);
         jumpEntry.setEnabled(entry.candidate.has_value());
-        const QString prefix = "单线回放试验 · 前 5 秒按录制时间判断进入，未计处理耗时。";
+        const QString prefix = "前 5 秒离线试验（不计处理耗时）　";
         if (!entry.candidate) {
             analysis.setText(prefix + appearanceMessage(entry.status));
             return;
@@ -457,6 +565,11 @@ private:
 
     void showTable(int selected, int confirmation, bool analyzed)
     {
+        stopPlayback();
+        {
+            QSignalBlocker blocker(&strip);
+            strip.setFrames(tableResults,analyzed);
+        }
         table.blockSignals(true);
         table.clearContents();
         table.setRowCount(tableResults.size());
@@ -500,7 +613,15 @@ private:
     {
         if (table.currentRow() < 0 || table.currentRow() >= tableResults.size())
             return;
-        const auto row = tableResults[table.currentRow()].toObject();
+        const int current = table.currentRow();
+        back.setEnabled(current>0);
+        forward.setEnabled(current+1<table.rowCount());
+        counter.setText(QString("%1 / %2").arg(current+1).arg(table.rowCount()));
+        {
+            QSignalBlocker blocker(&strip);
+            strip.setValue(current);
+        }
+        const auto row = tableResults[current].toObject();
         const int number = row["pair"].toInt();
         const QString file = paths.value(number);
         const bool hasPoint = hasPixelPoint(row);
@@ -512,10 +633,17 @@ private:
             const QString image = preview.currentImage().isNull() ? "本帧原图不可用" : QFileInfo(file).fileName();
             caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
             nextMiss.setEnabled(nextMissRow() >= 0);
-            queueNextFrame();
         } else {
             caption.setText(QString("第 %1 帧  ·  %2").arg(number).arg(QFileInfo(file).fileName()));
         }
+        queueNextFrame();
+    }
+
+    void step(int delta)
+    {
+        stopPlayback();
+        const int row = table.currentRow() + delta;
+        if (row>=0 && row<table.rowCount()) table.selectRow(row);
     }
 
     int nextMissRow() const
@@ -542,7 +670,7 @@ private:
         }
         const double delta = tableResults[index + 1].toObject()["arrival_s"].toDouble() -
                              tableResults[index].toObject()["arrival_s"].toDouble();
-        playbackTimer.start(qRound(std::clamp(1000 * delta, 1.0, double(std::numeric_limits<int>::max()))));
+        playbackTimer.start(qRound(std::clamp(1000 * delta / speed.currentData().toDouble(), 1.0, double(std::numeric_limits<int>::max()))));
     }
 
     RunLog *log;
@@ -556,7 +684,10 @@ private:
     QLineEdit folderField;
     QWidget startControls, transport;
     QPushButton openButton, handButton, demoButton, runButton, play, nextMiss, jumpEntry, refit, restore;
-    QComboBox refitDirection;
+    FrameStrip strip;
+    QPushButton back, forward;
+    QLabel counter;
+    QComboBox refitDirection, speed;
     QLabel analysis;
     int entryRow = -1, stableRow = -1;
     QTimer playbackTimer;

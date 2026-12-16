@@ -4,6 +4,12 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWidget>
+#include <QWheelEvent>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <algorithm>
+#include <cmath>
 
 #include <array>
 #include <functional>
@@ -19,10 +25,59 @@ public:
 
     void showImage(const QImage &source, const QPointF &point = {}, bool showPoint = false)
     {
+        if (!source.isNull() && source.size() != originalSize) {
+            originalSize = source.size();
+            resetZoom();
+        }
         image = source;
         marker = point;
         mark = showPoint;
+        if (pointButton)
+            pointButton->setEnabled(mark && !image.isNull());
         update();
+    }
+
+    void resetZoom()
+    {
+        factor = 1;
+        center = {0.5,0.5};
+        pan.reset();
+        unsetCursor();
+        update();
+    }
+
+    QWidget *viewTools(bool allowPoint = false)
+    {
+        auto *tools = new QWidget;
+        auto *row = new QHBoxLayout(tools);
+        row->setContentsMargins(0,0,0,0);
+        hint = new QLabel("滚轮缩放 · 拖动平移");
+        hint->setObjectName("pixelReadout");
+        hint->setToolTip("指向图像查看原图像素坐标和灰度。255 为灰度上限。双击恢复全图。");
+        setMouseTracking(true);
+        hint->setStyleSheet("color:#486677;font-size:13px");
+        hint->setMinimumWidth(135);
+        hint->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        row->addWidget(hint,1);
+
+        if (allowPoint) {
+            auto *focus = new QPushButton("放大折点");
+            focus->setToolTip("以当前帧折点为中心放大，切帧时保持同一观察区域");
+            connect(focus, &QPushButton::clicked, this, [this] {
+                if (!mark || image.isNull()) return;
+                factor = 4;
+                center = {marker.x()/image.width(), marker.y()/image.height()};
+                clampCenter();
+                update();
+            });
+            pointButton = focus;
+            focus->setEnabled(false);
+            row->addWidget(focus);
+        }
+        auto *fit = new QPushButton("适应窗口");
+        connect(fit, &QPushButton::clicked, this, &ImagePreview::resetZoom);
+        row->addWidget(fit);
+        return tools;
     }
 
     const QImage &currentImage() const { return image; }
@@ -49,7 +104,25 @@ protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter painter(this);
-        painter.fillRect(rect(), QColor("#172630"));
+        const auto area = viewport();
+        if (hint) {
+            const auto cursor = mapFromGlobal(QCursor::pos());
+            if (area.contains(cursor) && !image.isNull() && underMouse()) {
+                const auto target = imageTarget();
+                const auto local = cursor - target.topLeft();
+                const int u = int((local.x()+.5)*image.width()/target.width());
+                const int v = int((local.y()+.5)*image.height()/target.height());
+                if (image.valid(u,v)) {
+                    const int gray = qGray(image.pixel(u,v));
+                    hint->setText(QString("(%1, %2)  灰度 %3%4").arg(u).arg(v).arg(gray).arg(gray==255 ? " · 满值" : ""));
+                }
+            } else {
+                hint->setText("滚轮缩放 · 拖动平移");
+            }
+        }
+        painter.fillRect(rect(), QColor("#e5edf2"));
+        painter.setClipRect(area);
+        painter.fillRect(area, QColor("#172630"));
         if (image.isNull()) {
             painter.setPen(QColor("#cddbe5"));
             painter.drawText(rect(), Qt::AlignCenter, emptyMessage);
@@ -84,6 +157,13 @@ protected:
 
     void mousePressEvent(QMouseEvent *event) override
     {
+        if (!regionSelected && !image.isNull() && factor > 1 && event->button() == Qt::LeftButton
+            && viewport().contains(event->position().toPoint())) {
+            pan = event->position();
+            setCursor(Qt::ClosedHandCursor);
+            event->accept();
+            return;
+        }
         if (!regionSelected || image.isNull() || event->button() != Qt::LeftButton ||
             !imageTarget().contains(event->position().toPoint())) {
             QWidget::mousePressEvent(event);
@@ -96,6 +176,16 @@ protected:
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
+        if (hint) update();
+        if (pan) {
+            const auto delta = event->position() - *pan;
+            pan = event->position();
+            const auto size = imageTarget().size();
+            center -= QPointF(delta.x()/size.width(),delta.y()/size.height());
+            clampCenter();
+            update();
+            return;
+        }
         if (!dragStart) {
             QWidget::mouseMoveEvent(event);
             return;
@@ -106,6 +196,11 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
+        if (pan && event->button() == Qt::LeftButton) {
+            pan.reset();
+            unsetCursor();
+            return;
+        }
         if (!dragStart || event->button() != Qt::LeftButton) {
             QWidget::mouseReleaseEvent(event);
             return;
@@ -124,12 +219,61 @@ protected:
                            .intersected(image.rect()));
     }
 
+    void leaveEvent(QEvent *event) override
+    {
+        QWidget::leaveEvent(event);
+        if (hint) hint->setText("滚轮缩放 · 拖动平移");
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        if (!regionSelected && event->button() == Qt::LeftButton)
+            resetZoom();
+    }
+
+    void wheelEvent(QWheelEvent *event) override
+    {
+        const auto area = viewport();
+        if (regionSelected || image.isNull() || !area.contains(event->position().toPoint())) {
+            event->ignore();
+            return;
+        }
+        const auto next = std::clamp(factor * std::pow(1.25, event->angleDelta().y()/120.), 1., 12.);
+        const auto delta = event->position() - QRectF(area).center();
+        center += QPointF(delta.x()/area.width(),delta.y()/area.height()) * (1/factor - 1/next);
+        factor = next;
+        clampCenter();
+        update();
+        event->accept();
+    }
+
 private:
+    void clampCenter()
+    {
+        const double edge = .5/factor;
+        center = {std::clamp(center.x(),edge,1-edge), std::clamp(center.y(),edge,1-edge)};
+    }
+
+    QRect viewport() const
+    {
+        const auto size = originalSize.scaled(this->size(), Qt::KeepAspectRatio);
+        return {(width()-size.width())/2,(height()-size.height())/2,size.width(),size.height()};
+    }
+
     QRect imageTarget() const
     {
-        const QSize size = image.size().scaled(this->size(), Qt::KeepAspectRatio);
-        return {(width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height()};
+        const auto area = viewport();
+        const auto size = area.size()*factor;
+        return {area.x()+qRound(area.width()*.5-center.x()*size.width()),
+                area.y()+qRound(area.height()*.5-center.y()*size.height()),size.width(),size.height()};
     }
+
+    QSize originalSize{2448,2048};
+    double factor = 1;
+    QPointF center{.5,.5};
+    std::optional<QPointF> pan;
+    QPushButton *pointButton = nullptr;
+    QLabel *hint = nullptr;
 
     QImage image;
     QString emptyMessage = "等待读取原图";

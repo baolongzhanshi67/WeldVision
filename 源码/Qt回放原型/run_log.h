@@ -19,6 +19,6 @@ private:
     QComboBox filter;
     QLineEdit search;
     QCheckBox follow;
-    QLabel saved;
+    QLabel saved, recent;
     QString directory;
 };

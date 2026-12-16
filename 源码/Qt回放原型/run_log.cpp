@@ -10,6 +10,13 @@ RunLog::RunLog()
     auto *title = new QLabel("运行日志");
     title->setObjectName("section");
     bar->addWidget(title);
+    auto *toggle = new QPushButton;
+    toggle->setObjectName("toggleLog");
+    toggle->setCheckable(true);
+    bar->addWidget(toggle);
+    recent.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    recent.setTextFormat(Qt::PlainText);
+    bar->addWidget(&recent,2);
     filter.addItems({"全部级别", "警告和错误", "仅错误"});
     filter.setObjectName("logFilter");
     bar->addWidget(&filter);
@@ -34,6 +41,17 @@ RunLog::RunLog()
     view.setMinimumHeight(52);
     view.setStyleSheet("background:#142c3c;color:#dfeff6;border:none;padding:4px;font:13px 'Microsoft YaHei UI'");
     box->addWidget(&view);
+    const auto expand = [this,toggle,open,copy](bool expanded) {
+        toggle->setText(expanded ? "收起日志" : "展开日志");
+        for (QWidget *widget : QList<QWidget*>{&view,&filter,&search,&follow,&saved,copy,open})
+            widget->setVisible(expanded);
+        recent.setVisible(!expanded);
+        setMaximumHeight(expanded ? QWIDGETSIZE_MAX : 36);
+        if (auto *splitter = qobject_cast<QSplitter*>(parentWidget()))
+            splitter->setSizes({splitter->height()-(expanded ? 155 : 36),expanded ? 155 : 36});
+    };
+    connect(toggle,&QPushButton::toggled,this,expand);
+    expand(false);
     connect(&filter,&QComboBox::currentIndexChanged,this,[this]{ refresh(); });
     connect(&search,&QLineEdit::textChanged,this,[this]{ refresh(); });
     connect(&follow,&QCheckBox::toggled,this,[this](bool on){
@@ -79,6 +97,10 @@ void RunLog::add(const QString &module, QString text, Severity severity)
     const QString level = severity == Severity::Error ? "错误" : severity == Severity::Warning ? "警告" : "信息";
     text.replace('\n',' ').replace('\r',' ');
     Line line{QString("[%1] [%2] [%3] %4").arg(now.toString("HH:mm:ss.zzz"),level,module,text), severity};
+    recent.setText(line.message);
+    recent.setToolTip(line.message);
+    recent.setStyleSheet(severity == Severity::Error ? "color:#a92d25" :
+                         severity == Severity::Warning ? "color:#99510e" : "color:#31576a");
     history.push_back(line);
     if (history.size() > 2000) {
         // Evict in batches to keep filtered views in sync without redrawing on every frame.
