@@ -87,4 +87,19 @@ private:
     EntryResult confirmed;
 };
 
+// Bench trial only. A single leading run without a joint may arm this detector.
+// Never re-arm on loss and recovery inside an already visible seam.
+class AppearanceDetector
+{
+public:
+    bool push(const Observation &frame, bool backgroundStripe);
+    EntryResult result() const { return outcome; }
+private:
+    EntryResult outcome;
+    int previous = 0, background = 0, visible = 0;
+    double lastTime = 0, ready = 0;
+    bool ended = false;
+    std::deque<Observation> points;
+};
+
 }  // namespace weld

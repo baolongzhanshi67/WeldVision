@@ -30,6 +30,7 @@ QString recordedStatus(const QJsonObject &row)
     const auto reason = row["reason"].toString();
     static const QHash<QString, QString> labels{
         {"joint", "有效折点"},
+        {"appearance_candidate", "进入候选（待核实）"},
         {"manual_end", "人工标记终点"},
         {"start_confirmed", "起点候选已确认"},
         {"outside_rough_search", "候选超出粗定位范围或无法换算"},
@@ -67,6 +68,16 @@ public:
         sources->addWidget(&folderField, 1);
         sources->addWidget(&openButton);
         sources->addWidget(&demoButton);
+        const auto handSample = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../样例/单激光手推");
+        const auto localScan = QDir(defaultExperimentFolder()).filePath("20261211_181734_975_e95c16e9");
+        const auto sample = QDir(handSample).exists("path_points.csv") ? handSample : localScan;
+        if (QDir(sample).exists("path_points.csv")) {
+            handButton.setText("加载手推示例");
+            sources->addWidget(&handButton);
+            connect(&handButton, &QPushButton::clicked, this, [this, sample] { loadFolder(QDir::cleanPath(sample), false); });
+        } else {
+            handButton.hide();
+        }
         layout->addLayout(sources);
 
         auto controls = new QGridLayout(&startControls);
@@ -91,11 +102,24 @@ public:
         transportLayout->setContentsMargins(0, 0, 0, 0);
         play.setText("播放");
         play.setObjectName("playRecording");
-        nextMiss.setText("下一处漏检");
+        nextMiss.setText("下一段未检出");
+        jumpEntry.setText("定位进入候选");
+        refitDirection.addItem("下半向右", 1);
+        refitDirection.addItem("下半向左", -1);
+        refit.setText("用原图重算");
+        refit.setToolTip("使用原选区和灰度阈值，按所选方向重新识别全部帧。仅在内存中预览，不改原记录。");
+        restore.setText("恢复原记录");
+        analysis.setWordWrap(true);
+        analysis.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        analysis.hide();
         nextMiss.setObjectName("nextMiss");
         transportLayout->addWidget(&play);
         transportLayout->addWidget(&nextMiss);
+        transportLayout->addWidget(&jumpEntry);
         transportLayout->addStretch();
+        transportLayout->addWidget(&refitDirection);
+        transportLayout->addWidget(&refit);
+        transportLayout->addWidget(&restore);
         transport.hide();
         layout->addWidget(&transport);
         playbackTimer.setSingleShot(true);
@@ -106,6 +130,7 @@ public:
         status.setWordWrap(true);
         status.setTextInteractionFlags(Qt::TextSelectableByMouse);
         layout->addWidget(&status);
+        layout->addWidget(&analysis);
         table.setColumnCount(4);
         table.setHorizontalHeaderLabels({"帧序号", "相机帧号", "相对时间 (s)", "结果"});
         table.verticalHeader()->hide();
@@ -175,19 +200,41 @@ public:
             if (next >= 0)
                 table.selectRow(next);
         });
+        connect(&jumpEntry, &QPushButton::clicked, this, [this] {
+            stopPlayback();
+            if (entryRow >= 0)
+                table.selectRow(entryRow);
+        });
+        connect(&restore, &QPushButton::clicked, this, [this] { loadFolder(activeFolder, false); });
+        connect(&refit, &QPushButton::clicked, this, [this] {
+            stopPlayback();
+            const int sign = refitDirection.currentData().toInt();
+            setBusy(true);
+            const QString previous = status.text();
+            status.setText("正在按原选区逐帧重算，原始记录保持不变…");
+            replayWatcher.setFuture(QtConcurrent::run([folder = activeFolder, input = frames, sign, previous]() -> ReplayOutcome {
+                try {
+                    return {QJsonObject{{"refit", sign}, {"frames", refitRecording(folder, input, sign)}}, {}};
+                } catch (const std::exception &e) {
+                    return {{}, previous + "  重算失败，保留当前结果。" + QString::fromUtf8(e.what())};
+                }
+            }));
+        });
         connect(&replayWatcher, &QFutureWatcher<ReplayOutcome>::finished, this, [this] {
             const auto outcome = replayWatcher.result();
-            if (outcome.error.isEmpty())
-                showResult(outcome.result);
-            else
+            if (!outcome.error.isEmpty())
                 status.setText(outcome.error);
+            else if (outcome.result.contains("refit"))
+                showRecordedResultsTable(outcome.result["frames"].toArray(), {}, outcome.result["refit"].toInt());
+            else
+                showResult(outcome.result);
             setBusy(false);
         });
     }
 
     void openRecording(const QString &folder)
     {
-        if (!replayWatcher.isRunning())
+        if (openButton.isEnabled() && !replayWatcher.isRunning())
             loadFolder(folder, false);
     }
 
@@ -200,8 +247,10 @@ private:
 
     void setBusy(bool busy)
     {
+        transport.setEnabled(!busy);
         openButton.setEnabled(!busy);
         demoButton.setEnabled(!busy);
+        handButton.setEnabled(!busy);
         runButton.setEnabled(!busy && !recordedResults && !paths.isEmpty());
         for (auto field : {&first, &last, &roiTop, &roiBottom})
             field->setEnabled(!busy);
@@ -232,6 +281,8 @@ private:
             recordedResults = showRecordedResults;
             startControls.setVisible(!recordedResults);
             transport.setVisible(recordedResults);
+            analysis.setVisible(recordedResults);
+            refitDirection.setCurrentIndex(recordedDirection(folder) == -1 ? 1 : 0);
             preview.showRegions({});
             preview.setEmptyMessage(recordedResults ? "本帧原图不可用" : "等待读取原图");
             folderField.setText(QDir::toNativeSeparators(activeFolder));
@@ -245,13 +296,14 @@ private:
         setBusy(false);
     }
 
-    void showRecordedResultsTable(QJsonArray rows, const QString &manifestError)
+    void showRecordedResultsTable(QJsonArray rows, const QString &manifestError, int recalculated = 0)
     {
         paths.clear();
         QHash<int, const RecordedFrame *> imageFrames;
         for (const auto &frame : frames)
             imageFrames.insert(frame.number, &frame);
         int found = 0;
+        bool complete = frames.size() == static_cast<size_t>(rows.size());
         missedStarts.clear();
         bool previousFound = true;
         for (int index = 0; index < rows.size(); ++index) {
@@ -262,22 +314,65 @@ private:
             previousFound = hasPoint;
             found += hasPoint;
             const auto *imageFrame = imageFrames.value(row["pair"].toInt());
-            if (imageFrame && imageFrame->deviceId == row["device_id"].toInteger())
+            if (imageFrame && imageFrame->deviceId == row["device_id"].toInteger() && QFileInfo::exists(imageFrame->imagePath))
                 paths.insert(imageFrame->number, imageFrame->imagePath);
+            else
+                complete = false;
         }
         const QRect region = recordedAnalysisRegion(activeFolder);
         preview.showRegions({region, QRect()});
         tableResults = std::move(rows);
         const int missed = tableResults.size() - found;
-        QString summary = QString("共 %1 帧，检出 %2 帧，漏检 %3 帧。")
+        const int sign = recalculated ? recalculated : recordedDirection(activeFolder);
+        const QString source = recalculated ? "离线重算" : "原记录";
+        const QString orientation = !sign ? "" : (sign > 0 ? " · 下半向右" : " · 下半向左");
+        QString summary = source + orientation + QString("　共 %1 帧，检出 %2 帧，未检出 %3 帧。")
                               .arg(tableResults.size()).arg(found).arg(missed);
+        refit.setEnabled(complete && !region.isEmpty());
+        refitDirection.setEnabled(refit.isEnabled());
+        restore.setEnabled(recalculated != 0);
+        if (!found && refit.isEnabled())
+            summary += " 可切换下半条纹方向重算。";
         if (!manifestError.isEmpty())
             summary += " 原图索引读取失败。" + manifestError;
         else if (paths.isEmpty())
             summary += " 这组未保存原图，可查看逐帧结果。";
+        else if (!complete)
+            summary += QString(" 仅匹配 %1 张原图，无法整组重算。").arg(paths.size());
         status.setText(summary);
+        summarizeScan();
         play.setEnabled(tableResults.size() > 1);
         showTable(-1, -1, true);
+    }
+
+    void summarizeScan()
+    {
+        entryRow = stableRow = -1;
+        const auto entry = replayAppearance(tableResults);
+        jumpEntry.setEnabled(entry.candidate.has_value());
+        const QString prefix = "单线回放试验 · 前 5 秒按录制时间判断进入，未计处理耗时。";
+        if (!entry.candidate) {
+            analysis.setText(prefix + appearanceMessage(entry.status));
+            return;
+        }
+        entryRow = entry.candidate->sequence - 1;
+        stableRow = entry.confirmationSequence - 1;
+        int lastGood = stableRow;
+        for (int i = stableRow + 1; i < tableResults.size(); ++i) {
+            const auto prev = tableResults[i-1].toObject(), row = tableResults[i].toObject();
+            const auto id = row["device_id"].toInteger(), previous = prev["device_id"].toInteger();
+            const auto dt = row["arrival_s"].toDouble() - prev["arrival_s"].toDouble();
+            if (!hasPixelPoint(row) || dt <= 0 || dt > 0.35 || row["pair"].toInt() != prev["pair"].toInt() + 1 ||
+                !((id > previous && id - previous == 1) || (previous == 65535 && id == 1)))
+                break;
+            lastGood = i;
+        }
+        QString detail = QString("第 %1 帧进入候选，第 %2 帧稳定（%3 s）。第 %1–%4 帧连续检出，共 %5 帧。")
+            .arg(entryRow+1).arg(stableRow+1).arg(entry.recordedConfirmationSeconds, 0, 'f', 3)
+            .arg(lastGood+1).arg(lastGood-entryRow+1);
+        if (lastGood+1 < tableResults.size())
+            detail += QString("到第 %1 帧时出现中断，需核实是否已离开焊缝。").arg(tableResults[lastGood+1].toObject()["pair"].toInt());
+        analysis.setText(prefix + detail);
     }
 
     void runReplay()
@@ -365,8 +460,11 @@ private:
             if (number == selected)
                 selectedRow = index;
             QString state;
-            if (recordedResults)
+            if (recordedResults) {
                 state = recordedStatus(row);
+                if (index == entryRow || index == stableRow)
+                    state += index == entryRow ? " · 进入候选" : " · 稳定帧";
+            }
             else if (analyzed) {
                 if (number == selected)
                     state = "起点候选";
@@ -443,7 +541,10 @@ private:
     QVBoxLayout *layout;
     QLineEdit folderField;
     QWidget startControls, transport;
-    QPushButton openButton, demoButton, runButton, play, nextMiss;
+    QPushButton openButton, handButton, demoButton, runButton, play, nextMiss, jumpEntry, refit, restore;
+    QComboBox refitDirection;
+    QLabel analysis;
+    int entryRow = -1, stableRow = -1;
     QTimer playbackTimer;
     QSpinBox first, last, roiTop, roiBottom;
     QComboBox direction;
@@ -474,7 +575,7 @@ int main(int argc, char **argv)
         replay->activateWindow();
     };
     QTabWidget workbench;
-    workbench.setWindowTitle("焊缝线扫精定位 · 实验工作台");
+    workbench.setWindowTitle("焊缝线扫精定位 · 实验工作台 · 12.16");
     workbench.resize(1240, 825);
     LivePanel livePanel([&](const QString &folder) {
         openReplay();

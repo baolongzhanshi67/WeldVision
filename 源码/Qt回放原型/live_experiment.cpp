@@ -1,6 +1,7 @@
 #include "live_experiment.h"
 
 #include "GalaxyCapture.h"
+#include "replay_data.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -114,6 +115,7 @@ public:
         }
         const QJsonObject details{
             {"mode", settings.mode == ExperimentMode::Track ? "track" : settings.mode == ExperimentMode::FindStart ? "find_start" : "capture"},
+            {"appearance_trial", settings.appearanceTrial},
             {"camera_serial", settings.serial}, {"target_fps", settings.fps},
             {"manual_exposure_and_gain", settings.manualExposure},
             {"requested_exposure_us", settings.manualExposure ? QJsonValue(settings.exposureUs) : QJsonValue()},
@@ -231,6 +233,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     const bool findStart = settings.mode == ExperimentMode::FindStart;
     constexpr double deadline = 5;
     QString operation = "初始化 SDK";
+    weld::AppearanceDetector appearance;
     try {
         if (settings.serial.isEmpty())
             throw std::runtime_error("请先刷新相机并选择设备序列号。");
@@ -319,13 +322,17 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             std::optional<weld::EntryResult> found;
             if (findStart) {
                 sequence += adjacent ? 1 : 2;
-                detector.push({sequence, elapsed, record.pixel, secondsSince(frame.hostReceived, HostClock::now())});
+                const weld::Observation sample{sequence, elapsed, record.pixel, secondsSince(frame.hostReceived, HostClock::now())};
+                if (settings.appearanceTrial)
+                    appearance.push(sample, record.status == "no_supported_two_branch_joint");
+                else
+                    detector.push(sample);
                 auto candidateFrame = record;
                 candidateFrame.image = raw.copy();
                 recent.emplace_back(sequence, std::move(candidateFrame));
                 if (recent.size() > 3)
                     recent.pop_front();
-                if (auto result = detector.result(); result.candidate)
+                if (auto result = settings.appearanceTrial ? appearance.result() : detector.result(); result.candidate)
                     found = result;
             }
             const bool manualEnd = settings.mode == ExperimentMode::Track && markEnd && record.pixel.has_value();
@@ -349,7 +356,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 if (item == recent.end())
                     throw std::runtime_error("无法关联起点候选与原始帧号。");
                 auto &candidate = item->second;
-                candidate.status = "start_confirmed";
+                candidate.status = settings.appearanceTrial ? "appearance_candidate" : "start_confirmed";
                 if (settings.useFixedBase) {
                     const auto p = candidate.position;
                     if (!p || std::hypot(p->x - settings.rough.x, p->y - settings.rough.y, p->z - settings.rough.z) > settings.searchRadiusMm) {
@@ -360,6 +367,9 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 }
                 files.writeAnalysis(candidate);
                 publish(candidate);
+                if (settings.appearanceTrial)
+                    return {QString("缝外进入试验 · 第 %1 张候选，第 %2 张稳定，采集到判定 %3 s。请回放核实。")
+                        .arg(candidate.index).arg(frameCount).arg(found->modeledResultSeconds, 0, 'f', 3), files.folder};
                 return {QString("第 %1 张确认起点，取第 %2 张的折点，实时采集到识别 %3 s。")
                             .arg(frameCount).arg(candidate.index).arg(found->modeledResultSeconds, 0, 'f', 3), files.folder};
             }
@@ -370,6 +380,8 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
         return {QString::fromUtf8(error.what()), files.folder};
     }
 
+    if (findStart && settings.appearanceTrial && !stop)
+        return {appearanceMessage(appearance.result().status), files.folder};
     if (findStart)
         return {stop ? "已停止找起点。" : "实时精扫 5 秒内未确认起点，请检查条纹和扫描范围。", files.folder};
     if (analyze)

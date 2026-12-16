@@ -27,6 +27,7 @@ struct ExperimentSettings
     int frameLimit = 0;
     QString outputRoot;
     bool saveTrackingImages = false;
+    bool appearanceTrial = false;
     weld::FitOptions fit;
     QSize fitImageSize;
     std::optional<CameraCalibration> calibration;

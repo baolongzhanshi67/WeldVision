@@ -439,4 +439,54 @@ EntryResult EntryDetector::result() const
     return current;
 }
 
+bool AppearanceDetector::push(const Observation &frame, bool backgroundStripe)
+{
+    if (ended)
+        return true;
+    const auto finish = [&](EntryStatus status) {
+        ended = true;
+        outcome.status = status;
+        return true;
+    };
+    if (frame.arrivalSeconds > 5.0)
+        return finish(outcome.status);
+    ready = std::max(ready, frame.arrivalSeconds) + frame.processingSeconds;
+    if (ready > 5.0)
+        return finish(EntryStatus::ProcessingCrossesDeadline);
+
+    // A gap cannot provide evidence that the seam has just appeared.
+    if (frame.sequence != previous + 1 || frame.arrivalSeconds < 0 ||
+        (previous && (frame.arrivalSeconds <= lastTime || frame.arrivalSeconds - lastTime > 0.35)))
+        return finish(visible ? EntryStatus::TransitionNotConfirmed : EntryStatus::InsufficientInitialBaseline);
+    previous = frame.sequence;
+    lastTime = frame.arrivalSeconds;
+    if (!frame.point) {
+        if (visible)
+            return finish(EntryStatus::TransitionNotConfirmed);
+        background = backgroundStripe ? background + 1 : 0;
+        outcome.status = background >= 5 ? EntryStatus::NoObservedTransition : EntryStatus::InsufficientInitialBaseline;
+        return false;
+    }
+    if (background < 5)
+        return finish(EntryStatus::InsufficientInitialBaseline);
+
+    outcome.status = EntryStatus::TransitionNotConfirmed;
+    ++visible;
+    points.push_back(frame);
+    if (points.size() < 3)
+        return false;
+    const auto [lo, hi] = std::minmax_element(points.begin(), points.end(),
+        [](const Observation &a, const Observation &b) { return a.point->u < b.point->u; });
+    if (hi->point->u - lo->point->u <= 8 && verticalSpread(points, frame.point->v) <= 5) {
+        outcome.candidate = points.front();
+        outcome.confirmationSequence = frame.sequence;
+        outcome.recordedConfirmationSeconds = frame.arrivalSeconds;
+        outcome.modeledResultSeconds = ready;
+        return finish(EntryStatus::Confirmed);
+    }
+    // Allow only the first, partially visible fold to be discarded.
+    points.pop_front();
+    return visible == 4 && finish(EntryStatus::TransitionNotConfirmed);
+}
+
 }  // namespace weld

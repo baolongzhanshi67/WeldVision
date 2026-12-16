@@ -26,7 +26,7 @@ private:
 
     QWidget inputs;
     QComboBox camera;
-    QCheckBox manualExposure, trackingImages, fixedBase;
+    QCheckBox manualExposure, trackingImages, fixedBase, appearance;
     QDoubleSpinBox fps, exposure, gain, searchRadius;
     QSpinBox imageCount, trackingLimit;
     std::array<QDoubleSpinBox, 3> rough;

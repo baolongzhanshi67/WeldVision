@@ -25,6 +25,7 @@ QString coordinateLabel(const QString &frame)
 
 QString fitLabel(const QString &status)
 {
+    if (status == "appearance_candidate") return "进入候选（待核实）";
     if (status == "joint") return "有效折点";
     if (status == "start_confirmed") return "起点确认";
     if (status == "manual_end") return "试验终点";
@@ -148,6 +149,9 @@ LivePanel::LivePanel(const std::function<void(const QString &)> &replayResult)
     addField(devices, 2, 0, "独立存图张数", imageCount);
     addField(devices, 2, 3, "跟踪帧数", trackingLimit);
     devices->addWidget(&trackingImages, 2, 5);
+    appearance.setText("从缝外进入（试验）");
+    appearance.setToolTip("仅用于实时找起点。先拍至少 5 帧有条纹但无折点的画面，再进入焊缝。建议 10 帧/秒。仅提示候选，需回放核实。");
+    devices->addWidget(&appearance, 2, 6);
 
     outputFolder.setText(QDir::toNativeSeparators(defaultExperimentFolder()));
     auto *chooseFolder = new QPushButton("选择目录");
@@ -519,6 +523,7 @@ void LivePanel::start(ExperimentMode requested)
     const int line = requested == ExperimentMode::Track ? 1 : 0;
     ExperimentSettings settings;
     settings.mode = requested;
+    settings.appearanceTrial = requested == ExperimentMode::FindStart && appearance.isChecked();
     settings.serial = camera.currentData().toString();
     if (settings.serial.isEmpty()) {
         status.setText("请先刷新相机并选择本次使用的相机序列号。");
@@ -577,7 +582,7 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
         shownPreviewFrame = frame.deviceId;
     }
     const QString shown = shownPreviewFrame ? QString("  ·  画面帧号 %1").arg(*shownPreviewFrame) : QString();
-    if (frame.status == "start_confirmed")
+    if (frame.status == "start_confirmed" || frame.status == "appearance_candidate")
         latest.setText(QString("起点候选来自相机帧号 %1，采集时间 %2 s。").arg(frame.deviceId).arg(value(frame.elapsedSeconds)));
     else
         latest.setText(QString("记录 %1 张，最新帧号 %2，采集后 %3 s%4。").arg(frame.index).arg(frame.deviceId)

@@ -132,6 +132,68 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
     return rows;
 }
 
+QString appearanceMessage(weld::EntryStatus status)
+{
+    switch (status) {
+    case weld::EntryStatus::InsufficientInitialBaseline: return "未判定。需从缝外开始，先连续拍到至少 5 帧有条纹但无折点的图像，并检查丢帧。";
+    case weld::EntryStatus::NoObservedTransition: return "窗口内未见折点出现。请检查选区、下半条纹方向或扫描范围。";
+    case weld::EntryStatus::TransitionNotConfirmed: return "折点出现后未连续稳定，请核对跳点、缺帧或窗口结束位置。";
+    case weld::EntryStatus::ProcessingCrossesDeadline: return "处理超出 5 秒窗口。";
+    default: return "进入候选待核实。";
+    }
+}
+
+weld::EntryResult replayAppearance(const QJsonArray &rows)
+{
+    weld::AppearanceDetector detector;
+    qint64 lastId = -1;
+    for (const auto &value : rows) {
+        const auto row = value.toObject();
+        const auto id = row["device_id"].toInteger();
+        const int index = row["pair"].toInt();
+        const bool adjacent = lastId < 0 || (id > lastId && id - lastId == 1) || (lastId == 65535 && id == 1);
+        lastId = id;
+        std::optional<weld::PixelPoint> point;
+        if (row["u"].isDouble() && row["v"].isDouble())
+            point = weld::PixelPoint{row["u"].toDouble(), row["v"].toDouble()};
+        if (detector.push({adjacent ? index : -1, row["arrival_s"].toDouble(), point},
+                          row["reason"].toString() == "no_supported_two_branch_joint"))
+            break;
+    }
+    return detector.result();
+}
+
+int recordedDirection(const QString &folder)
+{
+    QFile file(QDir(folder).filePath("experiment.json"));
+    if (!file.open(QIODevice::ReadOnly))
+        return 0;
+    const int direction = QJsonDocument::fromJson(file.readAll()).object()["lower_slope_sign"].toInt();
+    return direction == 1 || direction == -1 ? direction : 0;
+}
+
+QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction)
+{
+    const auto box = recordedAnalysisRegion(folder);
+    QFile file(QDir(folder).filePath("experiment.json"));
+    if (frames.empty() || box.isEmpty() || !file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("重算需要完整原图和原实验的选区参数。");
+    const double peak = QJsonDocument::fromJson(file.readAll()).object()["minimum_peak"].toDouble(24);
+    const weld::FitOptions options{box.top(), box.bottom()+1, direction, peak, box.left(), box.right()+1};
+    QJsonArray rows;
+    for (const auto &frame : frames) {
+        const auto fit = fitRecordedFrame(frame, options);
+        QJsonObject row{{"pair", frame.number}, {"device_id", frame.deviceId}, {"arrival_s", frame.elapsedSeconds},
+                        {"reason", fit.point ? "joint" : fit.reason}};
+        if (fit.point) {
+            row["u"] = fit.point->u;
+            row["v"] = fit.point->v;
+        }
+        rows.append(row);
+    }
+    return rows;
+}
+
 QRect recordedAnalysisRegion(const QString &folder)
 {
     QFile file(QDir(folder).filePath("experiment.json"));
