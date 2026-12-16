@@ -47,6 +47,8 @@ struct ExperimentFrame
     QString coordinateFrame;
     QString status;
     QImage image;
+    weld::JointFit fit;
+    bool stable = false;
 };
 
 struct ExperimentSummary

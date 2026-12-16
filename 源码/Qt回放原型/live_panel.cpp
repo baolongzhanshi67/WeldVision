@@ -26,7 +26,10 @@ QString coordinateLabel(const QString &frame)
 QString fitLabel(const QString &status)
 {
     if (status == "appearance_candidate") return "进入候选（待核实）";
-    if (status == "joint") return "有效折点";
+    if (status == "joint") return "单帧折点";
+    if (status == "track_pending") return "候选 · 待连续确认";
+    if (status == "track_stable") return "稳定跟踪";
+    if (status == "upper_branch_gap") return "上段断开，拒绝外推";
     if (status == "start_confirmed") return "起点确认";
     if (status == "manual_end") return "试验终点";
     if (status == "invalid_laser_intersection") return "光平面求交失败";
@@ -233,6 +236,9 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     regionState.setWordWrap(true);
     devices->addWidget(&regionState, 5, 0, 1, 4);
     devices->addWidget(&capture, 10, 0, 1, 4);
+    quality.setWordWrap(true);
+    quality.setToolTip("每 8 行采样，统计超过最低灰度及达到 255 的行占比。多亮带仅提示，双激光也可触发。");
+    devices->addWidget(&quality,11,0,1,4);
     devices->setRowStretch(11,1);
     deviceLatest.setWordWrap(true);
     deviceLatest.setText("刷新相机并预览，停止采集后框选激光线。");
@@ -269,7 +275,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     track.setText("实时跟踪");
     track.setObjectName("liveTrack");
     markEnd.setText("标记试验终点");
-    markEnd.setToolTip("把下一条有效折点记录为本轮终点事件。");
+    markEnd.setToolTip("把下一条稳定跟踪点记录为本轮终点事件。");
     markEnd.setEnabled(false);
     for (auto *button : {&seek, &track, &markEnd})
         actions->addWidget(button);
@@ -314,7 +320,11 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     sensorView.setEmptyMessage("等待相机图像");
     deviceView.setEmptyMessage("等待预览");
     split->addWidget(&sensorView);
-    split->addWidget(&trajectory);
+    auto *right = new QSplitter(Qt::Vertical);
+    right->addWidget(&trajectory);
+    right->addWidget(&trend);
+    right->setSizes({285,105});
+    split->addWidget(right);
     split->setSizes({510, 675});
     split->setChildrenCollapsible(false);
     run->addWidget(split, 1);
@@ -353,7 +363,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     connect(&markEnd, &QPushButton::clicked, this, [this] {
         markEndRequested = true;
         markEnd.setEnabled(false);
-        notify("等待下一条有效折点作为本次试验终点…");
+        notify("等待下一条稳定跟踪点作为本次试验终点…");
     });
     connect(&stop, &QPushButton::clicked, this, [this] {
         stopRequested = true;
@@ -376,17 +386,23 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
         if (!result.folder.isEmpty())
             log->add("文件", "实验目录 " + QDir::toNativeSeparators(result.folder));
         setBusy(false, false);
+        updateReadiness();
+        if(result.outcome==ExperimentSummary::Failure) deviceState.setText("任务异常 · 查看日志");
+        else if(!camera.currentData().toString().isEmpty()) deviceState.setText("已停止 · "+camera.currentData().toString());
     });
+    setupProfiles(header);
 }
 
 LivePanel::~LivePanel()
 {
     stopRequested = true;
     worker.waitForFinished();
+    if (saveTimer.isActive()) saveProfile(autoPath);
 }
 
 void LivePanel::setBusy(bool busy, bool activeStream)
 {
+    importProfile.setEnabled(!busy);
     inputs->setEnabled(!busy);
     taskInputs->setEnabled(!busy);
     calibrationPage->setEnabled(!busy);
@@ -406,7 +422,7 @@ void LivePanel::refreshDevices()
     // Enumeration has a short SDK timeout. The capture/analysis worker remains independent.
     try {
         const auto devices = discoverCameras();
-        const auto previous = camera.currentData();
+        const auto previous = preferredCamera;
         camera.clear();
         for (const auto &device : devices)
             camera.addItem(QString("%1 · %2").arg(device.model, device.serial), device.serial);
@@ -514,6 +530,7 @@ void LivePanel::editFitSettings()
     }
     regionCameraSerial = imageCameraSerial;
     regionImageSize = image.size();
+    scheduleSave();
     sensorView.showRegions(bounds);
     deviceView.showRegions(bounds);
     updateReadiness();
@@ -541,7 +558,7 @@ void LivePanel::setupCalibration()
     actions->addWidget(save);
     actions->addWidget(clear);
     layout->addLayout(actions);
-    const auto updateSummary = [this,summary,save,clear] {
+    refreshCalibration = [this,summary,save,clear] {
         const auto description = QString("相机内参 %1　·　起点光平面 %2　·　跟踪光平面 %3")
             .arg(calibration ? calibration->serial : QString("待导入"),
                  laserPlanes[0] ? "已导入" : "待导入", laserPlanes[1] ? "已导入" : "待导入");
@@ -564,7 +581,8 @@ void LivePanel::setupCalibration()
         save->setEnabled(calibration.has_value());
         clear->setEnabled(calibration.has_value());
     };
-    updateSummary();
+    const auto updateSummary = [this]{refreshCalibration(); scheduleSave();};
+    refreshCalibration();
 
     connect(load, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
         const auto path = QFileDialog::getOpenFileName(calibrationPage, "打开相机标定文件", {}, "相机标定 (*.yml *.yaml *.json)");
@@ -656,7 +674,7 @@ void LivePanel::notify(const QString &text, Severity severity)
 void LivePanel::updateReadiness()
 {
     const QString sn = camera.currentData().toString();
-    deviceState.setText(sn.isEmpty() ? "相机未选择" : "已选择 " + sn);
+    deviceState.setText(sn.isEmpty() ? "相机未选择" : "已枚举 · " + sn);
     const auto ready = [&](int i) {
         return !sn.isEmpty() && sn == regionCameraSerial && !fitRegion(fit[i]).isEmpty()
             ? (fit[i].lowerSlopeSign > 0 ? "已选 · 向右" : "已选 · 向左") : "待框选";
@@ -712,7 +730,9 @@ void LivePanel::start(ExperimentMode requested)
     deviceView.resetZoom();
     sensorView.showImage({});
     deviceView.showImage({});
-    detected = converted = missing = 0;
+    detected = converted = missing = stablePoints = 0;
+    trend.reset();
+    quality.clear();
     intersectionFailed = false;
     counts.clear();
     deviceLatest.setText("等待相机首帧");
@@ -730,6 +750,7 @@ void LivePanel::start(ExperimentMode requested)
     notify(analyze && !settings.useFixedBase && mode == ExperimentMode::FindStart
         ? "正在接入相机。请在粗起点附近手动移动台架，搜索范围以你的实际扫描为准。"
         : "正在打开相机并开始采集…");
+    deviceState.setText("连接中 · " + settings.serial);
     setBusy(true, true);
     worker.setFuture(QtConcurrent::run([this, settings] {
         return runLiveExperiment(settings, stopRequested, markEndRequested, [this](const ExperimentFrame &frame) {
@@ -750,6 +771,15 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
         deviceView.showRegions(imageCameraSerial == regionCameraSerial && frame.image.size() == regionImageSize
             ? std::array<QRect,2>{fitRegion(fit[0]),fitRegion(fit[1])} : std::array<QRect,2>{});
         deviceView.showImage(frame.image, marker, frame.pixel.has_value());
+        sensorView.showFit(frame.fit);
+        deviceView.showFit(frame.fit);
+        const bool match=imageCameraSerial==regionCameraSerial && frame.image.size()==regionImageSize;
+        QStringList hints;
+        if(match) for(int i=0;i<2;++i) {
+            const auto area=fitRegion(fit[i]);
+            if(!area.isEmpty()) hints << (i?"跟踪线  ":"起点线  ")+stripeQuality(frame.image,area,fit[i].minPeak);
+        }
+        quality.setText(hints.isEmpty()?"全图  "+stripeQuality(frame.image):hints.join("\n"));
         shownPreviewFrame = frame.deviceId;
     }
     const QString shown = shownPreviewFrame ? QString("  ·  画面帧号 %1").arg(*shownPreviewFrame) : QString();
@@ -760,6 +790,8 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
                        .arg(value(frame.elapsedSeconds), shown));
     deviceLatest.setText(latest.text());
     const bool candidate = frame.status == "start_confirmed" || frame.status == "appearance_candidate";
+    if (frame.index == 1 && !candidate)
+        deviceState.setText("采集中 · " + imageCameraSerial);
     if (frame.index == 1 && !candidate)
         log->add("相机",QString("首帧 %1  %2 × %3  %4 s").arg(frame.deviceId).arg(frame.image.width()).arg(frame.image.height()).arg(value(frame.elapsedSeconds)));
     if (!candidate && frame.index > 1 && !(frame.deviceId > previousFrame && frame.deviceId - previousFrame == 1)
@@ -783,10 +815,13 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
             log->add(module(),QString("帧 %1 连续 %2 帧未检出 · %3").arg(frame.deviceId).arg(missing).arg(fitLabel(frame.status)),
                      detected || (mode == ExperimentMode::Track && missing >= 10) ? Severity::Warning : Severity::Info);
         }
-        counts.setText(QString("折点 %1 / %2    三维点 %3").arg(detected).arg(frame.index).arg(converted));
+        stablePoints += frame.stable;
+        trend.push(frame.pixel);
+        counts.setText(QString("单帧 %1 / %2    三维点 %3").arg(detected).arg(frame.index).arg(converted)
+            +(mode==ExperimentMode::Track ? QString("    稳定跟踪 %1").arg(stablePoints):QString()));
     }
-    if (mode == ExperimentMode::Track && frame.pixel && !markEndRequested && worker.isRunning())
-        markEnd.setEnabled(true);
+    if (mode == ExperimentMode::Track)
+        markEnd.setEnabled(frame.stable && !markEndRequested && worker.isRunning());
     QStringList fields{QString::number(frame.deviceId), value(frame.elapsedSeconds), {}, {}, {}, {}, fitLabel(frame.status)};
     if (frame.pixel)
         fields[2] = QString("(%1, %2)").arg(value(frame.pixel->u), value(frame.pixel->v));

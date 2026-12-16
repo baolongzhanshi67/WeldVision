@@ -246,6 +246,42 @@ JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFi
             result.lowerSupport = lowerHits;
             result.angleDeg = roundPixels(angle);
             result.maxFitRmse = roundPixels(upper->rmse);
+            result.upperSlope = upper->slope;
+            result.lowerSlope = slope;
+        }
+    }
+    if (result.point) {
+        const auto joint = *result.point;
+        const int y = int(joint.v)-options.firstRow;
+        const double x = joint.u-options.firstColumn;
+        for (auto it = beforeRow(y-upperSpan); it != beforeRow(y-12); ++it)
+            if (std::abs(it->u-x-result.upperSlope*(it->v-y)) <= 3)
+                result.samples.push_back({it->u+options.firstColumn,it->v+options.firstRow});
+        for (int offset=firstSample;offset<=lastSample;offset+=sampleStep) {
+            const int col = cvRound(x + result.lowerSlope*offset), flank = cvRound(5 + .15*offset);
+            if (col-flank < 1 || col+flank >= roi.cols-1) break;
+            const auto *row = blurred.ptr<unsigned char>(y+offset);
+            const double level = meanAt(row,col);
+            if (level>=options.minPeak && level-std::max(meanAt(row,col-flank),meanAt(row,col+flank))>=minContrast)
+                result.samples.push_back({double(col+options.firstColumn),joint.v+offset});
+        }
+        // Reject extrapolations through a dark gap between the two branches.
+        auto peakAt = [&](int offset){
+            const int col = cvRound(x + result.upperSlope*offset);
+            if (col < 4 || col+4 >= roi.cols) return 0;
+            const auto *row = blurred.ptr<unsigned char>(y+offset);
+            return int(*std::max_element(row+col-4,row+col+5));
+        };
+        std::vector<double> reference;
+        for (int offset=-84;offset<=-64;++offset) reference.push_back(peakAt(offset));
+        const double threshold = std::max(options.minPeak,median(reference)*.25);
+        result.nearSupport = 0;
+        for(int offset=-24;offset<=-5;++offset)
+            result.nearSupport += peakAt(offset)>=threshold;
+        if (result.nearSupport<12) {
+            result.rejected = result.point;
+            result.point.reset();
+            result.reason = "upper_branch_gap";
         }
     }
     return result;
@@ -335,12 +371,33 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             result.lowerSupport = lowerHits;
             result.angleDeg = roundPixels(angle);
             result.maxFitRmse = roundPixels(maxRmse);
+            result.upperSlope = upper->slope;
+            result.lowerSlope = lower->slope;
         }
     }
-    if (result.point)
+    if (result.point) {
+        for (auto p : points) {
+            p.u += options.firstColumn;
+            const double dy = p.v-result.point->v;
+            if (std::abs(dy)<=116 && std::abs(dy)>=12 &&
+                std::abs(p.u-result.point->u-dy*(dy<0?result.upperSlope:result.lowerSlope))<=3)
+                result.samples.push_back(p);
+        }
         return result;
+    }
     result.reason = insufficientLocalSupport ? "junction_local_support_missing" : "no_supported_two_branch_joint";
     return tryBoxedFit(result);
+}
+
+bool TrackGate::push(std::optional<PixelPoint> point, bool adjacent, double time)
+{
+    if (!point) { run=0; return false; }
+    const bool continuous = run && adjacent && time>previousTime && time-previousTime<=.35 &&
+        std::abs(previous.u-point->u)<=8 && std::abs(previous.v-point->v)<=8;
+    run = continuous ? std::min(3,run+1) : 1;
+    previous = *point;
+    previousTime = time;
+    return run==3;
 }
 
 const char *statusName(EntryStatus status)

@@ -88,6 +88,7 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
     const int idCol = header.indexOf("frame_id");
     const int timeCol = header.indexOf("elapsed_s");
     const int eventCol = header.indexOf("event");
+    const int stableCol = header.indexOf("track_stable");
     const int uCol = header.indexOf("u_px");
     const int vCol = header.indexOf("v_px");
     if (std::min({indexCol, idCol, timeCol, eventCol, uCol, vCol}) < 0)
@@ -119,6 +120,12 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
                 throw std::runtime_error(QString("逐帧识别 CSV 第 %1 行的折点坐标有误。").arg(lineNumber).toStdString());
             frame["u"] = u;
             frame["v"] = v;
+        }
+        if (stableCol >= 0) {
+            const QString value = fields.value(stableCol);
+            if ((value != "0" && value != "1") || (value == "1" && uField.isEmpty()))
+                throw std::runtime_error(QString("逐帧识别 CSV 第 %1 行的跟踪标记有误。").arg(lineNumber).toStdString());
+            frame["track_stable"] = value == "1";
         }
         // The live start detector appends its confirmation to the earlier candidate frame.
         frames.insert(number, frame);
@@ -172,19 +179,23 @@ int recordedDirection(const QString &folder)
     return direction == 1 || direction == -1 ? direction : 0;
 }
 
-QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction)
+QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold)
 {
     const auto box = recordedAnalysisRegion(folder);
     QFile file(QDir(folder).filePath("experiment.json"));
     if (frames.empty() || box.isEmpty() || !file.open(QIODevice::ReadOnly))
         throw std::runtime_error("重算需要完整原图和原实验的选区参数。");
-    const double peak = QJsonDocument::fromJson(file.readAll()).object()["minimum_peak"].toDouble(24);
+    const double peak = threshold>0 ? threshold : QJsonDocument::fromJson(file.readAll()).object()["minimum_peak"].toDouble(24);
     const weld::FitOptions options{box.top(), box.bottom()+1, direction, peak, box.left(), box.right()+1};
     QJsonArray rows;
+    weld::TrackGate gate;
+    int last=0;
     for (const auto &frame : frames) {
         const auto fit = fitRecordedFrame(frame, options);
+        const bool stable = gate.push(fit.point,frame.ordinal==last+1,frame.elapsedSeconds);
+        last=frame.ordinal;
         QJsonObject row{{"pair", frame.number}, {"device_id", frame.deviceId}, {"arrival_s", frame.elapsedSeconds},
-                        {"reason", fit.point ? "joint" : fit.reason}};
+                        {"reason", fit.point ? (stable?"track_stable":"track_pending") : fit.reason}};
         if (fit.point) {
             row["u"] = fit.point->u;
             row["v"] = fit.point->v;

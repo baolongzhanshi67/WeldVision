@@ -3,6 +3,7 @@
 #include <opencv2/core/mat.hpp>
 
 #include <deque>
+#include <vector>
 #include <optional>
 
 namespace weld {
@@ -33,6 +34,10 @@ struct JointFit
     int lowerSupport = 0;
     double angleDeg = 0;
     double maxFitRmse = 0;
+    double upperSlope = 0, lowerSlope = 0;
+    int nearSupport = -1;
+    std::optional<PixelPoint> rejected;
+    std::vector<PixelPoint> samples;
 };
 
 JointFit detectJoint(const cv::Mat &gray, const FitOptions &options = {});
@@ -43,6 +48,15 @@ struct Observation
     double arrivalSeconds;
     std::optional<PixelPoint> point;
     double processingSeconds = 0;
+};
+
+class TrackGate {
+public:
+    bool push(std::optional<PixelPoint> point, bool adjacent, double time);
+private:
+    int run = 0;
+    double previousTime = 0;
+    PixelPoint previous{};
 };
 
 enum class EntryStatus {

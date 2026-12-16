@@ -29,7 +29,10 @@ QString recordedStatus(const QJsonObject &row)
 {
     const auto reason = row["reason"].toString();
     static const QHash<QString, QString> labels{
-        {"joint", "有效折点"},
+        {"joint", "单帧检出"},
+        {"track_stable","稳定跟踪"},
+        {"track_pending","候选 · 待确认"},
+        {"upper_branch_gap","上段断开，拒绝外推"},
         {"appearance_candidate", "进入候选（待核实）"},
         {"manual_end", "人工标记终点"},
         {"start_confirmed", "起点候选已确认"},
@@ -136,6 +139,9 @@ public:
         demoButton.setVisible(QFileInfo::exists(QDir(sampleRecordingFolder()).filePath("frames.csv")));
         folderField.setMinimumWidth(0);
         sources->addWidget(&openButton);
+        history.setText("实验记录");
+        sources->addWidget(&history);
+        connect(&history,&QPushButton::clicked,this,[this]{ chooseHistory(); });
         sources->addWidget(&demoButton);
         const auto handSample = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../样例/单激光手推");
         const auto localScan = QDir(defaultExperimentFolder()).filePath("20261211_181734_975_e95c16e9");
@@ -224,6 +230,23 @@ public:
             if (row>=0 && row<table.rowCount()) table.selectRow(row);
         });
         connect(&speed,&QComboBox::currentIndexChanged,this,[this]{queueNextFrame();});
+        auto *compareBar=new QHBoxLayout;
+        threshold.setRange(1,255);
+        threshold.setDecimals(1);
+        threshold.setPrefix("阈值 ");
+        threshold.setToolTip("选区内最低峰值灰度。修改后点击「用原图重算」查看整组结果。");
+        compare.setText("参数对比");
+        compare.setToolTip("对同一批原图试算三个灰度阈值及反向条纹");
+        traces.setText("拟合过程");
+        traces.setToolTip("根据当前方向和阈值重算本帧。蓝色为上段、橙色为下段、绿点为支持样本、红叉为被拒交点。");
+        compareBar->addWidget(&threshold);
+        compareBar->addWidget(&compare);
+        compareBar->addWidget(&traces);
+        transportLayout->addLayout(compareBar,2,0,1,3);
+        connect(&traces,&QCheckBox::toggled,this,[this]{updatePreview();});
+        connect(&threshold,&QDoubleSpinBox::valueChanged,this,[this]{if(traces.isChecked())updatePreview();});
+        connect(&refitDirection,&QComboBox::currentIndexChanged,this,[this]{if(traces.isChecked())updatePreview();});
+        connect(&compare,&QPushButton::clicked,this,[this]{compareSettings();});
         transport.hide();
         layout->addWidget(&transport);
         playbackTimer.setSingleShot(true);
@@ -308,12 +331,13 @@ public:
         connect(&refit, &QPushButton::clicked, this, [this] {
             stopPlayback();
             const int sign = refitDirection.currentData().toInt();
+            const double peak = threshold.value();
             setBusy(true);
             const QString previous = status.text();
             report("正在按原选区逐帧重算，原始记录保持不变…");
-            replayWatcher.setFuture(QtConcurrent::run([folder = activeFolder, input = frames, sign, previous]() -> ReplayOutcome {
+            replayWatcher.setFuture(QtConcurrent::run([folder = activeFolder, input = frames, sign, peak, previous]() -> ReplayOutcome {
                 try {
-                    return {QJsonObject{{"refit", sign}, {"frames", refitRecording(folder, input, sign)}}, {}};
+                    return {QJsonObject{{"refit", sign}, {"frames", refitRecording(folder, input, sign, peak)}}, {}};
                 } catch (const std::exception &e) {
                     return {{}, previous + "  重算失败，保留当前结果。" + QString::fromUtf8(e.what())};
                 }
@@ -323,6 +347,10 @@ public:
             const auto outcome = replayWatcher.result();
             if (!outcome.error.isEmpty())
                 report(outcome.error, Severity::Error);
+            else if (outcome.result.contains("comparison")) {
+                report(beforeCompare);
+                QMessageBox::information(this,"同组原图参数对比",outcome.result["comparison"].toString());
+            }
             else if (outcome.result.contains("refit"))
                 showRecordedResultsTable(outcome.result["frames"].toArray(), {}, outcome.result["refit"].toInt());
             else
@@ -331,6 +359,7 @@ public:
         });
     }
 
+    std::function<QString()> recordRoot;
     void openRecording(const QString &folder)
     {
         if (openButton.isEnabled() && !replayWatcher.isRunning())
@@ -362,6 +391,7 @@ private:
         openButton.setEnabled(!busy);
         demoButton.setEnabled(!busy);
         handButton.setEnabled(!busy);
+        history.setEnabled(!busy);
         runButton.setEnabled(!busy && !recordedResults && !paths.isEmpty());
         for (auto field : {&first, &last, &roiTop, &roiBottom})
             field->setEnabled(!busy);
@@ -394,7 +424,12 @@ private:
             startControls.setVisible(!recordedResults);
             transport.setVisible(recordedResults);
             analysis.setVisible(recordedResults);
+            const QSignalBlocker lock1(&threshold),lock2(&refitDirection);
             refitDirection.setCurrentIndex(recordedDirection(folder) == -1 ? 1 : 0);
+            QFile settings(QDir(folder).filePath("experiment.json"));
+            const auto data=settings.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(settings.readAll()).object():QJsonObject{};
+            threshold.setValue(data["minimum_peak"].toDouble(24));
+            box = recordedAnalysisRegion(folder);
             preview.resetZoom();
             preview.showRegions({});
             preview.setEmptyMessage(recordedResults ? "本帧原图不可用" : "等待读取原图");
@@ -416,7 +451,11 @@ private:
         QHash<int, const RecordedFrame *> imageFrames;
         for (const auto &frame : frames)
             imageFrames.insert(frame.number, &frame);
-        int found = 0;
+        const int oldRow = table.currentRow();
+        const int selected = recalculated && oldRow >= 0 && oldRow < tableResults.size()
+            ? tableResults.at(oldRow).toObject()["pair"].toInt() : -1;
+        int found = 0, stable = 0;
+        bool tracking = recalculated != 0;
         bool complete = frames.size() == static_cast<size_t>(rows.size());
         missedStarts.clear();
         bool previousFound = true;
@@ -427,6 +466,9 @@ private:
                 missedStarts.push_back(index);
             previousFound = hasPoint;
             found += hasPoint;
+            const auto reason = row["reason"].toString();
+            tracking |= row.contains("track_stable") || reason == "track_stable" || reason == "track_pending";
+            stable += row["track_stable"].toBool(reason == "track_stable");
             const auto *imageFrame = imageFrames.value(row["pair"].toInt());
             if (imageFrame && imageFrame->deviceId == row["device_id"].toInteger() && QFileInfo::exists(imageFrame->imagePath))
                 paths.insert(imageFrame->number, imageFrame->imagePath);
@@ -443,7 +485,10 @@ private:
         QString summary = source + orientation + QString("　共 %1 帧，检出 %2 帧，未检出 %3 帧。")
                               .arg(tableResults.size()).arg(found).arg(missed);
         refit.setEnabled(complete && !region.isEmpty());
-        refitDirection.setEnabled(refit.isEnabled());
+        refitDirection.setEnabled(!region.isEmpty() && !paths.isEmpty());
+        compare.setEnabled(refit.isEnabled());
+        threshold.setEnabled(refitDirection.isEnabled());
+        traces.setEnabled(refitDirection.isEnabled());
         restore.setEnabled(recalculated != 0);
         if (!found && refit.isEnabled())
             summary += " 可切换下半条纹方向重算。";
@@ -453,10 +498,16 @@ private:
             summary += " 这组未保存原图，可查看逐帧结果。";
         else if (!complete)
             summary += QString(" 仅匹配 %1 张原图，无法整组重算。").arg(paths.size());
+        if (recalculated)
+            summary += QString(" 阈值 %1，").arg(threshold.value());
+        if (tracking)
+            summary += QString("稳定跟踪 %1 帧。").arg(stable);
+        else if (found && refit.isEnabled())
+            summary += " 检出数按单帧统计，可用原图重算稳定帧数。";
         report(summary, manifestError.isEmpty() && found > 0 ? Severity::Info : Severity::Warning);
         summarizeScan();
         play.setEnabled(tableResults.size() > 1);
-        showTable(-1, -1, true);
+        showTable(selected, -1, true);
     }
 
     void summarizeScan()
@@ -488,6 +539,107 @@ private:
             detail += QString("到第 %1 帧时出现中断，需核实是否已离开焊缝。").arg(tableResults[lastGood+1].toObject()["pair"].toInt());
         analysis.setText(prefix + detail);
         log->add("实验回放", detail);
+    }
+
+    void compareSettings()
+    {
+        stopPlayback();
+        beforeCompare=status.text();
+        const int sign=refitDirection.currentData().toInt();
+        const double peak=threshold.value();
+        setBusy(true);
+        report("正在对比方向和阈值，原图与记录保持不变…");
+        replayWatcher.setFuture(QtConcurrent::run([folder=activeFolder,input=frames,sign,peak,previous=beforeCompare]() -> ReplayOutcome {
+            try {
+                QStringList lines{"方向 / 阈值　单帧检出　稳定跟踪　最长连续稳定段"};
+                for(const auto [side,level]:std::array<std::pair<int,double>,4>{{{sign,std::max(1.,peak*.75)},
+                    {sign,peak},{sign,std::min(255.,peak*1.5)},{-sign,peak}}}) {
+                    const auto rows=refitRecording(folder,input,side,level);
+                    int total=0,stable=0,run=0,best=0;
+                    for(const auto &item:rows) {
+                        const auto row=item.toObject();
+                        total+=hasPixelPoint(row);
+                        const bool ok=row["reason"].toString()=="track_stable";
+                        stable+=ok;
+                        run=ok?run+1:0;
+                        best=std::max(best,run);
+                    }
+                    lines << QString("%1 / %2　　 %3 / %4　　 %5　　 %6")
+                        .arg(side>0?"右":"左").arg(level).arg(total).arg(rows.size()).arg(stable).arg(best);
+                }
+                lines<<"检出数量只供比较，请查看原图核实误检。";
+                return {QJsonObject{{"comparison",lines.join("\n")}},{}};
+            }catch(const std::exception &e){return {{},previous+"  对比失败 "+QString::fromUtf8(e.what())};}
+        }));
+    }
+
+    void chooseHistory()
+    {
+        stopPlayback();
+        QDialog dialog(this);
+        dialog.setWindowTitle("实验记录");
+        dialog.resize(860,490);
+        QVBoxLayout v(&dialog);
+        QHBoxLayout bar;
+        QLineEdit filter;
+        filter.setPlaceholderText("搜索日期、目录名、模式或曝光参数");
+        QPushButton other("更换根目录");
+        bar.addWidget(&filter);bar.addWidget(&other);v.addLayout(&bar);
+        QLabel path;
+        v.addWidget(&path);
+        QTableWidget list(0,6);
+        list.setHorizontalHeaderLabels({"实验目录","模式","曝光 µs","增益 dB","下半方向","单帧检出 / 总帧"});
+        list.setSelectionBehavior(QAbstractItemView::SelectRows);
+        list.setEditTriggers(QAbstractItemView::NoEditTriggers);
+        list.horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        v.addWidget(&list);
+        QDialogButtonBox actions(QDialogButtonBox::Open|QDialogButtonBox::Cancel);
+        v.addWidget(&actions);
+        const auto search=[&]{
+            for(int i=0;i<list.rowCount();++i){
+                QString row;
+                for(int j=0;j<list.columnCount();++j)row+=list.item(i,j)->text()+" ";
+                list.setRowHidden(i,!row.contains(filter.text().trimmed(),Qt::CaseInsensitive));
+            }
+        };
+        const auto scan=[&](const QString &root){
+            list.setRowCount(0);path.setText(root);
+            for(const auto &name:QDir(root).entryList(QDir::Dirs|QDir::NoDotAndDotDot,QDir::Name|QDir::Reversed)){
+                const QDir dir(QDir(root).filePath(name));
+                const auto csv=recordedAnalysisPath(dir.absolutePath());
+                if(csv.isEmpty()&&!dir.exists("frames.csv"))continue;
+                QFile file(dir.filePath("experiment.json"));
+                const auto data=file.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(file.readAll()).object():QJsonObject{};
+                QString counts;
+                try {
+                    if(csv.isEmpty()) counts=QString("— / %1").arg(loadRecordedFrames(dir.absolutePath()).size());
+                    else {
+                        const auto rows=loadRecordedAnalysis(csv);
+                        int hits=0;
+                        for(const auto &r:rows)hits+=hasPixelPoint(r.toObject());
+                        counts=QString("%1 / %2").arg(hits).arg(rows.size());
+                    }
+                }catch(const std::exception &){counts="索引异常";}
+                const auto mode=data["mode"].toString();
+                const QStringList fields{name,mode=="track"?"跟踪":mode=="find_start"?"找起点":"采集",
+                    data["requested_exposure_us"].toVariant().toString(),data["requested_gain_db"].toVariant().toString(),
+                    csv.isEmpty()?"—":data["lower_slope_sign"].toInt()>0?"右":"左",counts};
+                const int i=list.rowCount();list.insertRow(i);
+                for(int j=0;j<fields.size();++j)list.setItem(i,j,new QTableWidgetItem(fields[j]));
+            }
+            search();
+        };
+        scan(recordRoot?recordRoot():defaultExperimentFolder());
+        connect(&filter,&QLineEdit::textChanged,&dialog,search);
+        connect(&other,&QPushButton::clicked,&dialog,[&]{
+            const auto root=QFileDialog::getExistingDirectory(&dialog,"选择包含各组实验的目录",path.text());
+            if(!root.isEmpty()) scan(root);
+        });
+        connect(&actions,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+        connect(&actions,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        connect(&list,&QTableWidget::cellDoubleClicked,&dialog,&QDialog::accept);
+        if(dialog.exec()==QDialog::Accepted && list.currentRow()>=0 && !list.isRowHidden(list.currentRow()))
+            loadFolder(QDir(path.text()).filePath(list.item(list.currentRow(),0)->text()),false);
     }
 
     void runReplay()
@@ -607,6 +759,8 @@ private:
         table.selectRow(selectedRow);
         table.blockSignals(false);
         updatePreview();
+        if (auto *item = table.item(selectedRow, 0))
+            table.scrollToItem(item, QAbstractItemView::PositionAtCenter);
     }
 
     void updatePreview()
@@ -632,6 +786,22 @@ private:
                 : recordedStatus(row);
             const QString image = preview.currentImage().isNull() ? "本帧原图不可用" : QFileInfo(file).fileName();
             caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
+            if(traces.isChecked() && !box.isEmpty() && !preview.currentImage().isNull()) {
+                const auto gray=preview.currentImage().convertToFormat(QImage::Format_Grayscale8);
+                const weld::FitOptions opt{box.y(),box.bottom()+1,refitDirection.currentData().toInt(),threshold.value(),box.x(),box.right()+1};
+                if(gray.rect().contains(box)) {
+                    const cv::Mat mat(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
+                    const auto fit=weld::detectJoint(mat,opt);
+                    const auto point=fit.point?fit.point:fit.rejected;
+                    preview.showImage(gray,point?QPointF(point->u,point->v):QPointF(),point.has_value());
+                    preview.showFit(fit);
+                    const QString reason=fit.point?"单帧检出":recordedStatus(QJsonObject{{"reason",fit.reason}});
+                    caption.setText(QString("第 %1 帧 · 当前参数试算 · %2　上段 %3 / 下段 %4").arg(number).arg(reason)
+                        .arg(fit.upperSupport).arg(fit.lowerSupport)
+                        +(fit.nearSupport<0?QString():QString("　近端 %1/20").arg(fit.nearSupport))
+                        +"\n"+stripeQuality(gray,box,threshold.value()));
+                }
+            }
             nextMiss.setEnabled(nextMissRow() >= 0);
         } else {
             caption.setText(QString("第 %1 帧  ·  %2").arg(number).arg(QFileInfo(file).fileName()));
@@ -685,6 +855,11 @@ private:
     QWidget startControls, transport;
     QPushButton openButton, handButton, demoButton, runButton, play, nextMiss, jumpEntry, refit, restore;
     FrameStrip strip;
+    QCheckBox traces;
+    QDoubleSpinBox threshold;
+    QPushButton compare,history;
+    QString beforeCompare;
+    QRect box;
     QPushButton back, forward;
     QLabel counter;
     QComboBox refitDirection, speed;
@@ -713,6 +888,7 @@ int main(int argc, char **argv)
     auto *log = new RunLog;
     auto *replay = new ReplayWindow(log);
     LivePanel workbench(replay, log, [replay](const QString &folder) { replay->openRecording(folder); });
+    replay->recordRoot=[&workbench]{ return workbench.experimentRoot(); };
     workbench.setWindowTitle("焊缝视觉精定位系统");
     workbench.resize(QSize(1280, 840).boundedTo(app.primaryScreen()->availableGeometry().size() - QSize(24, 60)));
     workbench.show();

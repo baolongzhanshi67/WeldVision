@@ -1,6 +1,7 @@
 #pragma once
 
 #include "image_preview.h"
+#include "diagnostics.h"
 #include "run_log.h"
 #include "live_experiment.h"
 
@@ -15,12 +16,24 @@ class LivePanel : public QWidget
 public:
     LivePanel(QWidget *replayPage, RunLog *log, const std::function<void(const QString &)> &replayResult);
     ~LivePanel() override;
+    QString experimentRoot() const {return outputFolder.text();}
 
 private:
+    friend struct WorkbenchTests;
     void refreshDevices();
     void selectOutputFolder();
     void editFitSettings();
     void setupCalibration();
+    void setupProfiles(QHBoxLayout *bar);
+    QJsonObject snapshot() const;
+    bool loadProfile(const QString &path, bool automatic);
+    bool saveProfile(const QString &path);
+    void scheduleSave();
+    std::function<void()> refreshCalibration;
+    QTimer saveTimer;
+    QString autoPath, preferredCamera;
+    QPushButton importProfile, exportProfile;
+    bool restoring = false;
     void updateReadiness();
     void notify(const QString &text, Severity severity = Severity::Info);
     QString module() const;
@@ -33,6 +46,9 @@ private:
     QWidget *taskInputs, *calibrationPage;
     QLabel deviceState, counts, regionState, deviceLatest;
     ImagePreview deviceView;
+    QLabel quality;
+    PixelTrend trend;
+    int stablePoints = 0;
     int detected = 0, converted = 0, missing = 0;
     quint64 previousFrame = 0;
     bool intersectionFailed = false;

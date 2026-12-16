@@ -111,7 +111,11 @@ public:
             analysis.setFileName(QDir(folder).filePath(settings.mode == ExperimentMode::Track ? "path_points.csv" : "start_points.csv"));
             if (!analysis.open(QIODevice::WriteOnly))
                 throw std::runtime_error("无法创建逐帧识别记录。");
-            writeLine(analysis, "index,frame_id,elapsed_s,event,u_px,v_px,x_mm,y_mm,z_mm,coordinate_frame\n");
+            tracking = settings.mode == ExperimentMode::Track;
+            QByteArray header = "index,frame_id,elapsed_s,event,u_px,v_px,x_mm,y_mm,z_mm,coordinate_frame";
+            if (tracking)
+                header += ",track_stable";
+            writeLine(analysis, header + '\n');
         }
         const QJsonObject details{
             {"mode", settings.mode == ExperimentMode::Track ? "track" : settings.mode == ExperimentMode::FindStart ? "find_start" : "capture"},
@@ -167,7 +171,10 @@ public:
         line += ',';
         line += frame.position ? decimal(frame.position->x) + ',' + decimal(frame.position->y) + ',' +
                                  decimal(frame.position->z) : QByteArray(",,");
-        writeLine(analysis, line + ',' + frame.coordinateFrame.toUtf8() + '\n');
+        line += ',' + frame.coordinateFrame.toUtf8();
+        if (tracking)
+            line += frame.stable ? ",1" : ",0";
+        writeLine(analysis, line + '\n');
     }
 
     QString folder;
@@ -175,13 +182,14 @@ public:
 private:
     QFile images, analysis;
     std::optional<quint64> firstFrameTick;
-    bool saveImages = false;
+    bool saveImages = false, tracking = false;
 };
 
 void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, ExperimentFrame &record)
 {
     const cv::Mat gray(frame.height, frame.width, CV_8UC1, const_cast<std::uint8_t *>(frame.pixels.data()));
     const auto fit = weld::detectJoint(gray, settings.fit);
+    record.fit = fit;
     record.pixel = fit.point;
     record.status = fit.point ? "joint" : QString::fromLatin1(fit.reason);
     if (!fit.point || !settings.calibration || !settings.calibration->plane)
@@ -226,7 +234,8 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
 {
     ExperimentFiles files;
     int frameCount = 0;
-    int validCount = 0;
+    int validCount = 0, stableCount = 0;
+    weld::TrackGate gate;
     int coordinateCount = 0;
     int discontinuities = 0;
     double firstArrival = 0;
@@ -323,6 +332,15 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 if (QSize(frame.width, frame.height) != settings.fitImageSize)
                     throw std::runtime_error("当前图像尺寸与框选时不同，请用当前分辨率重新预览并框选。");
                 applyFit(settings, frame, record);
+                if (!findStart) {
+                    record.stable = gate.push(record.pixel,adjacent,elapsed);
+                    stableCount += record.stable;
+                    if (record.pixel && !record.stable) {
+                        record.position.reset();
+                        record.coordinateFrame.clear();
+                        if (record.status=="joint") record.status="track_pending";
+                    } else if (record.stable && record.status=="joint") record.status="track_stable";
+                }
                 validCount += record.pixel.has_value();
                 coordinateCount += record.position.has_value();
             }
@@ -343,7 +361,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 if (auto result = settings.appearanceTrial ? appearance.result() : detector.result(); result.candidate)
                     found = result;
             }
-            const bool manualEnd = settings.mode == ExperimentMode::Track && markEnd && record.pixel.has_value();
+            const bool manualEnd = settings.mode == ExperimentMode::Track && markEnd && record.stable;
             if (manualEnd)
                 record.status = "manual_end";
             if (elapsed - lastPreview >= 0.12 || found || manualEnd) {
@@ -395,8 +413,8 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     if (findStart)
         return {stop ? "已停止找起点。" : "实时精扫 5 秒内未确认起点，请检查条纹和扫描范围。", files.folder, ExperimentSummary::Notice};
     if (analyze)
-        return {QString("跟踪结束。收到 %1 帧，有效折点 %2 个，毫米坐标 %3 个。")
-                    .arg(frameCount).arg(validCount).arg(coordinateCount), files.folder};
+        return {QString("跟踪结束。%1 帧，单帧检出 %2，稳定跟踪 %4，毫米坐标 %3 个。")
+                    .arg(frameCount).arg(validCount).arg(coordinateCount).arg(stableCount), files.folder};
     QString summary = QString(settings.mode == ExperimentMode::Capture ? "采集结束，保存 %1 张灰度原图。" : "预览结束，收到 %1 帧。")
         .arg(frameCount);
     if (frameCount > 1 && lastArrival > firstArrival) {

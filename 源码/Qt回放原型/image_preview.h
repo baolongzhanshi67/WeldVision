@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include "weld_start.h"
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWidget>
@@ -29,6 +30,7 @@ public:
             originalSize = source.size();
             resetZoom();
         }
+        trace={};
         image = source;
         marker = point;
         mark = showPoint;
@@ -36,6 +38,8 @@ public:
             pointButton->setEnabled(mark && !image.isNull());
         update();
     }
+
+    void showFit(const weld::JointFit &fit) { trace=fit;update(); }
 
     void resetZoom()
     {
@@ -141,12 +145,28 @@ protected:
             if (!regions[line].isEmpty())
                 painter.drawRect(QRectF(regions[line]));
         }
+        if(trace.point || trace.rejected) {
+            const auto pt=trace.point?*trace.point:*trace.rejected;
+            auto arm=[&](double slope,double span,QColor color) {
+                QPen pen(color,1.6,trace.rejected?Qt::DashLine:Qt::SolidLine);
+                pen.setCosmetic(true);painter.setPen(pen);
+                painter.drawLine(QPointF(pt.u,pt.v),QPointF(pt.u+span*slope,pt.v+span));
+            };
+            arm(trace.upperSlope,-85,QColor("#35c9ff"));
+            arm(trace.lowerSlope,116,QColor("#ffac35"));
+            QPen dots(QColor("#49f58a"),3);dots.setCosmetic(true);painter.setPen(dots);
+            for(const auto &v:trace.samples)painter.drawPoint(QPointF(v.u,v.v));
+            if(trace.rejected) {
+                QPen crossed(QColor("#ff4357"),2);crossed.setCosmetic(true);painter.setPen(crossed);
+                for(int k:{-1,1})painter.drawLine(QPointF(pt.u-8,pt.v-k*8),QPointF(pt.u+8,pt.v+k*8));
+            }
+        }
         painter.restore();
         if (dragStart) {
             painter.setPen(QPen(Qt::white, 1, Qt::DashLine));
             painter.drawRect(dragBox);
         }
-        if (mark) {
+        if (mark && !trace.rejected) {
             const QPointF point(target.x() + marker.x() * target.width() / image.width(),
                                 target.y() + marker.y() * target.height() / image.height());
             painter.setRenderHint(QPainter::Antialiasing);
@@ -275,6 +295,7 @@ private:
     QPushButton *pointButton = nullptr;
     QLabel *hint = nullptr;
 
+    weld::JointFit trace;
     QImage image;
     QString emptyMessage = "等待读取原图";
     QPointF marker;

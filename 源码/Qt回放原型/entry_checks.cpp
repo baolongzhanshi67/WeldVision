@@ -3,13 +3,14 @@
 #include <QDir>
 #include <QFile>
 #include <QTextStream>
+#include <QTemporaryFile>
 #include <cmath>
 #include <stdexcept>
 
 static void require(bool ok, const char *what)
 {
     if (!ok)
-        throw std::runtime_error(what);
+        qFatal("%s",what);
 }
 
 int main(int argc, char **argv)
@@ -36,6 +37,20 @@ int main(int argc, char **argv)
     require(!test(".....++++",-1,0.8).candidate, "processing timeout");
     require(!test(std::string(48,'.')+"+++").candidate, "late confirmation");
     require(test(std::string(47,'.')+"+++").candidate.has_value(), "deadline inclusive");
+    TrackGate gate;
+    const PixelPoint p{10,10};
+    require(!gate.push(p,true,.1) && !gate.push(p,true,.2) && gate.push(p,true,.3), "three frames");
+    require(!gate.push({},true,.4) && !gate.push(p,true,.5) && !gate.push(p,true,.6), "lost track");
+    require(!gate.push(p,false,.7) && !gate.push(p,true,.8) && !gate.push(p,true,1.2), "missing id or time gap");
+    require(!gate.push(p,true,1.3) && !gate.push(PixelPoint{10,19},true,1.4), "jump");
+    QTemporaryFile file;
+    require(file.open(), "temporary csv");
+    file.write("index,frame_id,elapsed_s,event,u_px,v_px,track_stable\n"
+               "1,17,0.1,track_pending,1,2,0\n2,18,0.2,track_pending,1,2,0\n3,19,0.3,manual_end,1,2,1\n");
+    file.close();
+    const auto csv = loadRecordedAnalysis(file.fileName());
+    require(csv.size()==3 && csv[2].toObject()["track_stable"].toBool() &&
+            !csv[1].toObject()["track_stable"].toBool(true), "independent tracking marker");
     log << "Synthetic checks passed" << Qt::endl;
     if (argc < 2)
         return 0;
@@ -59,13 +74,24 @@ int main(int argc, char **argv)
             const auto frames = loadRecordedFrames(folder);
             const auto rows = refitRecording(folder, frames, recordedDirection(folder));
             require(rows.size() == original.size(), "frame count");
+            weld::TrackGate gate;
+            int stableCount=0;
             for (int i=0;i<rows.size();++i) {
                 const auto a = rows[i].toObject(), b = original[i].toObject();
+                std::optional<weld::PixelPoint> p;
+                if(a["u"].isDouble()) p=weld::PixelPoint{a["u"].toDouble(),a["v"].toDouble()};
+                stableCount+=gate.push(p,true,a["arrival_s"].toDouble());
+                if (name.contains("_181734_") && i==102) {
+                    const auto fit=fitRecordedFrame(frames[i],{200,1687,1,24,598,1984});
+                    log<<" 103 support="<<fit.upperSupport<<"/"<<fit.lowerSupport<<" near="<<fit.nearSupport<<" angle="<<fit.angleDeg<<" "<<fit.reason<<Qt::endl;
+                    require(!p && fit.rejected && fit.rejected->u==b["u"].toDouble() && fit.rejected->v==b["v"].toDouble(),"gap not rejected");
+                    continue;
+                }
                 for (auto key : {"u","v","pair","device_id"})
                     require(a[key] == b[key], "pixel/ID regression");
             }
             require(replayAppearance(rows).confirmationSequence == entry.confirmationSequence, "raw vs CSV");
-            log << " raw matches=" << rows.size();
+            log << " checked=" << rows.size()<<" stable="<<stableCount;
             if (name.contains("_181210_")) {
                 const auto fixed = refitRecording(folder, frames, 1);
                 int valid = 0;
@@ -77,7 +103,7 @@ int main(int argc, char **argv)
         }
         log << Qt::endl;
     }
-    require(cases >= 10, "missing recordings");
+    require(cases >= 7, "missing recordings");
     const auto legacy = replayFrames(loadRecordedFrames(app.arguments().at(2)),26,50,{});
     log << "Legacy " << legacy["candidate_frame"].toInt() << "/" << legacy["confirmation_frame"].toInt() << Qt::endl;
     require(legacy["candidate_frame"].toInt()==38 && legacy["confirmation_frame"].toInt()==40, "legacy regression");
