@@ -88,7 +88,11 @@ private:
     double lastTime = 0;
 };
 
+enum class EntryMode { Pending, Appearance, Shift };
+const char *entryModeName(EntryMode mode);
+
 enum class EntryStatus {
+    Discontinuous,
     Confirmed,
     ProcessingCrossesDeadline,
     InsufficientInitialBaseline,
@@ -106,6 +110,7 @@ struct EntryResult
     double baselineV = 0;
     double recordedConfirmationSeconds = 0;
     double modeledResultSeconds = 0;
+    EntryMode mode = EntryMode::Pending;
 };
 
 class EntryDetector
@@ -116,6 +121,7 @@ public:
     // Supply observations in acquisition order. True means the window has ended or a candidate is confirmed.
     bool push(const Observation &frame);
     EntryResult result() const;
+    bool hasBaseline() const { return hadBaseline; }
 
 private:
     double windowStart;
@@ -130,18 +136,19 @@ private:
     EntryResult confirmed;
 };
 
-// Bench trial only. A single leading run without a joint may arm this detector.
-// Never re-arm on loss and recovery inside an already visible seam.
-class AppearanceDetector
+// Input times are relative to acquisition start. Select one source of evidence
+// per scan, so loss and reappearance do not re-arm an entry in the seam.
+class AutoEntryDetector
 {
 public:
     bool push(const Observation &frame, bool backgroundStripe);
     EntryResult result() const { return outcome; }
 private:
+    EntryDetector shift{0,5};
     EntryResult outcome;
-    int previous = 0, background = 0, visible = 0;
+    int previous = 0, background = 0, visible = 0, missing = 0;
     double lastTime = 0, ready = 0;
-    bool ended = false;
+    bool ended = false, sawPoint = false;
     std::deque<Observation> points;
 };
 

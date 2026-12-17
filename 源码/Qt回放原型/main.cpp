@@ -34,7 +34,7 @@ QString recordedStatus(const QJsonObject &row)
         {"track_stable","稳定跟踪"},
         {"track_pending","候选 · 待确认"},
         {"upper_branch_gap","上段断开，拒绝外推"},
-        {"appearance_candidate", "进入候选（待核实）"},
+        {"appearance_candidate", "起点候选（待核实）"},
         {"manual_end", "人工标记终点"},
         {"start_confirmed", "起点候选已确认"},
         {"outside_rough_search", "候选超出粗定位范围或无法换算"},
@@ -184,7 +184,7 @@ public:
         play.setText("播放");
         play.setObjectName("playRecording");
         nextMiss.setText("下一段未检出");
-        jumpEntry.setText("定位进入候选");
+        jumpEntry.setText("定位起点候选");
         refitDirection.addItem("下半向右", 1);
         refitDirection.addItem("下半向左", -1);
         analysis.setWordWrap(true);
@@ -618,15 +618,23 @@ private:
     void summarizeScan()
     {
         entryRow = stableRow = -1;
-        const auto entry = replayAppearance(tableResults);
+        const auto entry = replayStart(tableResults);
         jumpEntry.setEnabled(entry.candidate.has_value());
-        const QString prefix = "前 5 秒离线试验（不计处理耗时）　";
+        const QString prefix = "前 5 秒离线分析（不计处理耗时） · " + entryModeLabel(entry.mode) + "　";
         if (!entry.candidate) {
-            analysis.setText(prefix + appearanceMessage(entry.status));
+            analysis.setText(prefix + entryMessage(entry));
             return;
         }
-        entryRow = entry.candidate->sequence - 1;
-        stableRow = entry.confirmationSequence - 1;
+        for (int i=0; i<tableResults.size(); ++i) {
+            const int number = tableResults[i].toObject()["pair"].toInt();
+            if (number==entry.candidate->sequence) entryRow=i;
+            if (number==entry.confirmationSequence) stableRow=i;
+        }
+        if (entryRow<0 || stableRow<entryRow) {
+            jumpEntry.setEnabled(false);
+            analysis.setText("起点与原帧索引不匹配。");
+            return;
+        }
         int lastGood = stableRow;
         for (int i = stableRow + 1; i < tableResults.size(); ++i) {
             const auto prev = tableResults[i-1].toObject(), row = tableResults[i].toObject();
@@ -637,9 +645,9 @@ private:
                 break;
             lastGood = i;
         }
-        QString detail = QString("第 %1 帧进入候选，第 %2 帧稳定（%3 s）。第 %1–%4 帧连续检出，共 %5 帧。")
-            .arg(entryRow+1).arg(stableRow+1).arg(entry.recordedConfirmationSeconds, 0, 'f', 3)
-            .arg(lastGood+1).arg(lastGood-entryRow+1);
+        QString detail = QString("第 %1 帧起点候选，第 %2 帧稳定（%3 s）。第 %1–%4 帧连续检出，共 %5 帧。")
+            .arg(entry.candidate->sequence).arg(entry.confirmationSequence).arg(entry.recordedConfirmationSeconds, 0, 'f', 3)
+            .arg(tableResults[lastGood].toObject()["pair"].toInt()).arg(lastGood-entryRow+1);
         if (lastGood+1 < tableResults.size())
             detail += QString("到第 %1 帧时出现中断，需核实是否已离开焊缝。").arg(tableResults[lastGood+1].toObject()["pair"].toInt());
         analysis.setText(prefix + detail);
@@ -862,14 +870,9 @@ private:
                           .arg(result["candidate_v_px"].toDouble(), 0, 'f', 1)
                           .arg(result["modeled_result_s"].toDouble(), 0, 'f', 2);
         } else {
-            const QHash<QString, QString> messages = {
-                {"insufficient_initial_baseline", "起点前的稳定参照不足"},
-                {"no_observed_transition", "窗口内未发现起点变化"},
-                {"transition_not_confirmed_before_deadline", "发现变化，窗口内未确认"},
-                {"processing_crosses_deadline", "按录制时间回放时，处理超出窗口"},
-            };
-            summary = messages.value(result["status"].toString(), "起点未确认") + "。";
+            summary = result["message"].toString();
         }
+        summary = result["entry_method"].toString() + " · " + summary;
         report(summary + QString("分析 %1 帧，读图与拟合中位耗时 %2 ms/帧。")
                        .arg(tableResults.size()).arg(result["median_fit_ms"].toDouble(), 0, 'f', 0));
         showTable(candidate, confirmation, true);
@@ -899,7 +902,7 @@ private:
                 if (row["manual_end"].toBool())
                     state += " · 原人工终点";
                 if (index == entryRow || index == stableRow)
-                    state += index == entryRow ? " · 进入候选" : " · 稳定帧";
+                    state += index == entryRow ? " · 起点候选" : " · 稳定帧";
             }
             else if (analyzed) {
                 if (number == selected)

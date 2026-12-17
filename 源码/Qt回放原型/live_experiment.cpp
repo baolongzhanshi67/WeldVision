@@ -116,11 +116,13 @@ public:
             QByteArray header = "index,frame_id,elapsed_s,event,u_px,v_px,x_mm,y_mm,z_mm,coordinate_frame";
             if (tracking)
                 header += ",track_stable,search,fit_ms,aux_u,aux_v,review,aux_active";
+            else
+                header += ",entry_method";
             writeLine(analysis, header + '\n');
         }
         QJsonObject details{
             {"mode", settings.mode == ExperimentMode::Track ? "track" : settings.mode == ExperimentMode::FindStart ? "find_start" : "capture"},
-            {"appearance_trial", settings.appearanceTrial},
+            {"camera_mount", "eye_in_hand"},
             {"camera_serial", settings.serial}, {"target_fps", settings.fps},
             {"manual_exposure_and_gain", settings.manualExposure},
             {"requested_exposure_us", settings.manualExposure ? QJsonValue(settings.exposureUs) : QJsonValue()},
@@ -129,13 +131,14 @@ public:
             {"roi_end_row", settings.fit.endRow}, {"lower_slope_sign", settings.fit.lowerSlopeSign},
             {"roi_first_column", settings.fit.firstColumn}, {"roi_end_column", settings.fit.endColumn},
             {"minimum_peak", settings.fit.minPeak}, {"camera_tick_hz", static_cast<qint64>(tickHz)},
-            {"fixed_camera_base_transform", settings.useFixedBase}, {"calibration_loaded", settings.calibration.has_value()},
+            {"calibration_loaded", settings.calibration.has_value()},
             {"laser_plane_loaded", settings.calibration && settings.calibration->plane.has_value()},
             {"rough_x_mm", settings.rough.x}, {"rough_y_mm", settings.rough.y}, {"rough_z_mm", settings.rough.z},
             {"rough_end_x_mm", settings.roughEnd.x}, {"rough_end_y_mm", settings.roughEnd.y},
             {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
-            {"rough_search_radius_mm", settings.searchRadiusMm}
+            {"rough_start_used_for_control", false}
         };
+        if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
         if (settings.auxiliary) {
             const auto &o = *settings.auxiliary;
             details["aux_roi"] = QJsonArray{o.firstRow,o.endRow,o.lowerSlopeSign,o.minPeak,o.firstColumn,o.endColumn};
@@ -184,6 +187,10 @@ public:
             line += frame.auxiliary ? decimal(frame.auxiliary->u) + ',' + decimal(frame.auxiliary->v) : QByteArray(",");
             line += ',' + frame.review.toUtf8() + (frame.auxActive ? ",1" : ",0");
         }
+        if (!tracking) {
+            line += ',';
+            line += weld::entryModeName(frame.entryMode);
+        }
         writeLine(analysis, line + '\n');
     }
 
@@ -226,10 +233,6 @@ void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, Ex
         return;
     }
     record.coordinateFrame = "camera";
-    if (settings.useFixedBase) {
-        record.position = toFixedBase(*settings.calibration, *record.position);
-        record.coordinateFrame = "fixed_base";
-    }
 }
 
 bool isAdjacent(quint64 previous, quint64 current)
@@ -270,16 +273,12 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     const bool findStart = settings.mode == ExperimentMode::FindStart;
     constexpr double deadline = 5;
     QString operation = "初始化 SDK";
-    weld::AppearanceDetector appearance;
+    weld::AutoEntryDetector detector;
     try {
         if (settings.serial.isEmpty())
             throw std::runtime_error("请先刷新相机并选择设备序列号。");
         if (analyze && settings.calibration && settings.calibration->serial != settings.serial)
             throw std::runtime_error("标定文件的相机序列号与所选设备不一致。");
-        if (analyze && settings.useFixedBase &&
-            (!settings.calibration || !settings.calibration->plane || !settings.calibration->fixedBaseFromCamera))
-            throw std::runtime_error("启用固定基座坐标时，需要为所选相机导入光平面及固定相机到基座的变换。");
-
         loadGalaxyRuntime();
         GalaxySession session;
         // Refresh the SDK device list in the session that will open the camera.
@@ -312,7 +311,6 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             operation = "创建实验记录";
             files.open(settings, tickHz);
         }
-        weld::EntryDetector detector(0, deadline);
         std::deque<std::pair<int, ExperimentFrame>> recent;
         int sequence = 0;
         quint64 previousId = 0;
@@ -371,20 +369,19 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             }
 
             std::optional<weld::EntryResult> found;
+            bool finished = false;
             if (findStart) {
                 sequence += adjacent ? 1 : 2;
                 const weld::Observation sample{sequence, elapsed, record.pixel, secondsSince(frame.hostReceived, HostClock::now())};
-                if (settings.appearanceTrial)
-                    appearance.push(sample, record.status == "no_supported_two_branch_joint");
-                else
-                    detector.push(sample);
+                finished = detector.push(sample, record.status == "no_supported_two_branch_joint");
+                const auto result = detector.result();
+                record.entryMode = result.mode;
+                if (result.candidate) found = result;
                 auto candidateFrame = record;
                 candidateFrame.image = raw.copy();
                 recent.emplace_back(sequence, std::move(candidateFrame));
                 if (recent.size() > 3)
                     recent.pop_front();
-                if (auto result = settings.appearanceTrial ? appearance.result() : detector.result(); result.candidate)
-                    found = result;
             }
             const bool manualEnd = settings.mode == ExperimentMode::Track && markEnd && record.stable;
             if (manualEnd)
@@ -401,6 +398,8 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 return {QString("试验终点已人工记录。相机帧号 %1，毫米坐标 %2 个。")
                         .arg(record.deviceId).arg(coordinateCount), files.folder};
 
+            if (finished && !found)
+                break;
             if (found) {
                 operation = "核验并保存起点";
                 auto item = std::find_if(recent.begin(), recent.end(), [&](const auto &sample) {
@@ -409,22 +408,13 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 if (item == recent.end())
                     throw std::runtime_error("无法关联起点候选与原始帧号。");
                 auto &candidate = item->second;
-                candidate.status = settings.appearanceTrial ? "appearance_candidate" : "start_confirmed";
-                if (settings.useFixedBase) {
-                    const auto p = candidate.position;
-                    if (!p || std::hypot(p->x - settings.rough.x, p->y - settings.rough.y, p->z - settings.rough.z) > settings.searchRadiusMm) {
-                        candidate.status = "outside_rough_search";
-                        files.writeAnalysis(candidate);
-                        return {"找起点结束，候选超出粗起点的搜索范围或无法换算。", files.folder, ExperimentSummary::Notice};
-                    }
-                }
+                candidate.entryMode = found->mode;
+                candidate.status = found->mode == weld::EntryMode::Appearance ? "appearance_candidate" : "start_confirmed";
                 files.writeAnalysis(candidate);
                 publish(candidate);
-                if (settings.appearanceTrial)
-                    return {QString("缝外进入试验 · 第 %1 张候选，第 %2 张稳定，采集到判定 %3 s。请回放核实。")
-                        .arg(candidate.index).arg(frameCount).arg(found->modeledResultSeconds, 0, 'f', 3), files.folder};
-                return {QString("第 %1 张确认起点，取第 %2 张的折点，实时采集到识别 %3 s。")
-                            .arg(frameCount).arg(candidate.index).arg(found->modeledResultSeconds, 0, 'f', 3), files.folder};
+                return {QString("自动识别 · %1。第 %2 帧候选，第 %3 帧判稳，采集到判定 %4 s。请回放核实。")
+                        .arg(entryModeLabel(found->mode)).arg(candidate.index).arg(frameCount)
+                        .arg(found->modeledResultSeconds, 0, 'f', 3), files.folder};
             }
         }
     } catch (CGalaxyException &error) {
@@ -433,10 +423,11 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
         return {operation + " · " + QString::fromUtf8(error.what()), files.folder, ExperimentSummary::Failure};
     }
 
-    if (findStart && settings.appearanceTrial && !stop)
-        return {appearanceMessage(appearance.result().status), files.folder, ExperimentSummary::Notice};
-    if (findStart)
-        return {stop ? "已停止找起点。" : "实时精扫 5 秒内未确认起点，请检查条纹和扫描范围。", files.folder, ExperimentSummary::Notice};
+    if (findStart) {
+        const auto result = detector.result();
+        return {stop ? "已停止找起点。" : QString("未确认起点 · %1。%2")
+                    .arg(entryModeLabel(result.mode),entryMessage(result)), files.folder, ExperimentSummary::Notice};
+    }
     if (analyze)
         return {QString("跟踪结束。%1 帧，单帧检出 %2，稳定跟踪 %4，毫米坐标 %3 个。")
                     .arg(frameCount).arg(validCount).arg(coordinateCount).arg(stableCount), files.folder};

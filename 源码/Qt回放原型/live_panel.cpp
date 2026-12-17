@@ -18,8 +18,6 @@ constexpr int visibleResultRows = 300;
 
 QString coordinateLabel(const QString &frame)
 {
-    if (frame == "fixed_base")
-        return "固定基座";
     if (frame == "camera")
         return "相机";
     return {};
@@ -32,7 +30,7 @@ QString fitLabel(const QString &status)
     if (status == "track_pending") return "候选 · 待连续确认";
     if (status == "track_stable") return "稳定跟踪";
     if (status == "upper_branch_gap") return "上段断开，拒绝外推";
-    if (status == "start_confirmed") return "起点确认";
+    if (status == "start_confirmed") return "位置变化候选（待核实）";
     if (status == "manual_end") return "试验终点";
     if (status == "invalid_laser_intersection") return "光平面求交失败";
     if (status == "insufficient_stripe_rows") return "条纹行数不足";
@@ -216,8 +214,6 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     addField(devices, 7, 2, "跟踪帧数", trackingLimit);
     imageCount.setToolTip("仅用于「采集图像」，与跟踪帧数独立。");
     devices->addWidget(&trackingImages, 8, 0, 1, 4);
-    appearance.setText("从缝外进入（试验）");
-    appearance.setToolTip("仅用于实时找起点。先拍至少 5 帧有条纹但无折点的画面，再进入焊缝。建议 10 帧/秒。仅提示候选，需回放核实。");
 
 
     outputFolder.setText(QDir::toNativeSeparators(defaultExperimentFolder()));
@@ -258,22 +254,20 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
             auto &field = row ? roughEnd[i] : rough[i];
             configure(field, -100000, 100000, 0, 3);
             field.setAccessibleName(name + axes[i]);
-            field.setToolTip(row ? "随实验参数记录，尚未参与终点控制。" : "启用固定相机基座变换后用于核验候选。");
+            field.setToolTip("仅随实验记录保存。手眼标定和机器人位姿对时尚未接入。");
             addField(grid, row, 2*i+1, axes[i], field);
         }
     }
-    configure(searchRadius, 0.1, 1000, 10);
-    searchRadius.setMinimumWidth(96);
-    addField(grid,0,7,"搜索半径 mm",searchRadius);
-    fixedBase.setText("固定相机基座变换");
-    fixedBase.setToolTip("仅限相机相对基座固定。机械臂带相机运动时需接入实时位姿。");
-    grid->addWidget(&fixedBase,1,7,1,2);
-    grid->addWidget(&appearance,0,9);
-    grid->addWidget(new QLabel("粗终点仅记录"),1,9);
+    entryState.setText("起点模式 · 自动判断");
+    entryState.setObjectName("entryState");
+    entryState.setToolTip("连续 5 帧有条纹但无折点，等待折点出现。已有连续 3 帧稳定折点，等待位置变化。");
+    grid->addWidget(&entryState,0,7);
+    grid->addWidget(new QLabel("粗起终点仅记录"),1,7);
     run->addWidget(taskInputs);
     auto *actions = new QHBoxLayout;
     seek.setText("起点精定位（5 秒）");
     seek.setObjectName("liveFindStart");
+    seek.setToolTip(entryState.toolTip());
     track.setText("实时跟踪");
     track.setObjectName("liveTrack");
     markEnd.setText("标记试验终点");
@@ -600,7 +594,6 @@ void LivePanel::setupCalibration()
                     details << QString("%1光平面    [%2, %3, %4, %5]").arg(i ? "跟踪" : "起点")
                         .arg(plane[0]).arg(plane[1]).arg(plane[2]).arg(plane[3]);
                 }
-            details << (calibration->fixedBaseFromCamera ? "固定相机基座变换已导入" : "固定相机基座变换未导入");
         }
         details << "移动相机手眼标定及机器人位姿同步待接入。";
         summary->setText(description + "\n\n" + details.join("\n"));
@@ -774,7 +767,6 @@ void LivePanel::start(ExperimentMode requested)
     ExperimentSettings settings;
     mode = requested;
     settings.mode = requested;
-    settings.appearanceTrial = requested == ExperimentMode::FindStart && appearance.isChecked();
     settings.serial = camera.currentData().toString();
     if (settings.serial.isEmpty()) {
         notify("请先到「设备调试」刷新相机并选择本次使用的相机序列号。", Severity::Warning);
@@ -804,10 +796,8 @@ void LivePanel::start(ExperimentMode requested)
         if (settings.calibration)
             settings.calibration->plane = laserPlanes[line];
     }
-    settings.useFixedBase = analyze && fixedBase.isChecked();
     settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
     settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
-    settings.searchRadiusMm = searchRadius.value();
     stopRequested = false;
     markEndRequested = false;
     shownPreviewFrame.reset();
@@ -833,8 +823,9 @@ void LivePanel::start(ExperimentMode requested)
             .arg(settings.calibration && settings.calibration->plane ? "启用三维换算" : "仅像素"));
     trajectory.setRowCount(0);
     latest.setText("等待相机首帧");
-    notify(analyze && !settings.useFixedBase && mode == ExperimentMode::FindStart
-        ? "正在接入相机。请在粗起点附近手动移动台架，搜索范围以你的实际扫描为准。"
+    entryState.setText(mode == ExperimentMode::FindStart ? "自动判断 · 等待初始参照" : "起点模式 · 自动判断");
+    notify(mode == ExperimentMode::FindStart
+        ? "先保持条纹清晰稳定，再平稳扫过起点。自动判断折点出现或位置变化。"
         : "正在打开相机并开始采集…");
     deviceState.setText("连接中 · " + settings.serial);
     setBusy(true, true);
@@ -847,6 +838,13 @@ void LivePanel::start(ExperimentMode requested)
 
 void LivePanel::showFrame(const ExperimentFrame &frame)
 {
+    if (mode == ExperimentMode::FindStart && frame.entryMode != weld::EntryMode::Pending) {
+        const auto label = "自动判断 · " + entryModeLabel(frame.entryMode);
+        if (label != entryState.text()) {
+            entryState.setText(label);
+            log->add("起点定位",QString("第 %1 帧 · ").arg(frame.index) + label);
+        }
+    }
     if (!frame.image.isNull()) {
         if (imageCameraSerial == regionCameraSerial && frame.image.size() == regionImageSize)
             sensorView.showRegions({fitRegion(fit[0]), fitRegion(fit[1])});

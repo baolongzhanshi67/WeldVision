@@ -110,8 +110,6 @@ QJsonObject readYamlCalibration(QByteArray contents)
         const auto plane = root[key];
         if (plane.isSeq() || plane.isMap()) result[QString::fromLatin1(key)] = numericVector(plane);
     }
-    const auto transform = root["fixed_base_from_camera"];
-    if (transform.isSeq() || transform.isMap()) result["fixed_base_from_camera"] = matrixRows(transform, 4);
     return result;
 }
 
@@ -217,18 +215,6 @@ CameraCalibration parseCameraCalibration(const QJsonObject &fields)
 
     calibration.plane = parseLaserPlane(fields["laser_plane"]);
 
-    const QJsonValue fixedTransform = fields["fixed_base_from_camera"];
-    if (!fixedTransform.isNull() && !fixedTransform.isUndefined()) {
-        const auto matrix = squareMatrix<4>(fixedTransform);
-        const cv::Matx33d rotation(matrix(0, 0), matrix(0, 1), matrix(0, 2),
-                                  matrix(1, 0), matrix(1, 1), matrix(1, 2),
-                                  matrix(2, 0), matrix(2, 1), matrix(2, 2));
-        if (cv::norm(rotation.t() * rotation - cv::Matx33d::eye()) > 1e-4 ||
-            std::abs(cv::determinant(rotation) - 1) > 1e-4 ||
-            cv::norm(cv::Vec4d(matrix(3, 0), matrix(3, 1), matrix(3, 2), matrix(3, 3) - 1)) > 1e-8)
-            throw std::runtime_error("固定相机到基座的 4×4 矩阵需要是刚体变换。");
-        calibration.fixedBaseFromCamera = matrix;
-    }
     return calibration;
 }
 
@@ -239,14 +225,11 @@ QJsonObject calibrationOutputFields(const CameraCalibration &calibration)
         distortion.append(value);
     QJsonObject result{{"camera_serial", calibration.serial}, {"image_width", calibration.width},
                        {"image_height", calibration.height}, {"camera_matrix", matrixRows(calibration.intrinsic)},
-                       {"distortion_coefficients", distortion}, {"laser_plane", QJsonValue::Null},
-                       {"fixed_base_from_camera", QJsonValue::Null}};
+                       {"distortion_coefficients", distortion}, {"laser_plane", QJsonValue::Null}};
     if (calibration.plane) {
         const auto &plane = *calibration.plane;
         result["laser_plane"] = QJsonArray{plane[0], plane[1], plane[2], plane[3]};
     }
-    if (calibration.fixedBaseFromCamera)
-        result["fixed_base_from_camera"] = matrixRows(*calibration.fixedBaseFromCamera);
     return result;
 }
 
@@ -267,10 +250,4 @@ std::optional<ScanPosition> projectLaserPixel(const CameraCalibration &calibrati
     if (depth <= 0 || !std::isfinite(result.x) || !std::isfinite(result.y) || !std::isfinite(result.z))
         return std::nullopt;
     return result;
-}
-
-ScanPosition toFixedBase(const CameraCalibration &calibration, ScanPosition point)
-{
-    const auto mapped = calibration.fixedBaseFromCamera.value() * cv::Vec4d(point.x, point.y, point.z, 1);
-    return {mapped[0], mapped[1], mapped[2]};
 }

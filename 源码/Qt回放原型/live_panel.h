@@ -56,8 +56,9 @@ private:
     bool intersectionFailed = false;
     QWidget *inputs;
     QComboBox camera;
-    QCheckBox manualExposure, trackingImages, fixedBase, appearance;
-    QDoubleSpinBox fps, exposure, gain, searchRadius;
+    QCheckBox manualExposure, trackingImages;
+    QDoubleSpinBox fps, exposure, gain;
+    QLabel entryState;
     QSpinBox imageCount, trackingLimit;
     std::array<QDoubleSpinBox, 3> rough, roughEnd;
     QLineEdit outputFolder;

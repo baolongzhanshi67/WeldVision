@@ -149,20 +149,29 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
     return rows;
 }
 
-QString appearanceMessage(weld::EntryStatus status)
+QString entryModeLabel(weld::EntryMode mode)
 {
-    switch (status) {
-    case weld::EntryStatus::InsufficientInitialBaseline: return "未判定。需从缝外开始，先连续拍到至少 5 帧有条纹但无折点的图像，并检查丢帧。";
-    case weld::EntryStatus::NoObservedTransition: return "窗口内未见折点出现。请检查选区、下半条纹方向或扫描范围。";
-    case weld::EntryStatus::TransitionNotConfirmed: return "折点出现后未连续稳定，请核对跳点、缺帧或窗口结束位置。";
+    if (mode == weld::EntryMode::Appearance) return "从缝外进入";
+    if (mode == weld::EntryMode::Shift) return "折点位置变化";
+    return "等待初始参照";
+}
+
+QString entryMessage(const weld::EntryResult &entry)
+{
+    switch (entry.status) {
+    case weld::EntryStatus::Discontinuous: return "帧号或时间不连续，请保持连续采集并重新扫描。";
+    case weld::EntryStatus::InsufficientInitialBaseline: return "初始参照不足。请先保持条纹清晰、位置稳定，再扫过起点。";
+    case weld::EntryStatus::NoObservedTransition:
+        return entry.mode == weld::EntryMode::Shift ? "已有折点，但未检测到足够的位置变化。" : "有条纹，但未见折点出现。请检查方向和扫描范围。";
+    case weld::EntryStatus::TransitionNotConfirmed: return "变化后未连续稳定，请核对跳点、遮挡或窗口结束位置。";
     case weld::EntryStatus::ProcessingCrossesDeadline: return "处理超出 5 秒窗口。";
-    default: return "进入候选待核实。";
+    default: return "已连续确认视觉起点候选。";
     }
 }
 
-weld::EntryResult replayAppearance(const QJsonArray &rows)
+weld::EntryResult replayStart(const QJsonArray &rows)
 {
-    weld::AppearanceDetector detector;
+    weld::AutoEntryDetector detector;
     qint64 lastId = -1;
     for (const auto &value : rows) {
         const auto row = value.toObject();
@@ -349,14 +358,15 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
 
     const double start = begin->elapsedSeconds;
     const double deadline = start + 5.0;
-    weld::EntryDetector detector(start, deadline);
+    weld::AutoEntryDetector detector;
     QJsonArray rows;
     std::vector<double> durations;
     for (auto current = begin; current != end + 1 && current->elapsedSeconds <= deadline + 1e-9; ++current) {
         const auto tick = std::chrono::steady_clock::now();
         const auto fit = fitRecordedFrame(*current, options);
         const double duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - tick).count();
-        detector.push({current->ordinal, current->elapsedSeconds, fit.point, duration});
+        detector.push({current->ordinal, current->elapsedSeconds-start, fit.point, duration},
+                      QString::fromLatin1(fit.reason) == "no_supported_two_branch_joint");
         QJsonObject row{{"pair", current->number}, {"device_id", current->deviceId},
                         {"arrival_s", current->elapsedSeconds - start}, {"reason", fit.reason}};
         if (fit.point) {
@@ -373,6 +383,8 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
                                      (durations[center - 1] + durations[center]) / 2 : durations[center]);
     const auto found = detector.result();
     QJsonObject result{{"frames", rows}, {"median_fit_ms", medianMs}, {"status", weld::statusName(found.status)}};
+    result["entry_method"] = entryModeLabel(found.mode);
+    result["message"] = entryMessage(found);
     if (found.candidate) {
         const auto numberFor = [&](int ordinal) {
             return std::lower_bound(begin, end + 1, ordinal,

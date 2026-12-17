@@ -9,13 +9,17 @@
 #include <QFile>
 #include <QTextStream>
 #include <QTemporaryFile>
+#include <array>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 static void require(bool ok, const char *what)
 {
-    if (!ok)
-        qFatal("%s",what);
+    if (!ok) {
+        QTextStream(stderr) << what << Qt::endl;
+        std::exit(1);
+    }
 }
 
 static void testPlane()
@@ -71,18 +75,29 @@ int main(int argc, char **argv)
     using namespace weld;
     testPlane();
     const auto test = [](std::string pattern, int gap = -1, double duration = 0) {
-        AppearanceDetector d;
+        AutoEntryDetector d;
         int n = 0;
         for (char c : pattern) {
             ++n;
             std::optional<PixelPoint> point;
             if (c == '+' || c == 'x')
                 point = PixelPoint{c == '+' ? 10.0 : 40.0, 10};
+            if (c == '^' || c == 'v') point = PixelPoint{10, c == '^' ? 22.0 : -2.0};
             d.push({n == gap ? n+1 : n, 0.1*n, point, duration}, c == '.');
         }
         return d.result();
     };
-    require(test(".....+++").confirmationSequence == 8, "appearance");
+    const auto entered = test(".....+++");
+    require(entered.mode==EntryMode::Appearance && entered.confirmationSequence==8,"appearance");
+    for(auto pattern:{"+++^^^","+++vvv","+++..^^^"}){
+        const auto moved=test(pattern);
+        require(moved.mode==EntryMode::Shift && moved.candidate &&
+                moved.candidate->sequence+2==moved.confirmationSequence,"position change");
+    }
+    require(test("+++.....^^^").mode==EntryMode::Shift && !test("+++.....^^^").candidate,"no re-entry after loss");
+    require(test("+++^^^",5).status==EntryStatus::Discontinuous,"shift frame gap");
+    require(!test("+++^^").candidate && !test("-----+++").candidate,"insufficient evidence");
+    require(!test("+++^^^",-1,1.0).candidate, "late shift");
     for (auto pattern : {"............","+++++++++","+.....++++",".....+....++++","....+++","-----+++",".....x+x++++"})
         require(!test(pattern).candidate, pattern);
     require(!test(".....++++",7).candidate, "frame gap");
@@ -141,15 +156,21 @@ int main(int argc, char **argv)
             continue;
         ++cases;
         const auto original = loadRecordedAnalysis(path);
-        const auto entry = replayAppearance(original);
+        const auto entry = replayStart(original);
         const int expected = name.contains("_181734_") ? 20 : name.contains("_181638_") ? 22 : 0;
         log << name << " candidate=" << (entry.candidate ? entry.candidate->sequence : 0)
             << " stable=" << entry.confirmationSequence << " time=" << entry.recordedConfirmationSeconds;
         require((entry.candidate ? entry.candidate->sequence : 0) == expected, "unexpected onset");
         if (expected)
-            require(entry.confirmationSequence == expected+2, "confirmation frame");
+            require(entry.mode==EntryMode::Appearance && entry.confirmationSequence == expected+2, "confirmation frame");
         if (QDir(folder).exists("frames.csv")) {
             const auto frames = loadRecordedFrames(folder);
+            if (expected) {
+                const auto start=replayFrames(frames,1,50,{200,1687,1,24,598,1984});
+                require(start["entry_method"]=="从缝外进入" && start["candidate_frame"].toInt()==expected &&
+                        start["confirmation_frame"].toInt()==expected+2,"start ROI vs hand-push recording");
+                log << " start ROI OK";
+            }
             const auto rows = refitRecording(folder, frames, recordedDirection(folder));
             require(rows.size() == original.size(), "frame count");
             weld::TrackGate gate;
@@ -175,7 +196,7 @@ int main(int argc, char **argv)
                 for (auto key : {"u","v","pair","device_id"})
                     require(a[key] == b[key], "pixel/ID regression");
             }
-            require(replayAppearance(rows).confirmationSequence == entry.confirmationSequence, "raw vs CSV");
+            require(replayStart(rows).confirmationSequence == entry.confirmationSequence, "raw vs CSV");
             log << " checked=" << rows.size()<<" stable="<<stableCount;
             if(name.contains("_181734_")) {
                 TimingOptions opts;
@@ -214,14 +235,25 @@ int main(int argc, char **argv)
                 int valid = 0;
                 for (const auto &r : fixed)
                     valid += r.toObject()["u"].isDouble();
-                require(valid == 30 && !replayAppearance(fixed).candidate, "direction change");
+                require(valid == 30 && !replayStart(fixed).candidate, "direction change");
                 log << " reversed direction hits=" << valid;
             }
         }
         log << Qt::endl;
     }
     require(cases >= 7, "missing recordings");
-    const auto legacy = replayFrames(loadRecordedFrames(app.arguments().at(2)),26,50,{});
+    const auto scans = loadRecordedFrames(app.arguments().at(2));
+    const auto legacy = replayFrames(scans,26,50,{});
     log << "Legacy " << legacy["candidate_frame"].toInt() << "/" << legacy["confirmation_frame"].toInt() << Qt::endl;
-    require(legacy["candidate_frame"].toInt()==38 && legacy["confirmation_frame"].toInt()==40, "legacy regression");
+    require(legacy["entry_method"]=="折点位置变化" && legacy["candidate_frame"].toInt()==38 &&
+            legacy["confirmation_frame"].toInt()==40, "legacy regression");
+    if (scans.front().number<=6 && scans.back().number>=65) {
+        for(const auto &[first,last,expected] : std::vector<std::array<int,3>>{
+                {6,30,0},{13,38,0},{16,40,38},{21,45,38},{26,50,38},{31,55,38},{33,58,38},{36,60,0},{41,65,0}}) {
+            const auto result=replayFrames(scans,first,last,{});
+            log<<"window "<<first<<"-"<<last<<" "<<result["status"].toString()<<Qt::endl;
+            require(result["candidate_frame"].toInt()==expected &&
+                    result["confirmation_frame"].toInt()==(expected?40:0),"window mismatch");
+        }
+    }
 }

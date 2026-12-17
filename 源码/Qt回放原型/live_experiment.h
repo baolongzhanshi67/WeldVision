@@ -27,15 +27,12 @@ struct ExperimentSettings
     int frameLimit = 0;
     QString outputRoot;
     bool saveTrackingImages = false;
-    bool appearanceTrial = false;
     weld::FitOptions fit;
     std::optional<weld::FitOptions> auxiliary;
     QSize fitImageSize;
     std::optional<CameraCalibration> calibration;
-    bool useFixedBase = false;
     ScanPosition rough{0, 0, 0};
     ScanPosition roughEnd{0, 0, 0};
-    double searchRadiusMm = 10;
 };
 
 struct ExperimentFrame
@@ -47,6 +44,7 @@ struct ExperimentFrame
     std::optional<ScanPosition> position;
     QString coordinateFrame;
     QString status;
+    weld::EntryMode entryMode = weld::EntryMode::Pending;
     QImage image;
     weld::JointFit fit;
     bool stable = false;

@@ -458,9 +458,17 @@ TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi
     return result;
 }
 
+const char *entryModeName(EntryMode mode)
+{
+    if (mode == EntryMode::Appearance) return "appearance";
+    if (mode == EntryMode::Shift) return "shift";
+    return "pending";
+}
+
 const char *statusName(EntryStatus status)
 {
     switch (status) {
+    case EntryStatus::Discontinuous: return "discontinuous";
     case EntryStatus::Confirmed: return "confirmed_candidate";
     case EntryStatus::ProcessingCrossesDeadline: return "processing_crosses_deadline";
     case EntryStatus::InsufficientInitialBaseline: return "insufficient_initial_baseline";
@@ -554,7 +562,7 @@ EntryResult EntryDetector::result() const
     return current;
 }
 
-bool AppearanceDetector::push(const Observation &frame, bool backgroundStripe)
+bool AutoEntryDetector::push(const Observation &frame, bool backgroundStripe)
 {
     if (ended)
         return true;
@@ -563,22 +571,44 @@ bool AppearanceDetector::push(const Observation &frame, bool backgroundStripe)
         outcome.status = status;
         return true;
     };
-    if (frame.arrivalSeconds > 5.0)
+    if (frame.arrivalSeconds > 5.0 + timeTolerance)
         return finish(outcome.status);
     ready = std::max(ready, frame.arrivalSeconds) + frame.processingSeconds;
-    if (ready > 5.0)
+    if (ready > 5.0 + timeTolerance)
         return finish(EntryStatus::ProcessingCrossesDeadline);
 
-    // A gap cannot provide evidence that the seam has just appeared.
-    if (frame.sequence != previous + 1 || frame.arrivalSeconds < 0 ||
-        (previous && (frame.arrivalSeconds <= lastTime || frame.arrivalSeconds - lastTime > 0.35)))
-        return finish(visible ? EntryStatus::TransitionNotConfirmed : EntryStatus::InsufficientInitialBaseline);
+    if (frame.sequence <= 0 || frame.arrivalSeconds < 0 ||
+        (previous && (frame.sequence != previous+1 || frame.arrivalSeconds <= lastTime ||
+                      frame.arrivalSeconds - lastTime > .35)))
+        return finish(EntryStatus::Discontinuous);
     previous = frame.sequence;
     lastTime = frame.arrivalSeconds;
+
+    // Bare darkness and a rejected extrapolation are not a valid background.
+    if (outcome.mode == EntryMode::Pending && !sawPoint && !frame.point) {
+        background = backgroundStripe ? background + 1 : 0;
+        if (background >= 5) {
+            outcome.mode = EntryMode::Appearance;
+            outcome.status = EntryStatus::NoObservedTransition;
+        }
+        return false;
+    }
+    if (outcome.mode != EntryMode::Appearance) {
+        sawPoint |= frame.point.has_value();
+        missing = frame.point ? 0 : missing + 1;
+        // The legacy edge has two unreadable frames. A longer loss invalidates
+        // its reference; require a new stable baseline without switching modes.
+        if (missing == 3) shift = EntryDetector(0,5);
+        ended = shift.push(frame);
+        const bool locked = outcome.mode == EntryMode::Shift || shift.hasBaseline();
+        outcome = shift.result();
+        outcome.mode = locked ? EntryMode::Shift : EntryMode::Pending;
+        return ended;
+    }
     if (!frame.point) {
         if (visible)
             return finish(EntryStatus::TransitionNotConfirmed);
-        background = backgroundStripe ? background + 1 : 0;
+        background = backgroundStripe ? std::min(5, background + 1) : 0;
         outcome.status = background >= 5 ? EntryStatus::NoObservedTransition : EntryStatus::InsufficientInitialBaseline;
         return false;
     }

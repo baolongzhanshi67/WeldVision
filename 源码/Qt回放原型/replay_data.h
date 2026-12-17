@@ -24,8 +24,9 @@ QString defaultExperimentFolder();
 std::vector<RecordedFrame> loadRecordedFrames(const QString &folder);
 QString recordedAnalysisPath(const QString &folder);
 QJsonArray loadRecordedAnalysis(const QString &fileName);
-QString appearanceMessage(weld::EntryStatus status);
-weld::EntryResult replayAppearance(const QJsonArray &rows);
+QString entryModeLabel(weld::EntryMode mode);
+QString entryMessage(const weld::EntryResult &entry);
+weld::EntryResult replayStart(const QJsonArray &rows);
 int recordedDirection(const QString &folder);
 QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold = 0);
 QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::FitOptions &options,
