@@ -1,4 +1,5 @@
 #include "live_panel.h"
+#include "robot_panel.h"
 #include "laser_regions.h"
 #include "replay_data.h"
 #include "plane_fit.h"
@@ -132,7 +133,8 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     header->addStretch();
     header->addWidget(&deviceState);
     header->addSpacing(12);
-    header->addWidget(new QLabel("机械臂通信 · 未接入"));
+    auto *robotState=new QLabel("机械臂 · 未连接");
+    header->addWidget(robotState);
     header->addSpacing(12);
     stop.setText("停止采集");
     stop.setToolTip("停止当前相机采集任务，包括实时定位和跟踪。");
@@ -149,6 +151,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     tabs->addTab(device, "设备调试");
     tabs->addTab(calibrationPage, "系统标定");
     tabs->addTab(replayPage, "实验回放");
+    tabs->addTab(new RobotPanel(log,robotState), "机器人通信");
     auto *stack = new QSplitter(Qt::Vertical);
     stack->setChildrenCollapsible(false);
     stack->addWidget(tabs);
@@ -354,7 +357,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     )");
     connect(&camera, &QComboBox::currentIndexChanged, this, [this]{updateReadiness();});
     updateReadiness();
-    log->add("系统", "工作台已启动。当前为视觉试验模式，机械臂通信未接入。");
+    log->add("系统", "工作台已启动。机器人通信仅供只读监测，需手动连接。");
     connect(refresh, &QPushButton::clicked, this, [this] { refreshDevices(); });
     connect(chooseFolder, &QPushButton::clicked, this, [this] { selectOutputFolder(); });
     connect(startRegion,&QPushButton::clicked,this,[this]{editFitSettings(0);});

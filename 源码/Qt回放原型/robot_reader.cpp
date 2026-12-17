@@ -1,0 +1,192 @@
+#include "robot_reader.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QLibrary>
+#include <QStringList>
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+namespace robot {
+
+bool validAddress(const QString &address)
+{
+    const auto parts=address.split('.');
+    if(parts.size()!=4)return false;
+    for(const auto &part:parts){
+        bool ok=false;
+        const uint value=part.toUInt(&ok);
+        if(!ok || value>255 || part!=QString::number(value))return false;
+    }
+    return parts.first().toInt()>0 && parts.first().toInt()<224;
+}
+
+QString statusText(quint32 bits)
+{
+    // SX322009, 4.3.26. The low eight bits can be combined.
+    const QStringList names{"上电","暂停","急停","作业运行","机体运动","示教模式","执行模式","远程模式"};
+    QStringList active;
+    for(int i=0;i<8;++i)if(bits&(1u<<i))active<<names[i];
+    if(bits&~255u)active<<QString("其他位 0x%1").arg(bits&~255u,0,16);
+    return active.isEmpty()?"无置位状态":active.join(" · ");
+}
+
+QString sdkProblem(int code)
+{
+    switch(code){
+    case -1:return "应答超时，请核对控制器地址、端口和网络";
+    case -2:return "网络连接断开";
+    case -3:return "参数无效，请核对端口和工具号";
+    case -4:return "数据校验失败";
+    case -5:return "返回数据无效";
+    case -6:return "接口库未初始化";
+    case -9:return "控制器状态错误";
+    case -14:return "远程控制功能未启动";
+    case -15:return "当前控制器不支持该接口";
+    case -16:return "配置文件打开失败";
+    case -21:return "连接 ID 无效";
+    case -22:return "授权无效，请核对本机 SiaSunRobot.lic";
+    case -25:return "无法加载 SysConfig.xml";
+    case -26:return "无法加载 InstConfig.xml";
+    case -34:return "新松 SDK 日志初始化失败";
+    case -35:return "控制器禁止该操作";
+    default:return "请核对控制器版本和 SDK 错误码";
+    }
+}
+
+QString missingRuntime()
+{
+    QStringList missing;
+    const QDir dir(QCoreApplication::applicationDirPath());
+    for(const auto *file:{"RobotSDK.dll","LicenceManager.dll","SysConfig.xml","InstConfig.xml","SiaSunRobot.lic"})
+        if(!QFileInfo(dir.filePath(file)).isFile())missing<<file;
+    return missing.join("、");
+}
+
+namespace {
+// Match the x64 Robot_Datatype.h RPY layout. No vendor headers or licence
+// material are needed to build the application.
+struct Rpy { float px,py,pz,rx,ry,rz; int mWord; };
+static_assert(sizeof(Rpy)==28 && sizeof(unsigned)==4 && sizeof(short)==2);
+struct Session {
+    QLibrary library;
+    int (*init)()=nullptr;
+    int (*release)()=nullptr;
+    int (*open)(const char*,short)=nullptr;
+    int (*close)(int)=nullptr;
+    int (*status)(unsigned &,int)=nullptr;
+    int (*pose)(Rpy*,float*,int,int,int,int)=nullptr;
+    bool initialized=false;
+    int id=0;
+
+    template<class T> bool bind(T &fn,const char *name){
+        fn=reinterpret_cast<T>(library.resolve(name));
+        return fn!=nullptr;
+    }
+    QString load(){
+        const auto missing=missingRuntime();
+        if(!missing.isEmpty())return "程序目录缺少 "+missing;
+        library.setFileName(QCoreApplication::applicationDirPath()+"/RobotSDK.dll");
+        if(!library.load())return "新松库加载失败，请检查 x64 运行库和 VC++ 2013。"+library.errorString();
+        if(!bind(init,"RobotInit") || !bind(release,"RobotRelease") ||
+           !bind(open,"ConnectUDP") || !bind(close,"Disconnect") ||
+           !bind(status,"ReadStatus") || !bind(pose,"ReadPOSE_RPY2"))
+            return "新松接口版本不匹配。"+library.errorString();
+        return {};
+    }
+    QString finish(){
+        QStringList errors;
+        if(id>0){
+            const int rc=close(id);
+            id=0;
+            if(rc)errors<<QString("Disconnect 返回 %1").arg(rc);
+        }
+        if(initialized){
+            const int rc=release();
+            initialized=false;
+            if(rc)errors<<QString("RobotRelease 返回 %1").arg(rc);
+        }
+        return errors.join("，");
+    }
+    ~Session(){finish();}
+};
+
+// A separate process keeps a stalled DLL from blocking acquisition or the UI.
+// One request at a time. stdin EOF also releases the session if the UI exits.
+void reply(const QJsonObject &obj)
+{
+    const auto bytes=QByteArray("WV_ROBOT ")+QJsonDocument(obj).toJson(QJsonDocument::Compact)+'\n';
+    std::fwrite(bytes.constData(),1,size_t(bytes.size()),stdout);
+    std::fflush(stdout);
+}
+QString utc(){return QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);}
+}
+
+int runReader()
+{
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    const auto args=QCoreApplication::arguments();
+    const bool check=args.size()==3 && args[2]=="check";
+    const auto ip=args.value(2);
+    const int port=args.value(3).toInt(),tool=args.value(4).toInt();
+    if(!check && (args.size()!=5 || !validAddress(ip) || port<1 || port>65535 || tool<1 || tool>32))return 2;
+    Session sdk;
+    const auto fail=[](QString message){
+        reply({{"kind","error"},{"message",message}});
+        return 1;
+    };
+    const auto error=[&](QString stage,int code){
+        return fail(QString("%1 返回 %2，%3").arg(stage).arg(code).arg(sdkProblem(code)));
+    };
+    const auto problem=sdk.load();
+    if(!problem.isEmpty())return fail(problem);
+    int rc=sdk.init();
+    if(rc)return error("RobotInit",rc);
+    sdk.initialized=true;
+    if(!check){
+        const auto address=ip.toLatin1();
+        sdk.id=sdk.open(address.constData(),static_cast<short>(port));
+        if(sdk.id<=0)return error("ConnectUDP",sdk.id);
+        reply({{"kind","ready"}});
+        char command[32];
+        while(std::fgets(command,sizeof command,stdin)){
+            if(QByteArray(command).trimmed()!="read")break;
+            QElapsedTimer clock;
+            clock.start();
+            unsigned status=0;
+            const auto started=utc();
+            rc=sdk.status(status,sdk.id);
+            const auto statusTime=utc();
+            const auto statusUs=clock.nsecsElapsed()/1000;
+            if(rc)return error("ReadStatus",rc);
+            Rpy r{};
+            r.px=r.py=r.pz=r.rx=r.ry=r.rz=std::numeric_limits<float>::quiet_NaN();
+            float axes[6]{};
+            const auto poseStart=utc();
+            rc=sdk.pose(&r,axes,1,tool,0,sdk.id);
+            const auto poseTime=utc();
+            const auto totalUs=clock.nsecsElapsed()/1000;
+            if(rc)return error("ReadPOSE_RPY2",rc);
+            QJsonArray values;
+            for(float v:{r.px,r.py,r.pz,r.rx,r.ry,r.rz}){
+                if(!std::isfinite(v))return fail("ReadPOSE_RPY2 返回无效位姿");
+                values.append(double(v));
+            }
+            reply({{"kind","sample"},{"bits",qint64(status)},{"pose",values},{"mword",r.mWord},
+                   {"request",started},{"statusTime",statusTime},{"poseStart",poseStart},{"poseTime",poseTime},
+                   {"statusUs",statusUs},{"totalUs",totalUs}});
+        }
+    }
+    const auto errors=sdk.finish();
+    if(!errors.isEmpty())return fail(errors);
+    reply({{"kind",check?"checked":"closed"}});
+    return 0;
+}
+} // namespace robot

@@ -1079,8 +1079,14 @@ private:
     bool playing = false;
 };
 
+#include "robot_reader.h"
+
 int main(int argc, char **argv)
 {
+    if(argc>=2 && QByteArray(argv[1])=="--siasun-reader"){
+        QCoreApplication reader(argc,argv);
+        return robot::runReader();
+    }
     QApplication app(argc, argv);
     app.setApplicationName("WeldVision");
     auto *log = new RunLog;

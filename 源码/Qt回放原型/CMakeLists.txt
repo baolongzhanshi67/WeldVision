@@ -18,6 +18,8 @@ add_executable(WeldReplay WIN32
     weld_start.cpp
     laser_regions.cpp
     run_log.cpp
+    robot_reader.cpp
+    robot_panel.cpp
     live_experiment.cpp
     live_panel.cpp
     profiles.cpp
