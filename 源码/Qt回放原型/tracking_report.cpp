@@ -26,7 +26,7 @@ bool writeTrackReport(const QString &path,const QString &source,const QJsonArray
 {
     if(rows.isEmpty())return false;
     int hits=0,stable=0,run=0,best=0,first=0,last=0,both=0,local=0,retry=0,gaps=0;
-    int outside=0,hold=0;
+    int outside=0,hold=0,solo=0;
     std::vector<double> times;
     QString events,detail;
     bool dual=false,known=false;
@@ -47,6 +47,7 @@ bool writeTrackReport(const QString &path,const QString &source,const QJsonArray
         if(r["fit_ms"].isDouble())times.push_back(r["fit_ms"].toDouble());
         outside+=r["region_mode"]=="outside";
         hold+=r["region_mode"]=="hold";
+        solo+=r["region_mode"]=="track_only";
         auto note=reviewLabel(r["review"].toString());
         if(r["manual_end"].toBool() || r["reason"]=="manual_end") note+=" 人工标记终点";
         if(!note.isEmpty()) events+=QString("<li>第 %1 帧　%2</li>").arg(frame).arg(note);
@@ -68,7 +69,8 @@ td,th{text-align:left;padding:5px;border-bottom:1px solid #cfdde4}th{background:
     if(!times.empty()) {
         std::sort(times.begin(),times.end());
         const int n=int(times.size());
-        if(outside||hold)html+=QString("<br>框外检出 %1 帧　双线位置不明确 %2 帧").arg(outside).arg(hold);
+        if(solo)html+=QString("<br>跟踪线独立搜索 %1 帧").arg(solo);
+        if(outside||hold)html+=QString("<br>框外检出 %1 帧　目标线位置不明确 %2 帧").arg(outside).arg(hold);
         html+=QString("<br>跟随搜索 %1 帧　扩大复查 %2 帧　跟踪中断期间帧间隔异常 %3 次").arg(local).arg(retry).arg(gaps);
         html+=QString("<br>算法耗时中位数 %1 ms　95 分位 %2 ms　最大 %3 ms")
               .arg(fmt((times[(n-1)/2]+times[n/2])/2),fmt(times[int(std::ceil(.95*n))-1]),fmt(times.back()));

@@ -105,11 +105,11 @@ static void testMovingRegions(const cv::Mat &image,const weld::RegionProposal &p
         cv::Mat only=moved.clone();
         only.colRange(0,830).setTo(0);
         const auto held=push(only,7);
-        const bool independent=start && side==1;
+        const bool independent=side==1;
         require(held.other && !held.other->fit.point && held.primary.fit.point.has_value()==independent,
-                "only the assigned start stripe may remain visible");
+                "only the assigned stripe may remain visible");
         if(start)require(std::string(held.regions)=="start_only","start-only label");
-        else require(std::string(held.regions)=="hold","tracking still holds on missing stripe");
+        else require(std::string(held.regions)==(independent?"track_only":"hold") && held.primary.stable==independent,"tail tracking after displacement");
         for(int n=8;n<=10;n++){
             const auto sample=push(moved,n);
             require(sample.primary.stable==(independent || n==10),"reacquire after loss");
@@ -129,6 +129,20 @@ static void testMovingRegions(const cv::Mat &image,const weld::RegionProposal &p
         const int split=p.boxes[0].endColumn;
         if(side==0)only.colRange(split,image.cols).setTo(0);
         else only.colRange(0,split).setTo(0);
+        LaserTracker tail;
+        cv::Mat wrong=image.clone();
+        if(side==0)wrong.colRange(0,split).setTo(0);
+        else wrong.colRange(split,image.cols).setTo(0);
+        for(int n=1;n<=25;++n){
+            const auto r=tail.push(n<=3?image:n<=15?only:n<=22?wrong:only,
+                                   p.boxes[side],p.boxes[1-side],true,n*.1);
+            require(r.primary.stable==((n>=3 && n<=15) || n==25),"tail stability and reacquisition");
+            require(std::string(r.primary.event)!="end_review","auxiliary loss is not an endpoint");
+            if(n>=4 && n<=15)require(std::string(r.regions)=="track_only" &&
+                std::abs(r.primary.fit.point->u-p.joints[side].u)<1,"tail identity");
+            if(n>=16 && n<=22)require(!r.primary.fit.point,"wrong side produced a point");
+        }
+        QTextStream(stdout)<<"Tracking side "<<side<<" 12/12 solo stable, 7/7 wrong side rejected, reacquired after 3"<<Qt::endl;
         for(bool swap:{false,true}){
             LaserTracker run;
             AutoEntryDetector entry;
@@ -360,6 +374,20 @@ int main(int argc, char **argv)
                 LaserTracker scan;
                 AutoEntryDetector detector;
                 const FitOptions startBox{660,1396,0,24,490,1433},trackBox{624,1360,0,24,1433,2377};
+                if(name.contains("_181734_")){
+                    const auto isolated=analyzeTracks(frames,startBox,trackBox);
+                    int count=0;
+                    for(int n=0;n<isolated.size();++n){
+                        const auto row=isolated[n].toObject();
+                        require((row["review"]=="end_review")== (n==104),"unexpected end review during solo tracking");
+                        if(row["track_stable"].toBool()){
+                            require(row["region_mode"]=="track_only" && n>=21 && n<100,"unexpected solo output");
+                            ++count;
+                        }
+                    }
+                    log<<" hand-push solo stable="<<count<<Qt::endl;
+                    require(count==79,"hand-push tracking continuity");
+                }
                 for (int i=0;i<50;++i) {
                     QFile raw(frames[i].imagePath);
                     require(raw.open(QIODevice::ReadOnly),"raw hand scan");

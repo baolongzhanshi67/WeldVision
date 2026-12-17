@@ -30,7 +30,7 @@ QString fitLabel(const QString &status)
     if (status == "joint") return "单帧折点";
     if (status == "track_pending") return "候选 · 待连续确认";
     if (status == "track_stable") return "稳定跟踪";
-    if (status == "uncertain_pair") return "双线位置不明确";
+    if (status == "uncertain_pair") return "目标线位置不明确";
     if (status == "stripe_mismatch") return "折点偏离亮带";
     if (status == "ambiguous_direction") return "方向不明确，跳过本帧";
     if (status == "upper_branch_gap") return "上段断开，拒绝外推";
@@ -549,7 +549,7 @@ bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptio
     auto *parameters = new QGridLayout;
     parameters->addWidget(new QLabel("激光线"), 0, 0);
     parameters->addWidget(new QLabel("最低峰值灰度"), 0, 1);
-    parameters->addWidget(new QLabel("双线可分时自动跟随。\n找起点不要求跟踪线可见。"),0,2,3,1);
+    parameters->addWidget(new QLabel("双线可分时自动跟随。\n起点和跟踪可分别单线识别。"),0,2,3,1);
     std::array<QDoubleSpinBox, 2> peak;
     for (int line = 0; line < 2; ++line) {
         configure(peak[line], 1, 255, fit[line].minPeak);
@@ -851,7 +851,7 @@ void LivePanel::start(ExperimentMode requested)
             if (other.right()<selected.left() || selected.right()<other.left())
                 log->add(module(), requested==ExperimentMode::FindStart ?
                     "用起点线判定起点。双线可分时跟随亮带，跟踪线不可见时在起点框内独立搜索。" :
-                    "双框跟随已启用。按已确认的左右用途找线，双线位置不明确时暂停出点。");
+                    "起点线离开后，在跟踪框内继续找折点。跟踪线位置不明确时暂停出点。");
             else log->add(module(),"两框在水平方向重叠，本轮保持原选区。",Severity::Warning);
         }
         settings.fitImageSize = regionImageSize;

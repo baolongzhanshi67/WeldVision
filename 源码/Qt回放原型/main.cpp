@@ -31,7 +31,7 @@ QString recordedStatus(const QJsonObject &row)
     const auto reason = row["reason"].toString();
     static const QHash<QString, QString> labels{
         {"joint", "单帧检出"},
-        {"uncertain_pair","双线位置不明确"},
+        {"uncertain_pair","目标线位置不明确"},
         {"stripe_mismatch","折点偏离亮带"},
         {"ambiguous_direction", "方向不明确，跳过本帧"},
         {"track_stable","稳定跟踪"},
@@ -624,13 +624,15 @@ private:
                 break;
             }
         }
-        int outside=0,held=0;
+        int outside=0,held=0,solo=0;
         for (const auto &item:tableResults) {
             const auto flag=item.toObject()["region_mode"].toString();
             outside+=flag=="outside";
             held+=flag=="hold";
+            solo+=flag=="track_only";
         }
-        if(outside||held)summary+=QString(" 框外检出 %1 帧，双线不明确 %2 帧。").arg(outside).arg(held);
+        if(solo)summary+=QString(" 跟踪线独立搜索 %1 帧。").arg(solo);
+        if(outside||held)summary+=QString(" 框外检出 %1 帧，目标线不明确 %2 帧。").arg(outside).arg(held);
         report(summary, manifestError.isEmpty() && found > 0 ? Severity::Info : Severity::Warning);
         summarizeScan();
         play.setEnabled(tableResults.size() > 1);

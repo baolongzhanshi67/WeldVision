@@ -60,7 +60,7 @@ RegionStatus identifyPair(std::vector<Stripe> &stripes)
 }
 
 // Two pieces of one stripe may lie on different surfaces. Reject competing
-// upper branches in the start window only if their vertical spans overlap.
+// upper branches in the active window only if their vertical spans overlap.
 bool competingBranches(const std::vector<Stripe> &stripes,const FitOptions &box)
 {
     for (size_t i=0;i<stripes.size();++i) {
@@ -77,6 +77,21 @@ bool competingBranches(const std::vector<Stripe> &stripes,const FitOptions &box)
             for(int y:{top,(top+bottom)/2,bottom-1})
                 if(inBox(a,y)&&inBox(b,y))return true;
         }
+    }
+    return false;
+}
+
+// A missing auxiliary line must not reset the tracking gate. Use only a
+// stripe supported inside the last verified tracking window, never the
+// nearest stripe elsewhere. Disjoint fragments can belong to one laser.
+bool visibleBranch(const std::vector<Stripe> &stripes,const FitOptions &box)
+{
+    for (const auto &s:stripes) {
+        const int top=std::max(s.bounds.y,box.firstRow);
+        const int bottom=std::min(s.bounds.br().y,box.endRow);
+        if (bottom-top<60) continue;
+        const double x=s.baseX+s.slope*((top+bottom)*.5-s.bounds.br().y);
+        if (x>=box.firstColumn && x<box.endColumn) return true;
     }
     return false;
 }
@@ -148,20 +163,27 @@ FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,
             const auto &active=lastBoxes?(*lastBoxes)[0]:seed;
             const auto &inactive=lastBoxes?(*lastBoxes)[1]:*other;
             result.other=secondary.missing(inactive,adjacent,seconds);
-            // The lead line reaches the seam before the trailing line. Stay in
-            // its assigned region; never assign a lone stripe by scan order.
-            if (findStart && !competingBranches(stripes,active)) {
+            const bool clear=!competingBranches(stripes,active);
+            if (findStart && clear) {
                 result.regions="start_only";
                 result.primary=primary.push(gray,active,adjacent,seconds,false);
+            } else if (!findStart && clear && visibleBranch(stripes,active)) {
+                result.regions="track_only";
+                // A saturated stripe can bend near the seam or break into pieces
+                // on different surfaces. Use the joint's own local support and
+                // direction checks rather than extrapolating a distant segment.
+                result.primary=primary.push(gray,active,adjacent,seconds,true);
             } else {
                 result.regions="hold";
                 result.primary=primary.missing(active,adjacent,seconds);
             }
         } else {
             const int side=seed.firstColumn < other->firstColumn ? 0 : 1;
+            std::array<FitOptions,2> fullBoxes;
             const auto follow=[&](int i,const FitOptions &reference,AdaptiveTracker &tracker) {
                 auto box=workingBox(gray,stripes,i,reference.minPeak);
                 box.lowerSlopeSign=reference.lowerSlopeSign;
+                fullBoxes[i]=box;
                 PixelPoint base{double(stripes[i].baseX),double(stripes[i].bounds.br().y)};
                 return tracker.push(gray,box,adjacent,seconds,!findStart,base,stripes[i].slope);
             };
@@ -173,8 +195,9 @@ FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,
                              p->v<roi.firstRow || p->v>=roi.endRow);
             };
             result.regions=outside(result.primary,seed)||outside(*result.other,*other)?"outside":"follow";
-            if (!findStart || result.primary.fit.point)
-                lastBoxes=std::array<FitOptions,2>{result.primary.searched,result.other->searched};
+            // Keep the complete windows for recovery, not the temporary local crop.
+            if (result.primary.fit.point)
+                lastBoxes=std::array<FitOptions,2>{fullBoxes[side],fullBoxes[1-side]};
         }
     }
     result.milliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
