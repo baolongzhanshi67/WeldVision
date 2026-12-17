@@ -30,7 +30,7 @@ weld::EntryResult replayStart(const QJsonArray &rows);
 int recordedDirection(const QString &folder);
 QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold = 0);
 QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::FitOptions &options,
-                         std::optional<weld::FitOptions> auxiliary = {});
+                         bool findStart = false);
 inline QString reviewLabel(const QString &event) {
     if(event=="lost") return "跟踪中断";
     if(event=="end_review") return "疑似终点 · 连续 5 帧未检出，需核实";

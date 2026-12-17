@@ -41,167 +41,152 @@ std::vector<Stripe> brightStripes(const cv::Mat &image)
     return stripes;
 }
 
-RegionStatus identifyPair(std::vector<Stripe> &stripes)
+FitOptions centered(const cv::Mat &image,const FitOptions &seed,PixelPoint p)
 {
-    if (stripes.size()<2) return RegionStatus::Missing;
-    if (stripes.size()>2) return RegionStatus::Ambiguous;
-    if (stripes[0].baseX>stripes[1].baseX) std::swap(stripes[0],stripes[1]);
-    const auto &a=stripes[0].bounds, &b=stripes[1].bounds;
-    // One laser on two surfaces can produce two disconnected bright segments.
-    const int overlap=std::min(a.br().y,b.br().y)-std::max(a.y,b.y);
-    if (overlap<std::min(a.height,b.height)/2 ||
-        stripes[1].baseX-stripes[0].baseX<320) return RegionStatus::Ambiguous;
-    // A crossing inside the common upper span makes left/right assignment unsafe.
-    for (int y : {std::max(a.y,b.y),std::min(a.br().y,b.br().y)}) {
-        const auto xAt=[&](int i){return stripes[i].baseX+stripes[i].slope*(y-stripes[i].bounds.br().y);};
-        if (xAt(1)-xAt(0)<80) return RegionStatus::Ambiguous;
-    }
-    return RegionStatus::Found;
+    auto box=seed;
+    const int dx=std::clamp((seed.endColumn-seed.firstColumn)/2,210,320);
+    const int dy=std::clamp((seed.endRow-seed.firstRow)/2,230,400);
+    const int x=cvRound(p.u),y=cvRound(p.v);
+    box.firstColumn=std::max(0,x-dx);
+    box.endColumn=std::min(image.cols,x+dx);
+    box.firstRow=std::max(0,y-dy);
+    box.endRow=std::min(image.rows,y+dy);
+    return box;
 }
 
-// Two pieces of one stripe may lie on different surfaces. Reject competing
-// upper branches in the active window only if their vertical spans overlap.
-bool competingBranches(const std::vector<Stripe> &stripes,const FitOptions &box)
+double xAt(const Stripe &s,double row)
 {
-    for (size_t i=0;i<stripes.size();++i) {
-        const auto &a=stripes[i];
-        for(size_t j=i+1;j<stripes.size();++j) {
-            const auto &b=stripes[j];
-            const int top=std::max({a.bounds.y,b.bounds.y,box.firstRow});
-            const int bottom=std::min({a.bounds.br().y,b.bounds.br().y,box.endRow});
-            if (bottom-top<60) continue;
-            const auto inBox=[&](const Stripe &s,int y) {
-                const double x=s.baseX+s.slope*(y-s.bounds.br().y);
-                return x>=box.firstColumn && x<box.endColumn;
-            };
-            for(int y:{top,(top+bottom)/2,bottom-1})
-                if(inBox(a,y)&&inBox(b,y))return true;
-        }
+    return s.baseX+s.slope*(row-s.bounds.br().y);
+}
+
+// Work only inside the selected laser's search area. A broken line can
+// yield vertically disjoint pieces. Only overlapping branches compete.
+bool competing(const std::vector<Stripe> &lines)
+{
+    for(size_t i=0;i<lines.size();++i)for(size_t j=i+1;j<lines.size();++j){
+        const auto &a=lines[i].bounds,&b=lines[j].bounds;
+        if(std::min(a.br().y,b.br().y)-std::max(a.y,b.y)>=60)return true;
     }
     return false;
 }
-
-// A missing auxiliary line must not reset the tracking gate. Use only a
-// stripe supported inside the last verified tracking window, never the
-// nearest stripe elsewhere. Disjoint fragments can belong to one laser.
-bool visibleBranch(const std::vector<Stripe> &stripes,const FitOptions &box)
-{
-    for (const auto &s:stripes) {
-        const int top=std::max(s.bounds.y,box.firstRow);
-        const int bottom=std::min(s.bounds.br().y,box.endRow);
-        if (bottom-top<60) continue;
-        const double x=s.baseX+s.slope*((top+bottom)*.5-s.bounds.br().y);
-        if (x>=box.firstColumn && x<box.endColumn) return true;
-    }
-    return false;
-}
-
-FitOptions workingBox(const cv::Mat &image,const std::vector<Stripe> &stripes,int i,double peak)
-{
-    const int split=(stripes[0].baseX+stripes[1].baseX)/2;
-    const int dx=std::max(280,image.cols/5);
-    const int dy=std::max(220,image.rows*18/100);
-    const int x=stripes[i].baseX, y=stripes[i].bounds.br().y;
-    return {std::max(0,y-dy*3/2),std::min(image.rows,y+dy),0,peak,
-            std::max(i?split:0,x-dx),std::min(i?image.cols:split,x+dx)};
-}
-
 } // namespace
 
-RegionProposal proposeLaserRegions(const cv::Mat &image, std::array<double,2> minimumPeaks)
+std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPeak)
 {
-    if (image.empty() || image.type()!=CV_8UC1) return {};
-    auto stripes=brightStripes(image);
-    const auto status=identifyPair(stripes);
-    if(status!=RegionStatus::Found)return {status};
-    const int dx=std::max(280,image.cols/5);
-    const int dy=std::max(220,image.rows*18/100);
-    RegionProposal proposal;
-    for (int i=0;i<2;++i) {
-        const int x=stripes[i].baseX, y=stripes[i].bounds.br().y;
-        auto box=workingBox(image,stripes,i,minimumPeaks[i]);
-        const auto fit=detectJoint(image,box);
-        if (!fit.point || std::abs(fit.point->u-x)>dx*.40 || std::abs(fit.point->v-y)>dy ||
-            fit.point->u-box.firstColumn<32 || box.endColumn-fit.point->u<32 ||
-            fit.point->v-box.firstRow<85 || box.endRow-fit.point->v<117)
-            return {RegionStatus::Unverified};
-        // Saturation or a reflection can extend the bright core below the seam.
-        // Center the reusable band on the verified fold, not the last bright row.
-        const int center=cvRound(fit.point->v);
-        box.firstRow=std::max(0,center-dy);
-        box.endRow=std::min(image.rows,center+dy);
-        const auto finalFit=detectJoint(image,box);
-        if (!finalFit.point || std::abs(finalFit.point->u-fit.point->u)>8 ||
-            std::abs(finalFit.point->v-fit.point->v)>8 || finalFit.lowerSlope*fit.lowerSlope<=0)
-            return {RegionStatus::Unverified};
-        proposal.boxes[i]=box;
-        proposal.joints[i]=*finalFit.point;
+    std::vector<LaserCandidate> candidates;
+    if(gray.empty() || gray.type()!=CV_8UC1)return candidates;
+    for(const auto &s:brightStripes(gray)){
+        const int x=s.baseX,y=s.bounds.br().y;
+        FitOptions b{std::max(0,y-540),std::min(gray.rows,y+360),0,minimumPeak,
+                     std::max(0,x-320),std::min(gray.cols,x+320)};
+        const auto fit=detectJoint(gray,b);
+        if(!fit.point || std::abs(fit.point->u-x)>190 || std::abs(fit.point->v-y)>360)continue;
+        b=centered(gray,b,*fit.point);
+        b.firstRow=std::max(0,cvRound(fit.point->v)-368);
+        b.endRow=std::min(gray.rows,cvRound(fit.point->v)+368);
+        const auto check=detectJoint(gray,b);
+        if(!check.point || std::abs(check.point->u-fit.point->u)>8 ||
+           std::abs(check.point->v-fit.point->v)>8 || check.lowerSlope*fit.lowerSlope<=0)continue;
+        if(std::none_of(candidates.begin(),candidates.end(),[&](const auto &c){
+            return std::abs(c.joint.u-check.point->u)<32 && std::abs(c.joint.v-check.point->v)<32;
+        })) candidates.push_back({b,*check.point});
     }
-    proposal.status=RegionStatus::Found;
-    return proposal;
+    std::sort(candidates.begin(),candidates.end(),[](const auto &a,const auto &b){return a.joint.u<b.joint.u;});
+    return candidates;
 }
 
-FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,
-                              const std::optional<FitOptions> &other,bool adjacent,double seconds,bool findStart)
+FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,bool adjacent,double seconds,bool findStart)
 {
     const auto begin=std::chrono::steady_clock::now();
     FrameSearch result;
-    // Only horizontally separated calibration boxes establish left/right identity.
-    const bool paired=other && seed.endColumn && other->endColumn &&
-        (seed.endColumn<=other->firstColumn || other->endColumn<=seed.firstColumn);
-    if (!paired) {
+    if(!seed.endColumn){
+        // Row-only legacy recordings have no laser assignment.
         result.primary=primary.push(gray,seed,adjacent,seconds,!findStart);
-        if(other && !findStart) result.other=secondary.push(gray,*other,adjacent,seconds);
-    } else {
-        const auto valid=[&](const FitOptions &b){
-            return b.firstColumn>=0 && b.firstColumn<b.endColumn && b.endColumn<=gray.cols &&
-                   b.firstRow>=0 && b.firstRow<b.endRow && b.endRow<=gray.rows;
+    }else{
+        if(gray.type()!=CV_8UC1 || seed.firstColumn<0 || seed.firstColumn>=seed.endColumn ||
+           seed.endColumn>gray.cols || seed.firstRow<0 || seed.firstRow>=seed.endRow || seed.endRow>gray.rows)
+            throw std::invalid_argument("激光选区超出图像范围。");
+        auto box=window.value_or(seed);
+        const auto roi=[](const FitOptions &b){
+            return cv::Rect(b.firstColumn,b.firstRow,b.endColumn-b.firstColumn,b.endRow-b.firstRow);
         };
-        if(!valid(seed)||!valid(*other)) throw std::invalid_argument("双线选区超出图像范围。");
-        auto stripes=brightStripes(gray);
-        if(identifyPair(stripes)!=RegionStatus::Found) {
-            const auto &active=lastBoxes?(*lastBoxes)[0]:seed;
-            const auto &inactive=lastBoxes?(*lastBoxes)[1]:*other;
-            result.other=secondary.missing(inactive,adjacent,seconds);
-            const bool clear=!competingBranches(stripes,active);
-            if (findStart && clear) {
-                result.regions="start_only";
-                result.primary=primary.push(gray,active,adjacent,seconds,false);
-            } else if (!findStart && clear && visibleBranch(stripes,active)) {
-                result.regions="track_only";
-                // A saturated stripe can bend near the seam or break into pieces
-                // on different surfaces. Use the joint's own local support and
-                // direction checks rather than extrapolating a distant segment.
-                result.primary=primary.push(gray,active,adjacent,seconds,true);
-            } else {
-                result.regions="hold";
-                result.primary=primary.missing(active,adjacent,seconds);
+        auto stripes=brightStripes(gray(roi(box)));
+        // A wide imported selection can contain a second bright stripe. Narrow
+        // it only if the selected center clearly singles out one branch.
+        if(competing(stripes)){
+            const double center=lastJoint?lastJoint->u:(box.firstColumn+box.endColumn)*.5;
+            const auto distance=[&](const Stripe &s){
+                return std::abs(box.firstColumn+(lastJoint?xAt(s,lastJoint->v-box.firstRow):s.baseX)-center);
+            };
+            std::sort(stripes.begin(),stripes.end(),[&](const Stripe &a,const Stripe &b){return distance(a)<distance(b);});
+            const double gap=distance(stripes[1])-distance(stripes[0]);
+            if(gap>80 && distance(stripes[0])<=(lastJoint?100:260)){
+                const int x=box.firstColumn+stripes.front().baseX;
+                const int radius=std::clamp(std::abs(stripes.front().baseX-stripes[1].baseX)/2,140,300);
+                box.firstColumn=std::max(box.firstColumn,x-radius);
+                box.endColumn=std::min(box.endColumn,x+radius);
+                stripes=brightStripes(gray(roi(box)));
             }
-        } else {
-            const int side=seed.firstColumn < other->firstColumn ? 0 : 1;
-            std::array<FitOptions,2> fullBoxes;
-            const auto follow=[&](int i,const FitOptions &reference,AdaptiveTracker &tracker) {
-                auto box=workingBox(gray,stripes,i,reference.minPeak);
-                box.lowerSlopeSign=reference.lowerSlopeSign;
-                fullBoxes[i]=box;
-                PixelPoint base{double(stripes[i].baseX),double(stripes[i].bounds.br().y)};
-                return tracker.push(gray,box,adjacent,seconds,!findStart,base,stripes[i].slope);
-            };
-            result.primary=follow(side,seed,primary);
-            result.other=follow(1-side,*other,secondary);
-            const auto outside=[](const TrackingSample &s,const FitOptions &roi) {
-                const auto &p=s.fit.point;
-                return p && (p->u<roi.firstColumn || p->u>=roi.endColumn ||
-                             p->v<roi.firstRow || p->v>=roi.endRow);
-            };
-            result.regions=outside(result.primary,seed)||outside(*result.other,*other)?"outside":"follow";
-            // Keep the complete windows for recovery, not the temporary local crop.
-            if (result.primary.fit.point)
-                lastBoxes=std::array<FitOptions,2>{fullBoxes[side],fullBoxes[1-side]};
+        }
+        bool ambiguous=competing(stripes);
+        // Trial searches cannot advance stability, loss counters or direction twice.
+        auto trial=primary;
+        TrackingSample sample;
+        if(!ambiguous)sample=trial.push(gray,box,adjacent,seconds,!findStart);
+        // Reacquire a large displacement only from a verified direction and
+        // geometry. Never assign a distant lone line by its order in the image.
+        if(lastJoint && direction && !sample.fit.point && stripes.empty() && adjacent){
+            const int x=cvRound(lastJoint->u),y=cvRound(lastJoint->v);
+            const auto area=cv::Rect(x-680,y-840,1360,1680)&cv::Rect(0,0,gray.cols,gray.rows);
+            for(const auto &line:brightStripes(gray(area))){
+                const PixelPoint pos{double(area.x+line.baseX),double(area.y+line.bounds.br().y)};
+                if(std::abs(pos.u-x)>630 || std::abs(pos.v-y)>650)continue;
+                auto candidate=centered(gray,seed,pos);
+                candidate.firstRow=std::max(0,int(pos.v)-540);
+                if(competing(brightStripes(gray(roi(candidate)))))continue;
+                auto retry=primary;
+                auto r=retry.push(gray,candidate,adjacent,seconds,!findStart);
+                const auto &p=r.fit.point;
+                if(!p || r.fit.lowerSlope*direction<=0 || std::abs(r.fit.upperSlope-lastSlope)>.15 ||
+                   std::abs(p->u-pos.u)>160 || std::abs(p->u-x)>600 || std::abs(p->v-y)>500) continue;
+                if(sample.fit.point){ambiguous=true;break;}
+                trial=std::move(retry);
+                sample=std::move(r);
+                sample.scope="retry";
+            }
+        }
+        if(ambiguous || (!sample.fit.point && stripes.empty() && sample.fit.stripeRows<60)){
+            result.regions="hold";
+            result.primary=primary.missing(box,adjacent,seconds);
+            stripeX.reset();
+        }else{
+            primary=std::move(trial);
+            result.primary=std::move(sample);
+            result.regions=findStart?"start_only":"track_only";
+            const auto &fit=result.primary.fit;
+            if(fit.point){
+                const auto &p=*fit.point;
+                if(p.u<seed.firstColumn || p.u>=seed.endColumn || p.v<seed.firstRow || p.v>=seed.endRow)
+                    result.regions="outside";
+                window=centered(gray,seed,p);
+                lastJoint=p;
+                stripeX.reset();
+                if(result.primary.stable){direction=fit.lockedDirection;lastSlope=fit.upperSlope;}
+            }else if(!lastJoint && stripes.size()==1){
+                // Before the seam appears, follow displacement of the stripe
+                // at a fixed row, without inventing a joint or moving the baseline.
+                const double x=box.firstColumn+xAt(stripes.front(),(box.endRow-box.firstRow)*.5);
+                if(stripeX && adjacent && std::abs(x-*stripeX)<=80){
+                    const int shift=std::clamp(cvRound(x-*stripeX),-box.firstColumn,gray.cols-box.endColumn);
+                    box.firstColumn+=shift;
+                    box.endColumn+=shift;
+                    window=box;
+                }
+                stripeX=x;
+            }else stripeX.reset();
         }
     }
     result.milliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     return result;
 }
-
 } // namespace weld

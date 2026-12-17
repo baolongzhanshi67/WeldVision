@@ -468,7 +468,7 @@ TrackingSample AdaptiveTracker::missing(const FitOptions &box, bool adjacent, do
     TrackingSample result;
     result.searched=box;
     result.scope="hold";
-    result.fit.reason="uncertain_pair";
+    result.fit.reason="uncertain_line";
     result.fit.lockedDirection=lockedDirection;
     // Lost stripe identity is not evidence that the weld has ended.
     continuity.push(false,false,false,seconds);
@@ -481,7 +481,7 @@ TrackingSample AdaptiveTracker::missing(const FitOptions &box, bool adjacent, do
 }
 
 TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds,
-                                     bool allowLocal, std::optional<PixelPoint> stripe, double slope)
+                                     bool allowLocal)
 {
     const auto start = std::chrono::steady_clock::now();
     TrackingSample result;
@@ -506,16 +506,6 @@ TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi
         search.lowerSlopeSign = lockedDirection;
         result.scope = "retry";
         result.fit = detectJoint(image, search);
-    }
-    // Validate the joint against the observed upper branch in full-image coordinates.
-    if (stripe && result.fit.point) {
-        const auto pt=*result.fit.point;
-        if (std::abs(pt.u-(stripe->u+slope*(pt.v-stripe->v)))>80 ||
-            std::abs(result.fit.upperSlope-slope)>.25) {
-            result.fit.rejected=pt;
-            result.fit.point.reset();
-            result.fit.reason="stripe_mismatch";
-        }
     }
     // A change of side must never count toward three consecutive confirmations.
     const int side = result.fit.point ? (result.fit.lowerSlope>0 ? 1 : -1) : 0;

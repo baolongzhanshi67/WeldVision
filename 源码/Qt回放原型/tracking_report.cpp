@@ -25,18 +25,16 @@ QString point(const QJsonObject &r,const QString &prefix)
 bool writeTrackReport(const QString &path,const QString &source,const QJsonArray &rows)
 {
     if(rows.isEmpty())return false;
-    int hits=0,stable=0,run=0,best=0,first=0,last=0,both=0,local=0,retry=0,gaps=0;
+    int hits=0,stable=0,run=0,best=0,first=0,last=0,local=0,retry=0,gaps=0;
     int outside=0,hold=0,solo=0;
     std::vector<double> times;
     QString events,detail;
-    bool dual=false,known=false;
+    bool known=false;
     for(const auto &item:rows){
         const auto r=item.toObject();
         const int frame=r["pair"].toInt();
         const bool found=r["u"].isDouble(),ok=r["track_stable"].toBool();
         known|=r.contains("track_stable");
-        dual|=r.contains("aux_stable")||r.contains("aux_u")||r["aux_active"].toBool();
-        both+=found&&r["aux_u"].isDouble();
         hits+=found;
         stable+=ok;
         run=ok?run+1:0;
@@ -51,8 +49,8 @@ bool writeTrackReport(const QString &path,const QString &source,const QJsonArray
         auto note=reviewLabel(r["review"].toString());
         if(r["manual_end"].toBool() || r["reason"]=="manual_end") note+=" 人工标记终点";
         if(!note.isEmpty()) events+=QString("<li>第 %1 帧　%2</li>").arg(frame).arg(note);
-        detail+=QString("<tr><td>%1</td><td>%2</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td><td>%7</td></tr>")
-            .arg(frame).arg(fmt(r["arrival_s"].toDouble()),point(r,""),point(r,"aux_"),
+        detail+=QString("<tr><td>%1</td><td>%2</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td></tr>")
+            .arg(frame).arg(fmt(r["arrival_s"].toDouble()),point(r,""),
             regionLabel(r["region_mode"].toString())+" "+(r.contains("search")?searchLabel(r["search"].toString()):"—"),
             r.contains("fit_ms")?fmt(r["fit_ms"].toDouble()):"—",
             note+" "+(ok?QString("稳定"):found?(known?QString("候选"):QString("检出")):QString("未检出"))+" "+r["reason"].toString().toHtmlEscaped());
@@ -63,7 +61,6 @@ h1{border-bottom:3px solid #097368}h2{font-size:20px;color:#09695e}table{border-
 td,th{text-align:left;padding:5px;border-bottom:1px solid #cfdde4}th{background:#16465f;color:white}tr:nth-child(even){background:#f2f7fb}small{color:#466278}</style>
 <h1>焊缝跟踪试验报告</h1><small>)"+source.toHtmlEscaped()+"</small><h2>检测统计</h2>";
     html+=QString("共 %1 帧　单帧检出 %2　未检出 %3").arg(rows.size()).arg(hits).arg(rows.size()-hits);
-    if(dual) html+=QString("　双线同时检出 %1").arg(both);
     if(known)html+=QString("<br>稳定跟踪 %1 帧").arg(stable);
     if(best)html+=QString("　最长连续段 %1 帧（第 %2 至 %3 帧）").arg(best).arg(first).arg(last);
     if(!times.empty()) {
@@ -77,7 +74,7 @@ td,th{text-align:left;padding:5px;border-bottom:1px solid #cfdde4}th{background:
     }
     html+="<p>时间仅含视觉识别和判稳。检出数无法衡量定位精度。中断需排查遮挡和反光，疑似终点仅供核实。</p>";
     if(!events.isEmpty())html+="<h2>事件</h2><ul>"+events+"</ul>";
-    return save(path,html+"<h2>逐帧结果</h2><table><thead><tr><th>序号</th><th>时间 s</th><th>跟踪线 px</th><th>起点线 px</th><th>搜索</th><th>耗时 ms</th><th>状态与诊断</th></tr></thead><tbody>"+detail+"</tbody></table>");
+    return save(path,html+"<h2>逐帧结果</h2><table><thead><tr><th>序号</th><th>时间 s</th><th>跟踪线 px</th><th>搜索</th><th>耗时 ms</th><th>状态与诊断</th></tr></thead><tbody>"+detail+"</tbody></table>");
 }
 
 Simulation simulateDelivery(const QJsonArray &rows,const TimingOptions &o)

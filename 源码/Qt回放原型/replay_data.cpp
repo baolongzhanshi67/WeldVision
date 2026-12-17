@@ -221,43 +221,30 @@ QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame
 }
 
 QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::FitOptions &options,
-                         std::optional<weld::FitOptions> auxiliary)
+                         bool findStart)
 {
     QJsonArray rows;
     weld::LaserTracker tracker;
     int last=0;
     for (const auto &frame : frames) {
         const auto image = readGray(frame, false);
-        const auto frameSearch = tracker.push(image,options,auxiliary,frame.ordinal==last+1,frame.elapsedSeconds);
+        const auto frameSearch = tracker.push(image,options,frame.ordinal==last+1,frame.elapsedSeconds,findStart);
         const auto &sample=frameSearch.primary;
         const auto &fit = sample.fit;
         const bool stable = sample.stable;
         QJsonObject row{{"pair", frame.number}, {"device_id", frame.deviceId}, {"arrival_s", frame.elapsedSeconds},
-                        {"reason", fit.point ? (stable?"track_stable":"track_pending") : fit.reason}};
+                        {"reason", fit.point ? (findStart?"joint":stable?"track_stable":"track_pending") : fit.reason}};
         row["search"] = sample.scope;
         row["search_sign"] = sample.searched.lowerSlopeSign;
         row["locked_direction"] = fit.lockedDirection;
-        row["review"] = sample.event;
+        if(!findStart) row["review"] = sample.event;
         row["top"] = sample.searched.firstRow;
         row["bottom"] = sample.searched.endRow;
         row["left"] = sample.searched.firstColumn;
         row["right"] = sample.searched.endColumn;
         row["region_mode"] = frameSearch.regions;
         row["fit_ms"] = frameSearch.milliseconds;
-        row["track_stable"] = stable;
-        if (frameSearch.other) {
-            const auto &other=*frameSearch.other;
-            row["aux_left"]=other.searched.firstColumn;
-            row["aux_top"]=other.searched.firstRow;
-            row["aux_right"]=other.searched.endColumn;
-            row["aux_bottom"]=other.searched.endRow;
-            if (other.fit.point) {
-                row["aux_u"] = other.fit.point->u;
-                row["aux_v"] = other.fit.point->v;
-            }
-            row["aux_locked_direction"] = other.fit.lockedDirection;
-            row["aux_stable"] = other.stable;
-        }
+        if(!findStart) row["track_stable"] = stable;
         last=frame.ordinal;
         if (fit.point) {
             row["u"] = fit.point->u;
@@ -379,13 +366,14 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
     const double deadline = start + 5.0;
     weld::AutoEntryDetector detector;
     QJsonArray rows;
-    weld::AdaptiveTracker fitter;
+    weld::LaserTracker fitter;
     std::vector<double> durations;
     for (auto current = begin; current != end + 1 && current->elapsedSeconds <= deadline + 1e-9; ++current) {
         const auto tick = std::chrono::steady_clock::now();
         const auto image = readGray(*current,false);
         const bool adjacent = current==begin || current->ordinal==(current-1)->ordinal+1;
-        const auto fit = fitter.push(image,options,adjacent,current->elapsedSeconds-start,false).fit;
+        const auto search=fitter.push(image,options,adjacent,current->elapsedSeconds-start,true);
+        const auto &fit=search.primary.fit;
         const double duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - tick).count();
         detector.push({current->ordinal, current->elapsedSeconds-start, fit.point, duration},
                       QString::fromLatin1(fit.reason) == "no_supported_two_branch_joint");
@@ -396,6 +384,12 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
             row["v"] = fit.point->v;
         }
         row["locked_direction"] = fit.lockedDirection;
+        if(options.endColumn){
+            const auto &b=search.primary.searched;
+            row["region_mode"]=search.regions;
+            row["left"]=b.firstColumn;row["right"]=b.endColumn;
+            row["top"]=b.firstRow;row["bottom"]=b.endRow;
+        }
         rows.append(row);
         durations.push_back(duration);
     }

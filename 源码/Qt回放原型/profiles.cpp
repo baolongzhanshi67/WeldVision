@@ -136,7 +136,7 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
             check(!d["roiSerial"].toString().isEmpty() && boxes[i].width()>24 && boxes[i].height()>=150 &&
                 QRect(QPoint(),size).contains(boxes[i]));
         }
-        check(!boxes[0].intersects(boxes[1]));
+        // Independent tasks may be configured at different working distances.
         std::optional<CameraCalibration> cal;
         decltype(laserPlanes) planes{};
         if(!d["calibration"].isNull()){
@@ -164,8 +164,7 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
         }
         if(automatic && d["appDir"].toString()==QCoreApplication::applicationDirPath() && !d["output"].toString().isEmpty())
             outputFolder.setText(d["output"].toString());
-        if(imageCameraSerial!=regionCameraSerial || sensorView.currentImage().size()!=size) boxes={};
-        sensorView.showRegions(boxes);deviceView.showRegions(boxes);
+        sensorView.showRegions({});deviceView.showRegions({});
         refreshCalibration();updateReadiness();
         log->add("参数",automatic?"已恢复上次配置，请复核设备、标定和坐标。":"参数已导入，保留本机输出目录。");
         return true;

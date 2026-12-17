@@ -116,10 +116,10 @@ public:
             tracking = settings.mode == ExperimentMode::Track;
             QByteArray header = "index,frame_id,elapsed_s,event,u_px,v_px,x_mm,y_mm,z_mm,coordinate_frame";
             if (tracking)
-                header += ",track_stable,search,fit_ms,aux_u,aux_v,review,aux_active";
+                header += ",track_stable,search,fit_ms,review";
             else
                 header += ",entry_method";
-            header += ",locked_direction,aux_locked_direction,region_mode,left,top,right,bottom,aux_left,aux_top,aux_right,aux_bottom";
+            header += ",locked_direction,region_mode,left,top,right,bottom";
             writeLine(analysis, header + '\n');
         }
         QJsonObject details{
@@ -141,10 +141,8 @@ public:
             {"rough_start_used_for_control", false}
         };
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
-        if (settings.auxiliary) {
-            const auto &o = *settings.auxiliary;
-            details["aux_roi"] = QJsonArray{o.firstRow,o.endRow,o.lowerSlopeSign,o.minPeak,o.firstColumn,o.endColumn};
-        }
+        if (tracking || settings.mode==ExperimentMode::FindStart)
+            details["region_policy"]="independent";
         QSaveFile setup(QDir(folder).filePath("experiment.json"));
         const auto bytes = QJsonDocument(details).toJson();
         if (!setup.open(QIODevice::WriteOnly) || setup.write(bytes) != bytes.size() || !setup.commit())
@@ -184,22 +182,17 @@ public:
         line += ',' + frame.coordinateFrame.toUtf8();
         if (tracking)
             line += (frame.stable ? QByteArray(",1,") : QByteArray(",0,")) + frame.search.toUtf8() + ',' + decimal(frame.fitMs, 4);
-        if (tracking) {
-            line += ',';
-            line += frame.auxiliary ? decimal(frame.auxiliary->u) + ',' + decimal(frame.auxiliary->v) : QByteArray(",");
-            line += ',' + frame.review.toUtf8() + (frame.auxActive ? ",1" : ",0");
-        }
+        if (tracking) line += ',' + frame.review.toUtf8();
         if (!tracking) {
             line += ',';
             line += weld::entryModeName(frame.entryMode);
         }
-        line += ',' + QByteArray::number(frame.fit.lockedDirection) + ',' + QByteArray::number(frame.auxDirection);
+        line += ',' + QByteArray::number(frame.fit.lockedDirection);
         const auto bounds=[](const weld::FitOptions &box) {
             return QByteArray::number(box.firstColumn)+','+QByteArray::number(box.firstRow)+','+
                    QByteArray::number(box.endColumn)+','+QByteArray::number(box.endRow);
         };
-        line+=','+frame.regionMode.toUtf8()+','+bounds(frame.searched)+',';
-        line+=frame.otherSearched?bounds(*frame.otherSearched):QByteArray(",,,");
+        line+=','+frame.regionMode.toUtf8()+','+bounds(frame.searched);
         writeLine(analysis, line + '\n');
     }
 
@@ -216,7 +209,7 @@ void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, Ex
 {
     const cv::Mat gray(frame.height, frame.width, CV_8UC1, const_cast<std::uint8_t *>(frame.pixels.data()));
     const bool findStart=settings.mode==ExperimentMode::FindStart;
-    auto result=tracker.push(gray,settings.fit,settings.auxiliary,adjacent,record.elapsedSeconds,findStart);
+    auto result=tracker.push(gray,settings.fit,adjacent,record.elapsedSeconds,findStart);
     record.fit=std::move(result.primary.fit);
     record.searched=result.primary.searched;
     record.regionMode=result.regions;
@@ -225,14 +218,6 @@ void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, Ex
     if(!findStart){
         record.stable=result.primary.stable;
         record.review=result.primary.event;
-    }
-    if (result.other) {
-        record.otherSearched=result.other->searched;
-        if (!findStart) {
-            record.auxActive=true;
-            record.auxDirection=result.other->fit.lockedDirection;
-            record.auxiliary=result.other->fit.point;
-        }
     }
     const auto &fit = record.fit;
     record.pixel = fit.point;

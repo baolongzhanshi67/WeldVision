@@ -28,7 +28,6 @@ struct ExperimentSettings
     QString outputRoot;
     bool saveTrackingImages = false;
     weld::FitOptions fit;
-    std::optional<weld::FitOptions> auxiliary;
     QSize fitImageSize;
     std::optional<CameraCalibration> calibration;
     ScanPosition rough{0, 0, 0};
@@ -48,12 +47,8 @@ struct ExperimentFrame
     QImage image;
     weld::JointFit fit;
     bool stable = false;
-    int auxDirection = 0;
-    bool auxActive = false;
-    std::optional<weld::PixelPoint> auxiliary;
     QString search, review, regionMode;
     weld::FitOptions searched;
-    std::optional<weld::FitOptions> otherSearched;
     double fitMs = 0;
 };
 

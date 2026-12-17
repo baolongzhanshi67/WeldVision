@@ -32,6 +32,7 @@ QString recordedStatus(const QJsonObject &row)
     static const QHash<QString, QString> labels{
         {"joint", "单帧检出"},
         {"uncertain_pair","目标线位置不明确"},
+        {"uncertain_line","目标线位置不明确"},
         {"stripe_mismatch","折点偏离亮带"},
         {"ambiguous_direction", "方向不明确，跳过本帧"},
         {"track_stable","稳定跟踪"},
@@ -146,8 +147,10 @@ public:
         tools.setText("分析工具");
         tools.setMenu(menu);
         sources->addWidget(&tools);
-        dualAction = menu->addAction("双线选区与分析", this, [this] { configureDual(); });
-        dualAction->setEnabled(false);
+        startRegionAction=menu->addAction("起点线选区与分析",this,[this]{configureLaser(true);});
+        trackRegionAction=menu->addAction("跟踪线选区与分析",this,[this]{configureLaser(false);});
+        startRegionAction->setEnabled(false);
+        trackRegionAction->setEnabled(false);
         reportAction=menu->addAction("导出跟踪报告",this,[this] {
             const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");
             if(path.isEmpty())return;
@@ -242,7 +245,7 @@ public:
         transportLayout->addLayout(compareBar,1,0,1,3);
         connect(&traces,&QCheckBox::toggled,this,[this]{updatePreview();});
         refreshTimer.setSingleShot(true);
-        connect(&refreshTimer, &QTimer::timeout, this, [this]{ analyzeTracking(); });
+        connect(&refreshTimer, &QTimer::timeout, this, [this]{ analyzeSelectedLaser(); });
         const auto changed = [this] {
             stopPlayback();
             compare.setEnabled(false);
@@ -337,7 +340,9 @@ public:
         connect(&replayWatcher, &QFutureWatcher<ReplayOutcome>::finished, this, [this] {
             const auto outcome = replayWatcher.result();
             if (!outcome.error.isEmpty() && outcome.result.contains("refit")) {
-                showRecordedResultsTable(originalRows, outcome.error);
+                // A failed reanalysis must never show the other task's stored points.
+                showRecordedResultsTable({},outcome.error);
+                report(outcome.error,Severity::Error);
             } else if (!outcome.error.isEmpty())
                 report(outcome.error, Severity::Error);
             else if (outcome.result.contains("comparison")) {
@@ -431,13 +436,12 @@ private:
             folderField.setToolTip(folderField.text());
             reportAction->setEnabled(false);
             simulateAction->setEnabled(false);
-            auxiliary.reset();
-            const auto extra = data["aux_roi"].toArray();
-            if (extra.size()==6 && recordedResults)
-                auxiliary = weld::FitOptions{extra[0].toInt(),extra[1].toInt(),0,extra[3].toDouble(),
-                                             extra[4].toInt(),extra[5].toInt()};
             startRecording=QFileInfo(analysisPath).fileName().startsWith("start_points");
-            dualAction->setEnabled(!frames.empty() && !startRecording);
+            replayBoxes={};
+            if(!box.isEmpty() && recordedResults)
+                replayBoxes[startRecording?0:1]={box.top(),box.bottom()+1,0,threshold.value(),box.left(),box.right()+1};
+            startRegionAction->setEnabled(!frames.empty());
+            trackRegionAction->setEnabled(!frames.empty());
             originalRows = std::move(analysisRows);
             if (!recordedResults) {
                 showManifest();
@@ -465,7 +469,7 @@ private:
                     caption.clear();
                     counter.clear();
                     analysis.clear();
-                    analyzeTracking();
+                    analyzeSelectedLaser();
                     return;
                 }
                 if (!manifestError.isEmpty())
@@ -486,44 +490,34 @@ private:
 
     void showAnalysisRegions(const QJsonObject &row={})
     {
-        QRect other;
-        if (auxiliary) {
-            const auto &o = *auxiliary;
-            other = QRect(o.firstColumn, o.firstRow, o.endColumn-o.firstColumn, o.endRow-o.firstRow);
-        }
         auto primary=box;
-        if (row.contains("left") && (row.contains("aux_left") || startRecording)) {
-            const auto region=[&](QString prefix) {
-                const int x=row[prefix+"left"].toInt(), y=row[prefix+"top"].toInt();
-                return QRect(x,y,row[prefix+"right"].toInt()-x,row[prefix+"bottom"].toInt()-y);
-            };
-            primary=region("");
-            if(row.contains("aux_left"))other=region("aux_");
+        if(row.contains("left")){
+            const int x=row["left"].toInt(),y=row["top"].toInt();
+            primary=QRect(x,y,row["right"].toInt()-x,row["bottom"].toInt()-y);
         }
-        if (startRecording) preview.showRegions({primary,other});
-        else preview.showRegions({other,primary});
+        std::array<QRect,2> bounds{};
+        bounds[startRecording?0:1]=primary;
+        preview.showRegions(bounds);
     }
 
-    void configureDual()
+    void configureLaser(bool findStart)
     {
         stopPlayback();
-        if(frames.empty()) return;
-        auto image = preview.currentImage();
-        if(image.isNull()) image=QImage(frames.front().imagePath);
-        if(image.isNull()) { report("无法获取选区参考图。",Severity::Warning);return; }
-        std::array<weld::FitOptions,2> regions{auxiliary.value_or(weld::FitOptions{}),
-            weld::FitOptions{box.top(),box.bottom()+1,0,
-                             threshold.value(),box.left(),box.right()+1}};
-        if(!editRegions(this,image,regions,true))return;
-        applyRegions(regions);
+        if(frames.empty())return;
+        auto image=preview.currentImage();
+        if(image.isNull())image=QImage(frames.front().imagePath);
+        if(image.isNull()){report("无法获取选区参考图。",Severity::Warning);return;}
+        auto opt=replayBoxes[findStart?0:1];
+        if(!editLaserRegion(this,image,opt,findStart?0:1,true))return;
+        applyRegion(opt,findStart);
     }
 
-    void applyRegions(const std::array<weld::FitOptions,2> &regions)
+    void applyRegion(const weld::FitOptions &o,bool findStart)
     {
+        refreshTimer.stop();
         const QSignalBlocker lock1(&threshold);
-        const auto &o=regions[1];
-        auxiliary=regions[0];
-        auxiliary->lowerSlopeSign=0;
+        startRecording=findStart;
+        replayBoxes[findStart?0:1]=o;
         box=QRect(o.firstColumn,o.firstRow,o.endColumn-o.firstColumn,o.endRow-o.firstRow);
         threshold.setValue(o.minPeak);
         recordedResults=true;
@@ -533,18 +527,19 @@ private:
         paths.clear();
         for (const auto &frame:frames) paths.insert(frame.number,frame.imagePath);
         showAnalysisRegions();
-        analyzeTracking();
+        analyzeSelectedLaser();
     }
 
-    void analyzeTracking()
+    void analyzeSelectedLaser()
     {
         setBusy(true);
         const double peak = threshold.value();
-        report(QString("正在分析 %1 帧跟踪原图…").arg(frames.size()));
+        replayBoxes[startRecording?0:1].minPeak=peak;
+        report(QString("正在分析 %1 帧%2原图…").arg(frames.size()).arg(startRecording?"起点线":"跟踪线"));
         const weld::FitOptions opt{box.y(),box.bottom()+1,0,peak,box.x(),box.right()+1};
-        replayWatcher.setFuture(QtConcurrent::run([input = frames, opt, aux=auxiliary]() -> ReplayOutcome {
+        replayWatcher.setFuture(QtConcurrent::run([input = frames, opt, start=startRecording]() -> ReplayOutcome {
             try {
-                return {QJsonObject{{"refit", true}, {"frames", analyzeTracks(input,opt,aux)}}, {}};
+                return {QJsonObject{{"refit", true}, {"frames", analyzeTracks(input,opt,start)}}, {}};
             } catch (const std::exception &e) {
                 return {QJsonObject{{"refit", true}}, "分析失败。" + QString::fromUtf8(e.what())};
             }
@@ -557,7 +552,7 @@ private:
         const int selected = recalculated && oldRow >= 0 && oldRow < tableResults.size()
             ? tableResults.at(oldRow).toObject()["pair"].toInt() : -1;
         int found = 0, stable = 0;
-        bool tracking = recalculated;
+        bool tracking = recalculated && !startRecording;
         missedStarts.clear();
         bool previousFound = true;
         for (int index = 0; index < rows.size(); ++index) {
@@ -570,7 +565,7 @@ private:
             const auto reason = row["reason"].toString();
             tracking |= row.contains("track_stable") || reason == "track_stable" || reason == "track_pending";
             stable += row["track_stable"].toBool(reason == "track_stable");
-            if (recalculated && index<originalRows.size() &&
+            if (!startRecording && recalculated && index<originalRows.size() &&
                 originalRows.at(index).toObject()["pair"]==row["pair"] &&
                 originalRows.at(index).toObject()["reason"] == "manual_end") {
                 auto annotated = row;
@@ -585,16 +580,14 @@ private:
             const int dir=lastResult[key].toInt();
             return dir>0 ? "向右" : dir<0 ? "向左" : "未锁定";
         };
-        const QString source = recalculated ? "当前算法" : "仅显示采集时记录";
+        const QString source = recalculated ? (startRecording?"当前算法 · 起点线":"当前算法 · 跟踪线") : "仅显示采集时记录";
         analysisSource=source;
-        const bool isTracking=recalculated || QFileInfo(recordedAnalysisPath(activeFolder)).fileName()=="path_points.csv";
+        const bool isTracking=!startRecording && (recalculated || QFileInfo(recordedAnalysisPath(activeFolder)).fileName()=="path_points.csv");
         reportAction->setEnabled(isTracking && !tableResults.isEmpty());
         simulateAction->setEnabled(isTracking && stable>0 && tableResults.first().toObject().contains("fit_ms"));
         QString orientation;
         if (lastResult.contains("locked_direction")) {
             orientation = " · 自动判向 " + directionText("locked_direction");
-            if (auxiliary && !startRecording) orientation = " · 跟踪线" + directionText("locked_direction")
-                                      + "，起点线" + directionText("aux_locked_direction");
         } else if (const int sign = recordedDirection(activeFolder)) {
             orientation = sign>0 ? " · 原设置向右" : " · 原设置向左";
         }
@@ -602,21 +595,16 @@ private:
                               .arg(tableResults.size()).arg(found).arg(missed);
         for (QWidget *control : std::array<QWidget *,3>{&threshold, &compare, &traces})
             control->setVisible(recalculated);
-        compare.setEnabled(recalculated);
+        compare.setVisible(recalculated && !startRecording);
+        compare.setEnabled(recalculated && !startRecording);
         if (!found && recalculated)
             summary += " 请检查选区内的上下两段条纹和灰度阈值。";
         if (!manifestError.isEmpty())
             summary += " " + manifestError;
         if (recalculated)
-            summary += QString(" 阈值 %1，").arg(threshold.value());
+            summary += QString(" 阈值 %1%2").arg(threshold.value()).arg(tracking?"，":"。");
         if (tracking)
             summary += QString("稳定跟踪 %1 帧。").arg(stable);
-        if(auxiliary && !startRecording) {
-            int both=0;
-            for(const auto &r : tableResults)
-                both += hasPixelPoint(r.toObject()) && r.toObject()["aux_u"].isDouble();
-            summary += QString(" 双线同时检出 %1 帧，蓝方框为起点线。").arg(both);
-        }
         for(const auto &item:tableResults) {
             const auto row=item.toObject();
             if(row["review"]=="end_review"){
@@ -634,7 +622,13 @@ private:
         if(solo)summary+=QString(" 跟踪线独立搜索 %1 帧。").arg(solo);
         if(outside||held)summary+=QString(" 框外检出 %1 帧，目标线不明确 %2 帧。").arg(outside).arg(held);
         report(summary, manifestError.isEmpty() && found > 0 ? Severity::Info : Severity::Warning);
-        summarizeScan();
+        if(startRecording) summarizeScan();
+        else {
+            entryRow=stableRow=-1;
+            jumpEntry.setEnabled(false);
+            analysis.setText(QString("仅分析跟踪线　稳定跟踪 %1 帧。需要复查起点时，请在分析工具中选择起点线。").arg(stable));
+        }
+        jumpEntry.setVisible(startRecording);
         play.setEnabled(tableResults.size() > 1);
         showTable(selected, -1, true);
     }
@@ -746,11 +740,11 @@ private:
         const double peak=threshold.value();
         setBusy(true);
         report("正在自动判向并对比灰度阈值，原图与记录保持不变…");
-        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,peak,previous=beforeCompare,aux=auxiliary]() -> ReplayOutcome {
+        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,peak,previous=beforeCompare]() -> ReplayOutcome {
             try {
                 QStringList lines{"自动判向 / 阈值　单帧检出　稳定跟踪　最长连续稳定段"};
                 for (double level : {std::max(1.,peak*.75),peak,std::min(255.,peak*1.5)}) {
-                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,0,level,region.x(),region.right()+1},aux);
+                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,0,level,region.x(),region.right()+1});
                     const int side = rows.isEmpty() ? 0 : rows.last().toObject()["locked_direction"].toInt();
                     int total=0,stable=0,run=0,best=0;
                     for(const auto &item:rows) {
@@ -999,8 +993,6 @@ private:
                         +"\n"+stripeQuality(gray,area,threshold.value()));
                 }
             }
-            if(row["aux_u"].isDouble())
-                preview.showAuxiliary(weld::PixelPoint{row["aux_u"].toDouble(),row["aux_v"].toDouble()});
             const auto regionNote=regionLabel(row["region_mode"].toString());
             if(!regionNote.isEmpty()) caption.setText(caption.text()+"  ·  "+regionNote);
             if(row.contains("search") && row["region_mode"]!="hold")
@@ -1061,10 +1053,10 @@ private:
     QCheckBox traces;
     QDoubleSpinBox threshold;
     QPushButton compare,history,tools;
-    QAction *dualAction, *reportAction, *simulateAction;
+    QAction *startRegionAction, *trackRegionAction, *reportAction, *simulateAction;
     QString analysisSource;
     TimingOptions timing;
-    std::optional<weld::FitOptions> auxiliary;
+    std::array<weld::FitOptions,2> replayBoxes{};
     QString beforeCompare;
     QRect box;
     QPushButton back, forward;

@@ -11,7 +11,7 @@
 #include <array>
 #include <functional>
 
-bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptions,2> &fit, bool both);
+bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,int line,bool replay);
 
 class LivePanel : public QWidget
 {
@@ -24,7 +24,7 @@ private:
     friend struct WorkbenchTests;
     void refreshDevices();
     void selectOutputFolder();
-    void editFitSettings();
+    void editFitSettings(int line);
     void setupCalibration();
     void setupProfiles(QHBoxLayout *bar);
     QJsonObject snapshot() const;

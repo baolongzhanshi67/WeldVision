@@ -71,119 +71,106 @@ static void testPlane()
 
 // Reposition real pixels inside a same-size test frame. No depth model and
 // no interpolation: this test only establishes recovery from image displacement.
-static void testMovingRegions(const cv::Mat &image,const weld::RegionProposal &p)
+static void testMovingRegions(const cv::Mat &image,const std::vector<weld::LaserCandidate> &p)
 {
     using namespace weld;
-    const auto shifted=[&](int dx,int dy) {
-        cv::Mat out=cv::Mat::zeros(image.size(),image.type());
+    const auto shifted=[&](const cv::Mat &src,int dx,int dy) {
+        cv::Mat out=cv::Mat::zeros(src.size(),src.type());
         const auto target=cv::Rect(dx,dy,image.cols,image.rows)&cv::Rect(0,0,image.cols,image.rows);
-        image(target-cv::Point(dx,dy)).copyTo(out(target));
+        src(target-cv::Point(dx,dy)).copyTo(out(target));
         return out;
     };
-    const auto moved=shifted(-550,410);
-    int tested=0;
-    for(bool start:{false,true}) for(int side:{0,1}){
-        LaserTracker tracker;
-        const auto push=[&](const cv::Mat &im, int frame) {
-            return tracker.push(im,p.boxes[side],p.boxes[1-side],true,frame*.1,start);
+    const int split=cvRound((p[0].joint.u+p[1].joint.u)/2);
+    for(bool start:{false,true})for(int side:{0,1}){
+        const auto box=p[side].box;
+        const auto origin=p[side].joint;
+        cv::Mat only=image.clone(),wrong=image.clone();
+        only.colRange(side?0:split,side?split:image.cols).setTo(0);
+        wrong.colRange(side?split:0,side?image.cols:split).setTo(0);
+        require(laserCandidates(only).size()==1,"automatic setup from one line");
+        LaserTracker solo,toggled,jump;
+        // A similarly bright neighbor inside the old crop must not displace
+        // a clearly centered target. Equal competing branches must pause.
+        cv::Mat confused=cv::Mat::zeros(image.size(),image.type());
+        for(int dx:{-70,70}){
+            int x=cvRound(origin.u)+dx;
+            cv::line(confused,{x,0},{x,image.rows-1},cv::Scalar(255),8);
+        }
+        LaserTracker ambiguity;
+        const auto uncertain=ambiguity.push(confused,box,true,.1,start);
+        require(!uncertain.primary.fit.point && std::string(uncertain.regions)=="hold","two competing branches");
+        LaserTracker approach;
+        for(int n=0;n<=70;++n){
+            cv::Mat blank=cv::Mat::zeros(image.size(),image.type());
+            const int x=cvRound(origin.u)+(side?-5:5)*n;
+            cv::line(blank,{x,0},{x,image.rows-1},cv::Scalar(180),5);
+            const auto r=approach.push(blank,box,true,n*.1,start);
+            require(!r.primary.fit.point && std::abs((r.primary.searched.firstColumn+r.primary.searched.endColumn)*.5-x)<10,
+                    "follow line before first joint");
+        }
+        const auto check=[&](const FrameSearch &r,int x,int y){
+            const auto &pt=r.primary.fit.point;
+            require(pt && std::abs(pt->u-origin.u-x)<1 && std::abs(pt->v-origin.v-y)<1,"line identity and pixel coordinates");
+            const auto &b=r.primary.searched;
+            require(pt->u>=b.firstColumn && pt->u<b.endColumn && pt->v>=b.firstRow && pt->v<b.endRow,"point inside moving region");
         };
-        const auto checkPoint=[&](const TrackingSample &r,int i,int dx,int dy){
-            require(r.fit.point && std::abs(r.fit.point->u-p.joints[i].u-dx)<1 &&
-                    std::abs(r.fit.point->v-p.joints[i].v-dy)<1,"displacement or line identity");
-            require(r.fit.point->u>=r.searched.firstColumn && r.fit.point->u<r.searched.endColumn &&
-                    r.fit.point->v>=r.searched.firstRow && r.fit.point->v<r.searched.endRow,"full frame coordinates");
-        };
-        for(int n=1;n<=3;n++)require(push(image,n).primary.stable==(n==3),"base confirmation");
-        for(int n=4;n<=6;n++){
-            const auto sample=push(moved,n);
-            require(sample.other && std::string(sample.regions)=="outside","recovery outside saved boxes");
-            require(sample.primary.stable==(n==6) && sample.other->stable==(n==6),"jump clears stability");
-            checkPoint(sample.primary,side,-550,410);
-            checkPoint(*sample.other,1-side,-550,410);
-            ++tested;
+        const auto entered=approach.push(shifted(only,side?-350:350,0),box,true,7.1,start);
+        check(entered,side?-350:350,0);
+        for(int n=0;n<=80;++n){
+            const int x=5*n*(side?-1:1),y=5*n;
+            auto a=solo.push(shifted(only,x,y),box,true,n*.1,start);
+            auto b=toggled.push(shifted(n%7<4?image:only,x,y),box,true,n*.1,start);
+            check(a,x,y);check(b,x,y);
+            require(a.primary.stable==(n>=2) && b.primary.stable==a.primary.stable &&
+                    std::string(a.primary.event)==b.primary.event && a.primary.searched.firstColumn==b.primary.searched.firstColumn &&
+                    a.primary.searched.firstRow==b.primary.searched.firstRow,"auxiliary changed result");
+            if(n==80)require(std::string(a.regions)=="outside","follow outside seed");
         }
-        cv::Mat only=moved.clone();
-        only.colRange(0,830).setTo(0);
-        const auto held=push(only,7);
-        const bool independent=side==1;
-        require(held.other && !held.other->fit.point && held.primary.fit.point.has_value()==independent,
-                "only the assigned stripe may remain visible");
-        if(start)require(std::string(held.regions)=="start_only","start-only label");
-        else require(std::string(held.regions)==(independent?"track_only":"hold") && held.primary.stable==independent,"tail tracking after displacement");
-        for(int n=8;n<=10;n++){
-            const auto sample=push(moved,n);
-            require(sample.primary.stable==(independent || n==10),"reacquire after loss");
-        }
-        if (!start && !side) {
-            for(int n=11;n<=30;++n){
-                const auto sample=push(shifted(-550+5*(n-10),410+3*(n-10)),n);
-                require(sample.primary.stable && sample.other->stable,"continuous follow");
-                checkPoint(sample.primary,0,-550+5*(n-10),410+3*(n-10));
-            }
-        }
-    }
-    for(int side:{0,1}){
-        // Supply a real fold on one side only. The line at the other side
-        // never reaches the workpiece during this simulated scan.
-        cv::Mat only=image.clone();
-        const int split=p.boxes[0].endColumn;
-        if(side==0)only.colRange(split,image.cols).setTo(0);
-        else only.colRange(0,split).setTo(0);
-        LaserTracker tail;
-        cv::Mat wrong=image.clone();
-        if(side==0)wrong.colRange(0,split).setTo(0);
-        else wrong.colRange(split,image.cols).setTo(0);
         for(int n=1;n<=25;++n){
-            const auto r=tail.push(n<=3?image:n<=15?only:n<=22?wrong:only,
-                                   p.boxes[side],p.boxes[1-side],true,n*.1);
-            require(r.primary.stable==((n>=3 && n<=15) || n==25),"tail stability and reacquisition");
-            require(std::string(r.primary.event)!="end_review","auxiliary loss is not an endpoint");
-            if(n>=4 && n<=15)require(std::string(r.regions)=="track_only" &&
-                std::abs(r.primary.fit.point->u-p.joints[side].u)<1,"tail identity");
-            if(n>=16 && n<=22)require(!r.primary.fit.point,"wrong side produced a point");
+            auto r=jump.push(n<=3?image:n<=15?only:n<=22?wrong:only,box,true,n*.1,start);
+            require(r.primary.stable==((n>=3 && n<=15)||n==25),"solo stability and recovery");
+            require(std::string(r.primary.event)!="end_review","wrong line cannot trigger end review");
+            if(n>=16 && n<=22)require(!r.primary.fit.point,"wrong line accepted");
         }
-        QTextStream(stdout)<<"Tracking side "<<side<<" 12/12 solo stable, 7/7 wrong side rejected, reacquired after 3"<<Qt::endl;
-        for(bool swap:{false,true}){
+        const auto moved=shifted(only,-550,410);
+        for(int n=26;n<=28;++n){
+            const auto r=jump.push(moved,box,true,n*.1,start);
+            check(r,-550,410);
+            require(r.primary.stable==(n==28),"jump needs new stability");
+        }
+        for(int n=29;n<=35;++n){
+            const auto lost=jump.push(cv::Mat::zeros(image.size(),image.type()),box,true,n*.1,start);
+            require(!lost.primary.fit.point && std::string(lost.primary.event)!="end_review","dark gap");
+        }
+        if(start){
             LaserTracker run;
             AutoEntryDetector entry;
-            const int role=swap ? 1-side : side;
-            const auto &roi=p.boxes[role];
             cv::Mat background=cv::Mat::zeros(image.size(),image.type());
-            const int x=(roi.firstColumn+roi.endColumn)/2;
+            const int x=cvRound(origin.u);
             cv::line(background,{x,0},{x,image.rows-1},cv::Scalar(150),5);
             for(int n=1;n<=8;++n){
-                const auto s=run.push(n<=5?background:only,roi,p.boxes[1-role],true,n*.1,true);
-                const auto &fit=s.primary.fit;
-                require(std::string(s.regions)=="start_only","one stripe start detector");
-                if(swap)require(!fit.point,"trailing stripe cannot supply the start");
+                auto sample=run.push(n<=5?background:only,box,true,n*.1,true);
+                const auto &fit=sample.primary.fit;
                 entry.push({n,n*.1,fit.point},std::string(fit.reason)=="no_supported_two_branch_joint");
             }
             const auto r=entry.result();
-            if (swap) require(!r.candidate,"false start from trailing stripe");
-            else require(r.candidate && r.candidate->sequence==6 && r.confirmationSequence==8,"leading stripe alone can confirm");
+            require(r.candidate && r.candidate->sequence==6 && r.confirmationSequence==8,"solo start");
         }
+        QTextStream(stdout)<<"Independent "<<(start?"start":"track")<<" side "<<side<<" 81 matched, 400px XY, wrong side rejected, jump -550/+410 OK"<<Qt::endl;
     }
-    QTextStream(stdout)<<"Left/right solo start 6/8, wrong line rejected"<<Qt::endl;
-    LaserTracker distance;
+    LaserTracker distance[2];
     for(int n=0;n<=40;n++){
         const int d=n*5;
         cv::Mat pair=cv::Mat::zeros(image.size(),image.type());
-        // Two upper stripes move towards each other, changing the separation by 400 px.
-        const int split=1430;
         image.colRange(0,split-d).copyTo(pair.colRange(d,split));
         image.colRange(split+d,image.cols).copyTo(pair.colRange(split,image.cols-d));
-        const auto sample=distance.push(pair,p.boxes[1],p.boxes[0],true,.1*n);
-        require(sample.other && sample.primary.fit.point && sample.other->fit.point &&
-                std::abs(sample.primary.fit.point->u-p.joints[1].u+d)<1 &&
-                std::abs(sample.other->fit.point->u-p.joints[0].u-d)<1,"moving separation");
-        require(sample.primary.stable==(n>=2) && sample.other->stable==(n>=2),"changing separation continuity");
-    }
-    for(int i=1;i<=7;i++){
-        const auto lost=distance.push(cv::Mat::zeros(image.size(),image.type()),p.boxes[1],p.boxes[0],true,4+.1*i);
-        require(!lost.primary.stable && !lost.primary.fit.point && std::string(lost.primary.event)!="end_review","hold is not an endpoint");
+        for(int i:{0,1}){
+            const auto s=distance[i].push(pair,p[i].box,true,.1*n,i==0);
+            require(s.primary.fit.point && std::abs(s.primary.fit.point->u-p[i].joint.u+(i?d:-d))<1 &&
+                    s.primary.stable==(n>=2),"variable separation continuity");
+        }
     }
     QTextStream(stdout)<<"Variable spacing: 41 frames, 400 px change OK"<<Qt::endl;
-    QTextStream(stdout)<<"Displacement -550/+410: "<<tested<<" role and mode cases plus 20 moving frames OK"<<Qt::endl;
 }
 
 int main(int argc, char **argv)
@@ -192,12 +179,12 @@ int main(int argc, char **argv)
     QTextStream log(stdout);
     using namespace weld;
     testPlane();
-    require(proposeLaserRegions(cv::Mat::zeros(720,1024,CV_8U)).status==RegionStatus::Missing,"blank region search");
+    require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
     for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);
-    require(proposeLaserRegions(bars).status==RegionStatus::Unverified,"two straight reflections");
+    require(laserCandidates(bars).empty(),"two straight reflections");
     cv::line(bars,{650,0},{650,400},cv::Scalar(210),9);
-    require(proposeLaserRegions(bars).status==RegionStatus::Ambiguous,"three bright lines");
+    require(laserCandidates(bars).empty(),"three bright lines");
     const FitOptions box{0,440,0,24,0,520};
     cv::Mat left(440,520,CV_8U,cv::Scalar(0));
     cv::line(left,{260,0},{260,200},cv::Scalar(220),5);
@@ -305,53 +292,49 @@ int main(int argc, char **argv)
         const auto folder = root.filePath(name);
         const bool dualRecording=name.contains("_171544_") || name.contains("_184356_");
         const auto images=QDir(folder).exists("frames.csv")?loadRecordedFrames(folder):std::vector<RecordedFrame>{};
-        RegionProposal initial;
+        std::vector<LaserCandidate> initial;
         for(const auto &frame:images){
             QFile file(frame.imagePath);
             require(file.open(QIODevice::ReadOnly),"region input");
             const auto bytes=file.readAll();
             const auto image=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,const_cast<char*>(bytes.constData())),cv::IMREAD_GRAYSCALE);
             require(!image.empty(),"region decode");
-            const auto proposal=proposeLaserRegions(image);
+            const auto proposal=laserCandidates(image);
             if(dualRecording){
-                if(proposal.status!=RegionStatus::Found)
-                    log<<name<<" frame "<<frame.number<<" region status "<<int(proposal.status)<<Qt::endl;
-                require(proposal.status==RegionStatus::Found && proposal.boxes[0].endColumn<=proposal.boxes[1].firstColumn,
+                if(proposal.size()!=2)
+                    log<<name<<" frame "<<frame.number<<" region status "<<proposal.size()<<Qt::endl;
+                require(proposal.size()==2,
                         "two distinct automatic regions");
-                require(proposal.joints[0].u<1300 && proposal.joints[1].u>1300,"physical left/right order");
+                require(proposal[0].joint.u<1300 && proposal[1].joint.u>1300,"physical left/right order");
                 if(frame.number==images.front().number) {
                     initial=proposal;
                     if(name.contains("_171544_"))testMovingRegions(image,initial);
                 }
                 ++dualFrames;
             }else{
-                require(proposal.status!=RegionStatus::Found,"false pair on single stripe");
+                require(proposal.size()<2,"false pair on single stripe");
                 ++singleFrames;
             }
         }
         if(dualRecording){
-            for (const auto &r:initial.boxes) log<<"ROI "<<r.firstColumn<<","<<r.firstRow<<" - "<<r.endColumn<<","<<r.endRow<<Qt::endl;
-            const auto dual=analyzeTracks(images,initial.boxes[1],initial.boxes[0]);
-            const auto reference=analyzeTracks(images,{720,1440,0,24,1300,2230},FitOptions{720,1440,0,24,540,1300});
-            double maxDelta=0;
-            for(int i=0;i<dual.size();++i)
-                for(auto key:{"u","v","aux_u","aux_v"})
-                    maxDelta=std::max(maxDelta,std::abs(dual[i].toObject()[key].toDouble()-reference[i].toObject()[key].toDouble()));
-            log<<"vs manual max pixel delta "<<maxDelta<<Qt::endl;
-            require(maxDelta<.001,"fixed automatic boxes vs reference boxes");
-            double totalMs=0;
-            for (const auto &r:dual) totalMs+=r.toObject()["fit_ms"].toDouble();
-            log<<"mean dual ms="<<totalMs/dual.size()<<Qt::endl;
-            int both=0;
-            for(const auto &r:dual){
-                const auto row=r.toObject();
-                require(row["u"].isDouble()&&row["aux_u"].isDouble(),"dual detection");
-                if (both || row["track_stable"].toBool())
-                    require(row["locked_direction"].toInt()==-1 && row["aux_locked_direction"].toInt()==1,"independent direction lock");
-                both+=row["track_stable"].toBool() && row["aux_stable"].toBool();
+            for(int side:{0,1}){
+                const auto rows=analyzeTracks(images,initial[side].box);
+                const auto reference=analyzeTracks(images,side?FitOptions{720,1440,0,24,1300,2230}:FitOptions{720,1440,0,24,540,1300});
+                int stable=0;
+                double time=0;
+                for(int i=0;i<rows.size();++i){
+                    const auto r=rows[i].toObject();
+                    require(r["u"].isDouble()&&!r.contains("aux_u"),"single detection");
+                    for(auto key:{"u","v"})require(r[key]==reference[i].toObject()[key],"manual and auto ROI");
+                    if(r["track_stable"].toBool()){
+                        ++stable;
+                        require(r["locked_direction"].toInt()==(side?-1:1),"direction");
+                    }
+                    time+=r["fit_ms"].toDouble();
+                }
+                require(stable==rows.size()-2,"independent stability");
+                log<<"Side "<<side<<" frames "<<rows.size()<<" stable "<<stable<<" mean ms "<<time/rows.size()<<Qt::endl;
             }
-            require(both==dual.size()-2,"dual stable count");
-            log<<"Dual "<<dual.size()<<" stable="<<both<<Qt::endl;
         }
         const auto path = recordedAnalysisPath(folder);
         if (path.isEmpty())
@@ -373,9 +356,9 @@ int main(int argc, char **argv)
                         start["confirmation_frame"].toInt()==expected+2,"start ROI vs hand-push recording");
                 LaserTracker scan;
                 AutoEntryDetector detector;
-                const FitOptions startBox{660,1396,0,24,490,1433},trackBox{624,1360,0,24,1433,2377};
+                const FitOptions startBox{660,1396,0,24,490,1433};
                 if(name.contains("_181734_")){
-                    const auto isolated=analyzeTracks(frames,startBox,trackBox);
+                    const auto isolated=analyzeTracks(frames,startBox);
                     int count=0;
                     for(int n=0;n<isolated.size();++n){
                         const auto row=isolated[n].toObject();
@@ -394,12 +377,12 @@ int main(int argc, char **argv)
                     auto bytes=raw.readAll();
                     const auto im=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,bytes.data()),cv::IMREAD_GRAYSCALE);
                     const auto elapsed=frames[i].elapsedSeconds;
-                    const auto r=scan.push(im,startBox,trackBox,true,elapsed,true);
+                    const auto r=scan.push(im,startBox,true,elapsed,true);
                     const auto &fit=r.primary.fit;
                     if(detector.push({i+1,elapsed,fit.point},std::string(fit.reason)=="no_supported_two_branch_joint"))break;
                 }
                 const auto result=detector.result();
-                log<<" paired solo confirmation="<<result.confirmationSequence<<Qt::endl;
+                log<<" independent start confirmation="<<result.confirmationSequence<<Qt::endl;
                 require(result.candidate && result.candidate->sequence==expected &&
                         result.confirmationSequence==expected+2,"paired solo real scan");
             }
@@ -434,7 +417,10 @@ int main(int argc, char **argv)
                     continue;
                 }
                 for (auto key : {"u","v","pair","device_id"})
-                    require(a[key] == b[key], "pixel/ID regression");
+                    if(a[key]!=b[key]){
+                        log<<"mismatch "<<i+1<<" "<<key<<" "<<a[key].toDouble()<<" vs "<<b[key].toDouble()<<" "<<a["reason"].toString()<<Qt::endl;
+                        require(false,"pixel/ID regression");
+                    }
             }
             require(replayStart(rows).confirmationSequence == entry.confirmationSequence, "raw vs CSV");
             if(name.contains("_181734_")) require(stableCount==79 && rows.last().toObject()["locked_direction"].toInt()==1,"hand right lock");
@@ -485,7 +471,7 @@ int main(int argc, char **argv)
         }
         log << Qt::endl;
     }
-    log<<"Auto pair "<<dualFrames<<" single rejected "<<singleFrames<<Qt::endl;
+    log<<"Automatic candidate checks: dual "<<dualFrames<<" single "<<singleFrames<<Qt::endl;
     require(dualFrames>=121 && singleFrames>=340,"missing region tests");
     require(cases >= 7, "missing recordings");
     const auto scans = loadRecordedFrames(app.arguments().at(2));
