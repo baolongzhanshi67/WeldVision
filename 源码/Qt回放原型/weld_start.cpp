@@ -3,6 +3,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <limits>
@@ -198,7 +199,10 @@ JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFi
                                 [](const PixelPoint &point, int row) { return point.v < row; });
     };
     const double minContrast = std::max(4.0, options.minPeak * 0.20);
-    double bestScore = 0;
+    // Share the blur, stripe extraction and upper fit for both alternatives.
+    std::array<JointFit,2> candidates{result,result};
+    std::array<double,2> scores{};
+
     for (int y = upperSpan; y + lastSample < roi.rows; ++y) {
         const auto upper = fitLine(beforeRow(y - upperSpan), beforeRow(y - 12));
         if (!upper || std::abs(upper->slope) > 0.55 || upper->rmse > 2 || upper->coverage < 0.75)
@@ -208,67 +212,73 @@ JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFi
             continue;
 
         const double x = upper->slope * y + upper->intercept;
-        for (int slopeStep = 18; slopeStep <= 80; ++slopeStep) {
-            const double slope = options.lowerSlopeSign * slopeStep * 0.025;
-            const double angle = std::abs(std::atan(slope) - std::atan(upper->slope)) * 180 / CV_PI;
-            if (angle <= 15 || angle >= 75)
-                continue;
-
-            // A diagonal stripe must be brighter than both flanks along a continuous span.
-            // A near-vertical reflection can explain a few rows but cannot follow this span.
-            int lowerHits = 0;
-            int nearHits = 0;
-            double score = 0;
-            for (int offset = firstSample; offset <= lastSample; offset += sampleStep) {
-                const int center = cvRound(x + slope * offset);
-                const int flank = cvRound(5 + 0.15 * offset);
-                if (center - flank < 1 || center + flank >= roi.cols - 1)
-                    break;
-                const auto *row = blurred.ptr<unsigned char>(y + offset);
-                const double level = meanAt(row, center);
-                const double contrast = level - std::max(meanAt(row, center - flank), meanAt(row, center + flank));
-                if (level < options.minPeak || contrast < minContrast)
+        for (int side : {-1,1}) {
+            if (options.lowerSlopeSign && side!=options.lowerSlopeSign) continue;
+            auto &candidate = candidates[side>0];
+            auto &bestScore = scores[side>0];
+            for (int slopeStep = 18; slopeStep <= 80; ++slopeStep) {
+                const double slope = side * slopeStep * 0.025;
+                const double angle = std::abs(std::atan(slope) - std::atan(upper->slope)) * 180 / CV_PI;
+                if (angle <= 15 || angle >= 75)
                     continue;
-                ++lowerHits;
-                nearHits += offset <= 56;
-                score += std::min(contrast, 60.0);
-            }
-            if (lowerHits < 16 || nearHits < 5)
-                continue;
 
-            ++result.structuralCandidates;
-            if (score <= bestScore)
-                continue;
-            bestScore = score;
-            result.point = PixelPoint{roundPixels(x + options.firstColumn), static_cast<double>(y + options.firstRow)};
-            result.reason = "";
-            result.stripeRows = static_cast<int>(brightCore.size());
-            result.upperSupport = upperHits;
-            result.lowerSupport = lowerHits;
-            result.angleDeg = roundPixels(angle);
-            result.maxFitRmse = roundPixels(upper->rmse);
-            result.upperSlope = upper->slope;
-            result.lowerSlope = slope;
+                // A diagonal stripe must be brighter than both flanks along a continuous span.
+                // A near-vertical reflection can explain a few rows but cannot follow this span.
+                int lowerHits = 0;
+                int nearHits = 0;
+                double score = 0;
+                for (int offset = firstSample; offset <= lastSample; offset += sampleStep) {
+                    const int center = cvRound(x + slope * offset);
+                    const int flank = cvRound(5 + 0.15 * offset);
+                    if (center - flank < 1 || center + flank >= roi.cols - 1)
+                        break;
+                    const auto *row = blurred.ptr<unsigned char>(y + offset);
+                    const double level = meanAt(row, center);
+                    const double contrast = level - std::max(meanAt(row, center - flank), meanAt(row, center + flank));
+                    if (level < options.minPeak || contrast < minContrast)
+                        continue;
+                    ++lowerHits;
+                    nearHits += offset <= 56;
+                    score += std::min(contrast, 60.0);
+                }
+                if (lowerHits < 16 || nearHits < 5)
+                    continue;
+
+                ++candidate.structuralCandidates;
+                if (score <= bestScore)
+                    continue;
+                bestScore = score;
+                candidate.point = PixelPoint{roundPixels(x + options.firstColumn), static_cast<double>(y + options.firstRow)};
+                candidate.reason = "";
+                candidate.stripeRows = static_cast<int>(brightCore.size());
+                candidate.upperSupport = upperHits;
+                candidate.lowerSupport = lowerHits;
+                candidate.angleDeg = roundPixels(angle);
+                candidate.maxFitRmse = roundPixels(upper->rmse);
+                candidate.upperSlope = upper->slope;
+                candidate.lowerSlope = slope;
+            }
         }
     }
-    if (result.point) {
-        const auto joint = *result.point;
+    for (auto &candidate : candidates) {
+        if (!candidate.point) continue;
+        const auto joint = *candidate.point;
         const int y = int(joint.v)-options.firstRow;
         const double x = joint.u-options.firstColumn;
         for (auto it = beforeRow(y-upperSpan); it != beforeRow(y-12); ++it)
-            if (std::abs(it->u-x-result.upperSlope*(it->v-y)) <= 3)
-                result.samples.push_back({it->u+options.firstColumn,it->v+options.firstRow});
+            if (std::abs(it->u-x-candidate.upperSlope*(it->v-y)) <= 3)
+                candidate.samples.push_back({it->u+options.firstColumn,it->v+options.firstRow});
         for (int offset=firstSample;offset<=lastSample;offset+=sampleStep) {
-            const int col = cvRound(x + result.lowerSlope*offset), flank = cvRound(5 + .15*offset);
+            const int col = cvRound(x + candidate.lowerSlope*offset), flank = cvRound(5 + .15*offset);
             if (col-flank < 1 || col+flank >= roi.cols-1) break;
             const auto *row = blurred.ptr<unsigned char>(y+offset);
             const double level = meanAt(row,col);
             if (level>=options.minPeak && level-std::max(meanAt(row,col-flank),meanAt(row,col+flank))>=minContrast)
-                result.samples.push_back({double(col+options.firstColumn),joint.v+offset});
+                candidate.samples.push_back({double(col+options.firstColumn),joint.v+offset});
         }
         // Reject extrapolations through a dark gap between the two branches.
         auto peakAt = [&](int offset){
-            const int col = cvRound(x + result.upperSlope*offset);
+            const int col = cvRound(x + candidate.upperSlope*offset);
             if (col < 4 || col+4 >= roi.cols) return 0;
             const auto *row = blurred.ptr<unsigned char>(y+offset);
             return int(*std::max_element(row+col-4,row+col+5));
@@ -276,15 +286,24 @@ JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFi
         std::vector<double> reference;
         for (int offset=-84;offset<=-64;++offset) reference.push_back(peakAt(offset));
         const double threshold = std::max(options.minPeak,median(reference)*.25);
-        result.nearSupport = 0;
+        candidate.nearSupport = 0;
         for(int offset=-24;offset<=-5;++offset)
-            result.nearSupport += peakAt(offset)>=threshold;
-        if (result.nearSupport<12) {
-            result.rejected = result.point;
-            result.point.reset();
-            result.reason = "upper_branch_gap";
+            candidate.nearSupport += peakAt(offset)>=threshold;
+        if (candidate.nearSupport<12) {
+            candidate.rejected = candidate.point;
+            candidate.point.reset();
+            candidate.reason = "upper_branch_gap";
         }
     }
+    // Two supported diagonals in the same box can be a reflection or a second
+    // laser. Never use this frame to arm entry or to establish a direction.
+    if (candidates[0].point && candidates[1].point) {
+        result.reason = "ambiguous_direction";
+        return result;
+    }
+    for (auto &candidate : candidates)
+        if (candidate.point) return std::move(candidate);
+    if (scores[0] || scores[1]) return std::move(candidates[scores[1] > scores[0]]);
     return result;
 }
 
@@ -310,8 +329,8 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
     const int endColumn = options.endColumn == 0 ? gray.cols : options.endColumn;
     if (options.firstColumn < 0 || endColumn <= options.firstColumn || endColumn > gray.cols)
         throw std::invalid_argument("Fit columns are outside the image.");
-    if (options.lowerSlopeSign != 1 && options.lowerSlopeSign != -1)
-        throw std::invalid_argument("Lower slope sign must be +1 or -1.");
+    if (options.lowerSlopeSign < -1 || options.lowerSlopeSign > 1)
+        throw std::invalid_argument("Lower slope sign must be 0, +1 or -1.");
 
     const auto stripeImage = options.firstColumn == 0 && endColumn == gray.cols
         ? gray : gray.colRange(options.firstColumn, endColumn);
@@ -339,7 +358,7 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
         const auto lower = fitLine(bottomStart, points.end());
         if (!upper || !lower)
             continue;
-        const double slope = options.lowerSlopeSign * lower->slope;
+        const double slope = options.lowerSlopeSign ? options.lowerSlopeSign * lower->slope : std::abs(lower->slope);
         if (std::abs(upper->slope) > 0.18 || slope <= 0.25 || slope >= 2)
             continue;
         const double maxRmse = std::max(upper->rmse, lower->rmse);
@@ -362,6 +381,11 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             continue;
         }
 
+        if (result.point && lower->slope * result.lowerSlope < 0) {
+            result.point.reset();
+            result.reason = "ambiguous_direction";
+            return result;
+        }
         const double score = upper->rmse + lower->rmse +
                              2 * (2 - upper->coverage - lower->coverage) + 0.01 * std::abs(v - split);
         if (score < bestScore) {
@@ -377,6 +401,17 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
         }
     }
     if (result.point) {
+        // The brightest-per-row profile can hide a second, fainter diagonal.
+        // Check the other side before accepting a fast fit in an unlocked box.
+        if (!options.lowerSlopeSign && options.endColumn) {
+            auto opposite = options;
+            opposite.lowerSlopeSign = result.lowerSlope>0 ? -1 : 1;
+            if (detectBoxedJoint(stripeImage.rowRange(options.firstRow, options.endRow),opposite,{}).point) {
+                result.point.reset();
+                result.reason = "ambiguous_direction";
+                return result;
+            }
+        }
         for (auto p : points) {
             p.u += options.firstColumn;
             const double dy = p.v-result.point->v;
@@ -428,14 +463,15 @@ const char *TrackContinuity::push(bool visible, bool stable, bool adjacent, doub
     return missing==1 ? "lost" : "";
 }
 
-TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds)
+TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds, bool allowLocal)
 {
     const auto start = std::chrono::steady_clock::now();
     TrackingSample result;
     auto &search = result.searched;
     search = roi;
+    if (lockedDirection) search.lowerSlopeSign = lockedDirection;
     // Use the same image coordinates for the local search, overlay and projection.
-    const bool local = anchor && adjacent && seconds > lastTime && seconds - lastTime <= .35 &&
+    const bool local = allowLocal && anchor && adjacent && seconds > lastTime && seconds - lastTime <= .35 &&
                        roi.endColumn > 0 && roi.endRow - roi.firstRow > 400;
     if (local) {
         const int center = cvRound(anchor->v);
@@ -447,10 +483,20 @@ TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi
     const auto &p = result.fit.point;
     if (local && (!p || std::abs(p->u - anchor->u) > 8 || std::abs(p->v - anchor->v) > 8)) {
         search = roi;
+        search.lowerSlopeSign = lockedDirection;
         result.scope = "retry";
         result.fit = detectJoint(image, search);
     }
+    // A change of side must never count toward three consecutive confirmations.
+    const int side = result.fit.point ? (result.fit.lowerSlope>0 ? 1 : -1) : 0;
+    if (side && previousDirection && previousDirection!=side && adjacent && seconds-lastTime<=.35) {
+        result.fit.point.reset();
+        result.fit.reason = "ambiguous_direction";
+    }
+    previousDirection = side;
     result.stable = gate.push(result.fit.point, adjacent, seconds);
+    if (result.stable) lockedDirection = side;
+    result.fit.lockedDirection = lockedDirection;
     result.event = continuity.push(result.fit.point.has_value(),result.stable,adjacent,seconds);
     anchor = result.stable ? result.fit.point : std::nullopt;
     lastTime = seconds;

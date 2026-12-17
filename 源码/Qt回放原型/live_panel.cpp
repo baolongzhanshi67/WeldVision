@@ -29,6 +29,7 @@ QString fitLabel(const QString &status)
     if (status == "joint") return "单帧折点";
     if (status == "track_pending") return "候选 · 待连续确认";
     if (status == "track_stable") return "稳定跟踪";
+    if (status == "ambiguous_direction") return "方向不明确，跳过本帧";
     if (status == "upper_branch_gap") return "上段断开，拒绝外推";
     if (status == "start_confirmed") return "位置变化候选（待核实）";
     if (status == "manual_end") return "试验终点";
@@ -518,18 +519,13 @@ bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptio
 
     auto *parameters = new QGridLayout;
     parameters->addWidget(new QLabel("激光线"), 0, 0);
-    parameters->addWidget(new QLabel("下半条纹方向"), 0, 1);
-    parameters->addWidget(new QLabel("最低峰值灰度"), 0, 2);
-    std::array<QComboBox, 2> sign;
+    parameters->addWidget(new QLabel("最低峰值灰度"), 0, 1);
+    parameters->addWidget(new QLabel("下半条纹方向由软件分别判断。\n每次开始采集时重新判断。"),0,2,3,1);
     std::array<QDoubleSpinBox, 2> peak;
     for (int line = 0; line < 2; ++line) {
-        sign[line].addItem("向右倾斜", 1);
-        sign[line].addItem("向左倾斜", -1);
-        sign[line].setCurrentIndex(fit[line].lowerSlopeSign == 1 ? 0 : 1);
         configure(peak[line], 1, 255, fit[line].minPeak);
         parameters->addWidget(new QLabel(line == 0 ? "起点激光线" : "跟踪激光线"), line + 1, 0);
-        parameters->addWidget(&sign[line], line + 1, 1);
-        parameters->addWidget(&peak[line], line + 1, 2);
+        parameters->addWidget(&peak[line], line + 1, 1);
     }
     layout.addLayout(parameters);
     QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -550,7 +546,7 @@ bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptio
         return false;
     for (int line = 0; line < 2; ++line) {
         const auto &region = bounds[line];
-        fit[line] = {region.y(), region.y() + region.height(), sign[line].currentData().toInt(),
+        fit[line] = {region.y(), region.y() + region.height(), 0,
                      peak[line].value(), region.x(), region.x() + region.width()};
     }
     return true;
@@ -751,7 +747,7 @@ void LivePanel::updateReadiness()
     deviceState.setText(sn.isEmpty() ? "相机未选择" : "已枚举 · " + sn);
     const auto ready = [&](int i) {
         return !sn.isEmpty() && sn == regionCameraSerial && !fitRegion(fit[i]).isEmpty()
-            ? (fit[i].lowerSlopeSign > 0 ? "已选 · 向右" : "已选 · 向左") : "待框选";
+            ? "已选 · 方向自动" : "待框选";
     };
     regionState.setText(QString("起点线 %1　跟踪线 %2").arg(ready(0), ready(1)));
     if (!worker.isRunning())
@@ -800,6 +796,7 @@ void LivePanel::start(ExperimentMode requested)
     settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
     stopRequested = false;
     markEndRequested = false;
+    shownDirections = {};
     shownPreviewFrame.reset();
     imageCameraSerial = settings.serial;
     sensorView.resetZoom();
@@ -817,9 +814,9 @@ void LivePanel::start(ExperimentMode requested)
     log->add(module(),QString("相机 %1  目标 %2 fps  %3").arg(settings.serial).arg(settings.fps)
         .arg(settings.manualExposure ? QString("曝光 %1 µs  增益 %2 dB").arg(settings.exposureUs).arg(settings.gainDb) : "沿用相机曝光和增益"));
     if (analyze)
-        log->add(module(), QString("选区 %1,%2 至 %3,%4  下半向%5  灰度阈值 %6  %7")
+        log->add(module(), QString("选区 %1,%2 至 %3,%4  方向自动  灰度阈值 %5  %6")
             .arg(settings.fit.firstColumn).arg(settings.fit.firstRow).arg(settings.fit.endColumn).arg(settings.fit.endRow)
-            .arg(settings.fit.lowerSlopeSign > 0 ? "右" : "左").arg(settings.fit.minPeak)
+            .arg(settings.fit.minPeak)
             .arg(settings.calibration && settings.calibration->plane ? "启用三维换算" : "仅像素"));
     trajectory.setRowCount(0);
     latest.setText("等待相机首帧");
@@ -838,6 +835,14 @@ void LivePanel::start(ExperimentMode requested)
 
 void LivePanel::showFrame(const ExperimentFrame &frame)
 {
+    const auto showDirection = [&](int i,int sign) {
+        if (!sign || sign == shownDirections[i]) return;
+        shownDirections[i] = sign;
+        log->add(module(),QString("第 %1 帧 · %2下半条纹自动锁定向%3")
+                 .arg(frame.index).arg(i ? "跟踪线" : "起点线").arg(sign>0 ? "右" : "左"));
+    };
+    showDirection(mode==ExperimentMode::Track ? 1 : 0,frame.fit.lockedDirection);
+    if (frame.auxActive) showDirection(0,frame.auxDirection);
     if (mode == ExperimentMode::FindStart && frame.entryMode != weld::EntryMode::Pending) {
         const auto label = "自动判断 · " + entryModeLabel(frame.entryMode);
         if (label != entryState.text()) {

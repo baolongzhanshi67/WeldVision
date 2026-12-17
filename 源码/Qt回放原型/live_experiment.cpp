@@ -118,11 +118,12 @@ public:
                 header += ",track_stable,search,fit_ms,aux_u,aux_v,review,aux_active";
             else
                 header += ",entry_method";
+            header += ",locked_direction,aux_locked_direction";
             writeLine(analysis, header + '\n');
         }
         QJsonObject details{
             {"mode", settings.mode == ExperimentMode::Track ? "track" : settings.mode == ExperimentMode::FindStart ? "find_start" : "capture"},
-            {"camera_mount", "eye_in_hand"},
+            {"camera_mount", "eye_in_hand"}, {"stripe_direction", "auto"},
             {"camera_serial", settings.serial}, {"target_fps", settings.fps},
             {"manual_exposure_and_gain", settings.manualExposure},
             {"requested_exposure_us", settings.manualExposure ? QJsonValue(settings.exposureUs) : QJsonValue()},
@@ -191,6 +192,7 @@ public:
             line += ',';
             line += weld::entryModeName(frame.entryMode);
         }
+        line += ',' + QByteArray::number(frame.fit.lockedDirection) + ',' + QByteArray::number(frame.auxDirection);
         writeLine(analysis, line + '\n');
     }
 
@@ -216,11 +218,12 @@ void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, Ex
         if (settings.auxiliary) {
             const auto other = auxTracker.push(gray, *settings.auxiliary, adjacent, record.elapsedSeconds);
             record.auxActive = true;
+            record.auxDirection = other.fit.lockedDirection;
             record.auxiliary = other.fit.point;
             record.fitMs += other.milliseconds;
         }
     } else {
-        record.fit = weld::detectJoint(gray, settings.fit);
+        record.fit = tracker.push(gray, settings.fit, adjacent, record.elapsedSeconds, false).fit;
     }
     const auto &fit = record.fit;
     record.pixel = fit.point;

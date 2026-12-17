@@ -48,6 +48,7 @@ struct ExperimentFrame
     QImage image;
     weld::JointFit fit;
     bool stable = false;
+    int auxDirection = 0;
     bool auxActive = false;
     std::optional<weld::PixelPoint> auxiliary;
     QString search, review;

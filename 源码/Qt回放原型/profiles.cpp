@@ -48,7 +48,7 @@ QJsonObject LivePanel::snapshot() const
 {
     QJsonArray lines,origin,end;
     for(const auto &f:fit)
-        lines.append(QJsonArray{f.firstColumn,f.firstRow,f.endColumn,f.endRow,f.lowerSlopeSign,f.minPeak});
+        lines.append(QJsonArray{f.firstColumn,f.firstRow,f.endColumn,f.endRow,0,f.minPeak});
     for(int i=0;i<3;++i){origin.append(rough[i].value());end.append(roughEnd[i].value());}
     QJsonObject data{{"format","WeldVision/1"},{"camera",preferredCamera},{"fps",fps.value()},
         {"manual",manualExposure.isChecked()},{"exposure",exposure.value()},{"gain",gain.value()},
@@ -129,8 +129,8 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
             const auto row=lines[i].toArray();
             check(row.size()==6);
             for(int j=0;j<4;++j)number(row[j],0,65535,true);
-            check(row[4].toInt()==1||row[4].toInt()==-1);
-            options[i]={row[1].toInt(),row[3].toInt(),row[4].toInt(),number(row[5],1,255),row[0].toInt(),row[2].toInt()};
+            number(row[4],-1,1,true); // Older files forced a direction. Always infer it on the new scan.
+            options[i]={row[1].toInt(),row[3].toInt(),0,number(row[5],1,255),row[0].toInt(),row[2].toInt()};
             if(row[2].toInt()==0) {check(row[0].toInt()==0);continue;}
             boxes[i]=QRect(row[0].toInt(),row[1].toInt(),row[2].toInt()-row[0].toInt(),row[3].toInt()-row[1].toInt());
             check(!d["roiSerial"].toString().isEmpty() && boxes[i].width()>24 && boxes[i].height()>=150 &&

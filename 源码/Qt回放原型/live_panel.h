@@ -71,7 +71,8 @@ private:
     std::atomic_bool markEndRequested{false};
     QString lastFolder;
     ExperimentMode mode = ExperimentMode::Preview;
-    std::array<weld::FitOptions, 2> fit{weld::FitOptions{}, weld::FitOptions{950, 1450, -1}};
+    std::array<weld::FitOptions, 2> fit{};
+    std::array<int,2> shownDirections{};
     std::optional<CameraCalibration> calibration;
     std::array<std::optional<cv::Vec4d>, 2> laserPlanes;
     QString imageCameraSerial, regionCameraSerial;

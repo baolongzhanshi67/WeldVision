@@ -31,6 +31,7 @@ QString recordedStatus(const QJsonObject &row)
     const auto reason = row["reason"].toString();
     static const QHash<QString, QString> labels{
         {"joint", "单帧检出"},
+        {"ambiguous_direction", "方向不明确，跳过本帧"},
         {"track_stable","稳定跟踪"},
         {"track_pending","候选 · 待确认"},
         {"upper_branch_gap","上段断开，拒绝外推"},
@@ -165,13 +166,10 @@ public:
         addControl(controls, 1, "结束帧", last);
         addControl(controls, 2, "拟合起始行 (px)", roiTop);
         addControl(controls, 3, "拟合结束行 (px)", roiBottom);
-        addControl(controls, 4, "下半条纹方向", direction);
         for (auto field : {&roiTop, &roiBottom})
             field->setRange(0, 65535);
         roiTop.setValue(950);
         roiBottom.setValue(1450);
-        direction.addItem("向右倾斜", 1);
-        direction.addItem("向左倾斜", -1);
         runButton.setText("运行 5 秒窗口回放");
         runButton.setObjectName("runButton");
         runButton.setEnabled(false);
@@ -185,8 +183,6 @@ public:
         play.setObjectName("playRecording");
         nextMiss.setText("下一段未检出");
         jumpEntry.setText("定位起点候选");
-        refitDirection.addItem("下半向右", 1);
-        refitDirection.addItem("下半向左", -1);
         analysis.setWordWrap(true);
         analysis.setTextInteractionFlags(Qt::TextSelectableByMouse);
         analysis.hide();
@@ -235,10 +231,9 @@ public:
         threshold.setMinimumWidth(124);
         threshold.setToolTip("选区内最低峰值灰度。修改后自动分析整组原图。");
         compare.setText("参数对比");
-        compare.setToolTip("对同一批原图试算三个灰度阈值及反向条纹");
+        compare.setToolTip("自动判断条纹方向，比较三个灰度阈值");
         traces.setText("拟合过程");
-        traces.setToolTip("根据当前方向和阈值重算本帧。蓝色为上段、橙色为下段、绿点为支持样本、红叉为被拒交点。");
-        compareBar->addWidget(&refitDirection);
+        traces.setToolTip("按本帧实际搜索范围、方向和阈值显示拟合。蓝色为上段、橙色为下段、绿点为支持样本、红叉为被拒交点。");
         compareBar->addWidget(&threshold);
         compareBar->addWidget(&compare);
         compareBar->addWidget(&traces);
@@ -256,7 +251,6 @@ public:
             refreshTimer.start(400);
         };
         connect(&threshold, &QDoubleSpinBox::valueChanged, this, changed);
-        connect(&refitDirection, &QComboBox::currentIndexChanged, this, changed);
         connect(&compare,&QPushButton::clicked,this,[this]{compareSettings();});
         transport.hide();
         layout->addWidget(&transport);
@@ -349,7 +343,7 @@ public:
                 QMessageBox::information(this,"同组原图参数对比",outcome.result["comparison"].toString());
             }
             else if (outcome.result.contains("refit"))
-                showRecordedResultsTable(outcome.result["frames"].toArray(), {}, outcome.result["refit"].toInt());
+                showRecordedResultsTable(outcome.result["frames"].toArray(), {}, true);
             else
                 showResult(outcome.result);
             setBusy(false);
@@ -394,7 +388,6 @@ private:
         runButton.setEnabled(!busy && !recordedResults && !paths.isEmpty());
         for (auto field : {&first, &last, &roiTop, &roiBottom})
             field->setEnabled(!busy);
-        direction.setEnabled(!busy);
     }
 
     void loadFolder(const QString &folder)
@@ -424,8 +417,7 @@ private:
             startControls.setVisible(!recordedResults);
             transport.setVisible(recordedResults);
             analysis.setVisible(recordedResults);
-            const QSignalBlocker lock1(&threshold),lock2(&refitDirection);
-            refitDirection.setCurrentIndex(recordedDirection(folder) == -1 ? 1 : 0);
+            const QSignalBlocker lock1(&threshold);
             QFile settings(QDir(folder).filePath("experiment.json"));
             const auto data=settings.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(settings.readAll()).object():QJsonObject{};
             threshold.setValue(data["minimum_peak"].toDouble(24));
@@ -440,7 +432,7 @@ private:
             auxiliary.reset();
             const auto extra = data["aux_roi"].toArray();
             if (extra.size()==6 && recordedResults)
-                auxiliary = weld::FitOptions{extra[0].toInt(),extra[1].toInt(),extra[2].toInt(),extra[3].toDouble(),
+                auxiliary = weld::FitOptions{extra[0].toInt(),extra[1].toInt(),0,extra[3].toDouble(),
                                              extra[4].toInt(),extra[5].toInt()};
             dualAction->setEnabled(!frames.empty() && !QFileInfo(analysisPath).fileName().startsWith("start_points"));
             originalRows = std::move(analysisRows);
@@ -463,7 +455,7 @@ private:
                 const bool track = QFileInfo(analysisPath).fileName() == "path_points.csv";
                 const bool complete = paths.size() == originalRows.size() &&
                     frames.size() == static_cast<size_t>(originalRows.size());
-                if (track && complete && !box.isEmpty() && recordedDirection(folder)) {
+                if (track && complete && !box.isEmpty()) {
                     tableResults = {};
                     showTable(-1, -1, false);
                     preview.showFrame(frames.front().imagePath);
@@ -480,7 +472,7 @@ private:
                 else if (!complete)
                     manifestError = QString("仅匹配 %1 张原图。").arg(paths.size());
                 else if (track)
-                    manifestError = "缺少原选区或条纹方向。";
+                    manifestError = "缺少原选区。";
                 showRecordedResultsTable(originalRows, manifestError);
             }
         } catch (const std::exception &error) {
@@ -507,7 +499,7 @@ private:
         if(image.isNull()) image=QImage(frames.front().imagePath);
         if(image.isNull()) { report("无法获取选区参考图。",Severity::Warning);return; }
         std::array<weld::FitOptions,2> regions{auxiliary.value_or(weld::FitOptions{}),
-            weld::FitOptions{box.top(),box.bottom()+1,box.isEmpty()?-1:refitDirection.currentData().toInt(),
+            weld::FitOptions{box.top(),box.bottom()+1,0,
                              threshold.value(),box.left(),box.right()+1}};
         if(!editRegions(this,image,regions,true))return;
         applyRegions(regions);
@@ -515,12 +507,12 @@ private:
 
     void applyRegions(const std::array<weld::FitOptions,2> &regions)
     {
-        const QSignalBlocker lock1(&threshold), lock2(&refitDirection);
+        const QSignalBlocker lock1(&threshold);
         const auto &o=regions[1];
         auxiliary=regions[0];
+        auxiliary->lowerSlopeSign=0;
         box=QRect(o.firstColumn,o.firstRow,o.endColumn-o.firstColumn,o.endRow-o.firstRow);
         threshold.setValue(o.minPeak);
-        refitDirection.setCurrentIndex(o.lowerSlopeSign>0?0:1);
         recordedResults=true;
         startControls.hide();
         transport.show();
@@ -534,26 +526,25 @@ private:
     void analyzeTracking()
     {
         setBusy(true);
-        const int sign = refitDirection.currentData().toInt();
         const double peak = threshold.value();
         report(QString("正在分析 %1 帧跟踪原图…").arg(frames.size()));
-        const weld::FitOptions opt{box.y(),box.bottom()+1,sign,peak,box.x(),box.right()+1};
-        replayWatcher.setFuture(QtConcurrent::run([input = frames, sign, opt, aux=auxiliary]() -> ReplayOutcome {
+        const weld::FitOptions opt{box.y(),box.bottom()+1,0,peak,box.x(),box.right()+1};
+        replayWatcher.setFuture(QtConcurrent::run([input = frames, opt, aux=auxiliary]() -> ReplayOutcome {
             try {
-                return {QJsonObject{{"refit", sign}, {"frames", analyzeTracks(input,opt,aux)}}, {}};
+                return {QJsonObject{{"refit", true}, {"frames", analyzeTracks(input,opt,aux)}}, {}};
             } catch (const std::exception &e) {
-                return {QJsonObject{{"refit", sign}}, "分析失败。" + QString::fromUtf8(e.what())};
+                return {QJsonObject{{"refit", true}}, "分析失败。" + QString::fromUtf8(e.what())};
             }
         }));
     }
 
-    void showRecordedResultsTable(QJsonArray rows, const QString &manifestError, int recalculated = 0)
+    void showRecordedResultsTable(QJsonArray rows, const QString &manifestError, bool recalculated = false)
     {
         const int oldRow = table.currentRow();
         const int selected = recalculated && oldRow >= 0 && oldRow < tableResults.size()
             ? tableResults.at(oldRow).toObject()["pair"].toInt() : -1;
         int found = 0, stable = 0;
-        bool tracking = recalculated != 0;
+        bool tracking = recalculated;
         missedStarts.clear();
         bool previousFound = true;
         for (int index = 0; index < rows.size(); ++index) {
@@ -576,20 +567,31 @@ private:
         }
         tableResults = std::move(rows);
         const int missed = tableResults.size() - found;
-        const int sign = recalculated ? recalculated : recordedDirection(activeFolder);
+        const auto lastResult = tableResults.isEmpty() ? QJsonObject{} : tableResults.last().toObject();
+        const auto directionText = [&](const char *key) -> QString {
+            const int dir=lastResult[key].toInt();
+            return dir>0 ? "向右" : dir<0 ? "向左" : "未锁定";
+        };
         const QString source = recalculated ? "当前算法" : "仅显示采集时记录";
         analysisSource=source;
         const bool isTracking=recalculated || QFileInfo(recordedAnalysisPath(activeFolder)).fileName()=="path_points.csv";
         reportAction->setEnabled(isTracking && !tableResults.isEmpty());
         simulateAction->setEnabled(isTracking && stable>0 && tableResults.first().toObject().contains("fit_ms"));
-        const QString orientation = !sign ? "" : (sign > 0 ? " · 下半向右" : " · 下半向左");
+        QString orientation;
+        if (lastResult.contains("locked_direction")) {
+            orientation = " · 自动判向 " + directionText("locked_direction");
+            if (auxiliary) orientation = " · 跟踪线" + directionText("locked_direction")
+                                      + "，起点线" + directionText("aux_locked_direction");
+        } else if (const int sign = recordedDirection(activeFolder)) {
+            orientation = sign>0 ? " · 原设置向右" : " · 原设置向左";
+        }
         QString summary = source + orientation + QString("　共 %1 帧，检出 %2 帧，未检出 %3 帧。")
                               .arg(tableResults.size()).arg(found).arg(missed);
-        for (QWidget *control : std::array<QWidget *,4>{&refitDirection, &threshold, &compare, &traces})
-            control->setVisible(recalculated != 0);
-        compare.setEnabled(recalculated != 0);
+        for (QWidget *control : std::array<QWidget *,3>{&threshold, &compare, &traces})
+            control->setVisible(recalculated);
+        compare.setEnabled(recalculated);
         if (!found && recalculated)
-            summary += " 可调整下半条纹方向。";
+            summary += " 请检查选区内的上下两段条纹和灰度阈值。";
         if (!manifestError.isEmpty())
             summary += " " + manifestError;
         if (recalculated)
@@ -719,16 +721,15 @@ private:
     {
         stopPlayback();
         beforeCompare=status.text();
-        const int sign=refitDirection.currentData().toInt();
         const double peak=threshold.value();
         setBusy(true);
-        report("正在对比方向和阈值，原图与记录保持不变…");
-        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,sign,peak,previous=beforeCompare]() -> ReplayOutcome {
+        report("正在自动判向并对比灰度阈值，原图与记录保持不变…");
+        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,peak,previous=beforeCompare]() -> ReplayOutcome {
             try {
-                QStringList lines{"方向 / 阈值　单帧检出　稳定跟踪　最长连续稳定段"};
-                for(const auto [side,level]:std::array<std::pair<int,double>,4>{{{sign,std::max(1.,peak*.75)},
-                    {sign,peak},{sign,std::min(255.,peak*1.5)},{-sign,peak}}}) {
-                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,side,level,region.x(),region.right()+1});
+                QStringList lines{"自动判向 / 阈值　单帧检出　稳定跟踪　最长连续稳定段"};
+                for (double level : {std::max(1.,peak*.75),peak,std::min(255.,peak*1.5)}) {
+                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,0,level,region.x(),region.right()+1});
+                    const int side = rows.isEmpty() ? 0 : rows.last().toObject()["locked_direction"].toInt();
                     int total=0,stable=0,run=0,best=0;
                     for(const auto &item:rows) {
                         const auto row=item.toObject();
@@ -739,7 +740,7 @@ private:
                         best=std::max(best,run);
                     }
                     lines << QString("%1 / %2　　 %3 / %4　　 %5　　 %6")
-                        .arg(side>0?"右":"左").arg(level).arg(total).arg(rows.size()).arg(stable).arg(best);
+                        .arg(side>0?"右":side<0?"左":"未锁定").arg(level).arg(total).arg(rows.size()).arg(stable).arg(best);
                 }
                 lines<<"检出数量只供比较，请查看原图核实误检。";
                 return {QJsonObject{{"comparison",lines.join("\n")}},{}};
@@ -797,7 +798,7 @@ private:
                 const auto mode=data["mode"].toString();
                 const QStringList fields{name,mode=="track"?"跟踪":mode=="find_start"?"找起点":"采集",
                     data["requested_exposure_us"].toVariant().toString(),data["requested_gain_db"].toVariant().toString(),
-                    csv.isEmpty()?"—":data["lower_slope_sign"].toInt()>0?"右":"左",counts};
+                    csv.isEmpty()?"—":data["stripe_direction"]=="auto"?"自动":data["lower_slope_sign"].toInt()>0?"右":data["lower_slope_sign"].toInt()<0?"左":"—",counts};
                 const int i=list.rowCount();list.insertRow(i);
                 for(int j=0;j<fields.size();++j)list.setItem(i,j,new QTableWidgetItem(fields[j]));
             }
@@ -825,7 +826,7 @@ private:
         }
         const int begin = first.value();
         const int end = last.value();
-        const weld::FitOptions options{roiTop.value(), roiBottom.value(), direction.currentData().toInt()};
+        const weld::FitOptions options{roiTop.value(), roiBottom.value(), 0};
         setBusy(true);
         report("正在读取原图并拟合条纹…");
         replayWatcher.setFuture(QtConcurrent::run([recording = frames, begin, end, options]() -> ReplayOutcome {
@@ -853,7 +854,7 @@ private:
         last.setRange(begin, end);
         first.setValue(begin);
         last.setValue(end);
-        report(QString("已加载 %1 帧。请根据原图确认拟合行范围和条纹方向。").arg(frames.size()));
+        report(QString("已加载 %1 帧。请确认拟合行范围，条纹方向自动判断。").arg(frames.size()));
         showTable(first.value(), -1, false);
     }
 
@@ -872,7 +873,8 @@ private:
         } else {
             summary = result["message"].toString();
         }
-        summary = result["entry_method"].toString() + " · " + summary;
+        const int sign=tableResults.isEmpty()?0:tableResults.last().toObject()["locked_direction"].toInt();
+        summary = result["entry_method"].toString() + (sign>0?" · 自动判向 向右 · ":sign<0?" · 自动判向 向左 · ":" · ") + summary;
         report(summary + QString("分析 %1 帧，读图与拟合中位耗时 %2 ms/帧。")
                        .arg(tableResults.size()).arg(result["median_fit_ms"].toDouble(), 0, 'f', 0));
         showTable(candidate, confirmation, true);
@@ -955,10 +957,14 @@ private:
             caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
             if(!traces.isHidden() && traces.isChecked() && !box.isEmpty() && !preview.currentImage().isNull()) {
                 const auto gray=preview.currentImage().convertToFormat(QImage::Format_Grayscale8);
-                const weld::FitOptions opt{row["top"].toInt(box.y()),row["bottom"].toInt(box.bottom()+1),refitDirection.currentData().toInt(),threshold.value(),box.x(),box.right()+1};
+                const weld::FitOptions opt{row["top"].toInt(box.y()),row["bottom"].toInt(box.bottom()+1),row["search_sign"].toInt(),threshold.value(),box.x(),box.right()+1};
                 if(gray.rect().contains(box)) {
                     const cv::Mat mat(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
-                    const auto fit=weld::detectJoint(mat,opt);
+                    auto fit=weld::detectJoint(mat,opt);
+                    if (row["reason"]=="ambiguous_direction") {
+                        fit.point.reset();
+                        fit.reason="ambiguous_direction";
+                    }
                     const auto point=fit.point?fit.point:fit.rejected;
                     preview.showImage(gray,point?QPointF(point->u,point->v):QPointF(),point.has_value());
                     preview.showFit(fit);
@@ -1037,12 +1043,11 @@ private:
     QRect box;
     QPushButton back, forward;
     QLabel counter;
-    QComboBox refitDirection, speed;
+    QComboBox speed;
     QLabel analysis;
     int entryRow = -1, stableRow = -1;
     QTimer playbackTimer, refreshTimer;
     QSpinBox first, last, roiTop, roiBottom;
-    QComboBox direction;
     QLabel status, caption;
     QTableWidget table;
     ImagePreview preview;

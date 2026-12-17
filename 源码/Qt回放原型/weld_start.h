@@ -18,7 +18,7 @@ struct FitOptions
 {
     int firstRow = 950;
     int endRow = 1450;
-    int lowerSlopeSign = 1;
+    int lowerSlopeSign = 0; // 0 searches both sides. +/-1 restricts the fit after a stable lock.
     double minPeak = 24;
     int firstColumn = 0;
     int endColumn = 0; // Zero uses the right edge of the image.
@@ -36,6 +36,7 @@ struct JointFit
     double maxFitRmse = 0;
     double upperSlope = 0, lowerSlope = 0;
     int nearSupport = -1;
+    int lockedDirection = 0;
     std::optional<PixelPoint> rejected;
     std::vector<PixelPoint> samples;
 };
@@ -80,8 +81,9 @@ struct TrackingSample {
 
 class AdaptiveTracker {
 public:
-    TrackingSample push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds);
+    TrackingSample push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds, bool allowLocal = true);
 private:
+    int lockedDirection = 0, previousDirection = 0;
     TrackGate gate;
     TrackContinuity continuity;
     std::optional<PixelPoint> anchor;

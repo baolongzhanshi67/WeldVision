@@ -74,6 +74,30 @@ int main(int argc, char **argv)
     QTextStream log(stdout);
     using namespace weld;
     testPlane();
+    const FitOptions box{0,440,0,24,0,520};
+    cv::Mat left(440,520,CV_8U,cv::Scalar(0));
+    cv::line(left,{260,0},{260,200},cv::Scalar(220),5);
+    auto right=left.clone();
+    cv::line(left,{260,200},{55,439},cv::Scalar(220),5);
+    cv::line(right,{260,200},{465,439},cv::Scalar(220),5);
+    cv::Mat fork;
+    cv::max(left,right,fork);
+    const auto conflict=detectJoint(fork,box);
+    require(!conflict.point && std::string(conflict.reason)=="ambiguous_direction","fork must be ambiguous");
+    AdaptiveTracker line;
+    require(!line.push(left,box,true,.1).stable && !line.push(right,box,true,.2).stable
+             && !line.push(left,box,true,.3).stable,"mixed directions cannot confirm");
+    for(int n=4;n<=6;n++){
+        const auto r=line.push(left,box,true,n*.1);
+        require(r.stable==(n==6) && r.fit.lockedDirection==(n==6?-1:0),"left lock after three");
+    }
+    require(!line.push(right,box,true,.7).fit.point,"do not switch to reflection");
+    require(!line.push(cv::Mat::zeros(left.size(),CV_8U),box,true,.8).fit.point,"blank");
+    AdaptiveTracker nextScan;
+    for(int n=1;n<=3;n++) {
+        const auto r=nextScan.push(right,box,true,n*.1,false);
+        require(r.fit.lockedDirection==(n==3?1:0),"start scan independent lock");
+    }
     const auto test = [](std::string pattern, int gap = -1, double duration = 0) {
         AutoEntryDetector d;
         int n = 0;
@@ -110,6 +134,13 @@ int main(int argc, char **argv)
     require(!gate.push({},true,.4) && !gate.push(p,true,.5) && !gate.push(p,true,.6), "lost track");
     require(!gate.push(p,false,.7) && !gate.push(p,true,.8) && !gate.push(p,true,1.2), "missing id or time gap");
     require(!gate.push(p,true,1.3) && !gate.push(PixelPoint{10,19},true,1.4), "jump");
+    QTemporaryFile locked;
+    require(locked.open(),"temporary direction csv");
+    locked.write("index,frame_id,elapsed_s,event,u_px,v_px,locked_direction,aux_locked_direction\n"
+                 "1,7,0.1,track_stable,200,151,-1,1\n");
+    locked.close();
+    auto parsed=loadRecordedAnalysis(locked.fileName()).first().toObject();
+    require(parsed["locked_direction"].toInt()==-1 && parsed["aux_locked_direction"].toInt()==1,"saved directions");
     QTemporaryFile file;
     require(file.open(), "temporary csv");
     file.write("index,frame_id,elapsed_s,event,u_px,v_px,track_stable\n"
@@ -141,11 +172,13 @@ int main(int argc, char **argv)
         const auto folder = root.filePath(name);
         if(name.contains("_171544_")||name.contains("_184356_")){
             const auto images=loadRecordedFrames(folder);
-            const auto dual=analyzeTracks(images,{720,1440,-1,24,1300,2230},FitOptions{720,1440,1,24,540,1300});
+            const auto dual=analyzeTracks(images,{720,1440,0,24,1300,2230},FitOptions{720,1440,0,24,540,1300});
             int both=0;
             for(const auto &r:dual){
                 const auto row=r.toObject();
                 require(row["u"].isDouble()&&row["aux_u"].isDouble(),"dual detection");
+                if (both || row["track_stable"].toBool())
+                    require(row["locked_direction"].toInt()==-1 && row["aux_locked_direction"].toInt()==1,"independent direction lock");
                 both+=row["track_stable"].toBool() && row["aux_stable"].toBool();
             }
             require(both==dual.size()-2,"dual stable count");
@@ -166,12 +199,15 @@ int main(int argc, char **argv)
         if (QDir(folder).exists("frames.csv")) {
             const auto frames = loadRecordedFrames(folder);
             if (expected) {
-                const auto start=replayFrames(frames,1,50,{200,1687,1,24,598,1984});
+                const auto start=replayFrames(frames,1,50,{200,1687,0,24,598,1984});
                 require(start["entry_method"]=="从缝外进入" && start["candidate_frame"].toInt()==expected &&
                         start["confirmation_frame"].toInt()==expected+2,"start ROI vs hand-push recording");
                 log << " start ROI OK";
             }
-            const auto rows = refitRecording(folder, frames, recordedDirection(folder));
+            const auto rows = refitRecording(folder, frames, 0);
+            double ms=0;
+            for(const auto &item:rows) ms+=item.toObject()["fit_ms"].toDouble();
+            log << " avg_ms=" << ms/rows.size() << Qt::flush;
             require(rows.size() == original.size(), "frame count");
             weld::TrackGate gate;
             int stableCount=0;
@@ -193,10 +229,16 @@ int main(int argc, char **argv)
                     require(!p && fit.rejected && fit.rejected->u==b["u"].toDouble() && fit.rejected->v==b["v"].toDouble(),"gap not rejected");
                     continue;
                 }
+                if (name.contains("_181210_")) {
+                    require(p.has_value() && !b["u"].isDouble(),"wrong historical direction auto recovery");
+                    if(i>=2) require(a["locked_direction"].toInt()==1,"right lock");
+                    continue;
+                }
                 for (auto key : {"u","v","pair","device_id"})
                     require(a[key] == b[key], "pixel/ID regression");
             }
             require(replayStart(rows).confirmationSequence == entry.confirmationSequence, "raw vs CSV");
+            if(name.contains("_181734_")) require(stableCount==79 && rows.last().toObject()["locked_direction"].toInt()==1,"hand right lock");
             log << " checked=" << rows.size()<<" stable="<<stableCount;
             if(name.contains("_181734_")) {
                 TimingOptions opts;
@@ -232,11 +274,14 @@ int main(int argc, char **argv)
             }
             if (name.contains("_181210_")) {
                 const auto fixed = refitRecording(folder, frames, 1);
+                for (int i=0;i<fixed.size();++i)
+                    for(auto key:{"u","v"}) require(fixed[i].toObject()[key]==rows[i].toObject()[key],"auto vs explicit");
                 int valid = 0;
                 for (const auto &r : fixed)
                     valid += r.toObject()["u"].isDouble();
                 require(valid == 30 && !replayStart(fixed).candidate, "direction change");
-                log << " reversed direction hits=" << valid;
+                require(stableCount==28,"auto recovery stable count");
+                log << " auto direction hits=" << valid;
             }
         }
         log << Qt::endl;

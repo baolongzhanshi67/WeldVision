@@ -133,9 +133,9 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
             frame["aux_u"] = fields.value(auxCol).toDouble();
             frame["aux_v"] = fields.value(header.indexOf("aux_v")).toDouble();
         }
-        for (auto key : {"search","fit_ms","review"}) {
+        for (auto key : {"search","fit_ms","review","locked_direction","aux_locked_direction"}) {
             const auto col=header.indexOf(key);
-            if (col>=0) frame[key] = QString(key)=="fit_ms" ? QJsonValue(fields.value(col).toDouble()) : QJsonValue(fields.value(col));
+            if (col>=0) frame[key] = QString(key).endsWith("_direction") ? QJsonValue(fields.value(col).toInt()) : QString(key)=="fit_ms" ? QJsonValue(fields.value(col).toDouble()) : QJsonValue(fields.value(col));
         }
         // The live start detector appends its confirmation to the earlier candidate frame.
         frames.insert(number, frame);
@@ -162,7 +162,7 @@ QString entryMessage(const weld::EntryResult &entry)
     case weld::EntryStatus::Discontinuous: return "帧号或时间不连续，请保持连续采集并重新扫描。";
     case weld::EntryStatus::InsufficientInitialBaseline: return "初始参照不足。请先保持条纹清晰、位置稳定，再扫过起点。";
     case weld::EntryStatus::NoObservedTransition:
-        return entry.mode == weld::EntryMode::Shift ? "已有折点，但未检测到足够的位置变化。" : "有条纹，但未见折点出现。请检查方向和扫描范围。";
+        return entry.mode == weld::EntryMode::Shift ? "已有折点，但未检测到足够的位置变化。" : "有条纹，但未见折点出现。请检查选区和扫描范围。";
     case weld::EntryStatus::TransitionNotConfirmed: return "变化后未连续稳定，请核对跳点、遮挡或窗口结束位置。";
     case weld::EntryStatus::ProcessingCrossesDeadline: return "处理超出 5 秒窗口。";
     default: return "已连续确认视觉起点候选。";
@@ -225,6 +225,8 @@ QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::F
         QJsonObject row{{"pair", frame.number}, {"device_id", frame.deviceId}, {"arrival_s", frame.elapsedSeconds},
                         {"reason", fit.point ? (stable?"track_stable":"track_pending") : fit.reason}};
         row["search"] = sample.scope;
+        row["search_sign"] = sample.searched.lowerSlopeSign;
+        row["locked_direction"] = fit.lockedDirection;
         row["review"] = sample.event;
         row["top"] = sample.searched.firstRow;
         row["bottom"] = sample.searched.endRow;
@@ -236,6 +238,7 @@ QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::F
                 row["aux_u"] = other.fit.point->u;
                 row["aux_v"] = other.fit.point->v;
             }
+            row["aux_locked_direction"] = other.fit.lockedDirection;
             row["aux_stable"] = other.stable;
             row["fit_ms"] = sample.milliseconds + other.milliseconds;
         }
@@ -360,10 +363,13 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
     const double deadline = start + 5.0;
     weld::AutoEntryDetector detector;
     QJsonArray rows;
+    weld::AdaptiveTracker fitter;
     std::vector<double> durations;
     for (auto current = begin; current != end + 1 && current->elapsedSeconds <= deadline + 1e-9; ++current) {
         const auto tick = std::chrono::steady_clock::now();
-        const auto fit = fitRecordedFrame(*current, options);
+        const auto image = readGray(*current,false);
+        const bool adjacent = current==begin || current->ordinal==(current-1)->ordinal+1;
+        const auto fit = fitter.push(image,options,adjacent,current->elapsedSeconds-start,false).fit;
         const double duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - tick).count();
         detector.push({current->ordinal, current->elapsedSeconds-start, fit.point, duration},
                       QString::fromLatin1(fit.reason) == "no_supported_two_branch_joint");
@@ -373,6 +379,7 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
             row["u"] = fit.point->u;
             row["v"] = fit.point->v;
         }
+        row["locked_direction"] = fit.lockedDirection;
         rows.append(row);
         durations.push_back(duration);
     }
