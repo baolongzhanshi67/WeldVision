@@ -51,7 +51,9 @@ struct ExperimentFrame
     int auxDirection = 0;
     bool auxActive = false;
     std::optional<weld::PixelPoint> auxiliary;
-    QString search, review;
+    QString search, review, regionMode;
+    weld::FitOptions searched;
+    std::optional<weld::FitOptions> otherSearched;
     double fitMs = 0;
 };
 

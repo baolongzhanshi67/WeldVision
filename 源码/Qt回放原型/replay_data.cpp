@@ -1,4 +1,5 @@
 #include "replay_data.h"
+#include "laser_regions.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -137,6 +138,14 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
             const auto col=header.indexOf(key);
             if (col>=0) frame[key] = QString(key).endsWith("_direction") ? QJsonValue(fields.value(col).toInt()) : QString(key)=="fit_ms" ? QJsonValue(fields.value(col).toDouble()) : QJsonValue(fields.value(col));
         }
+        const int modeCol=header.indexOf("region_mode");
+        if (modeCol>=0) {
+            frame["region_mode"]=fields.value(modeCol);
+            for(auto name:{"left","top","right","bottom","aux_left","aux_top","aux_right","aux_bottom"}){
+                const int col=header.indexOf(name);
+                if(col>=0 && !fields.value(col).isEmpty())frame[name]=fields.value(col).toInt();
+            }
+        }
         // The live start detector appends its confirmation to the earlier candidate frame.
         frames.insert(number, frame);
     }
@@ -215,11 +224,12 @@ QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::F
                          std::optional<weld::FitOptions> auxiliary)
 {
     QJsonArray rows;
-    weld::AdaptiveTracker tracker, auxTracker;
+    weld::LaserTracker tracker;
     int last=0;
     for (const auto &frame : frames) {
         const auto image = readGray(frame, false);
-        const auto sample = tracker.push(image, options, frame.ordinal == last+1, frame.elapsedSeconds);
+        const auto frameSearch = tracker.push(image,options,auxiliary,frame.ordinal==last+1,frame.elapsedSeconds);
+        const auto &sample=frameSearch.primary;
         const auto &fit = sample.fit;
         const bool stable = sample.stable;
         QJsonObject row{{"pair", frame.number}, {"device_id", frame.deviceId}, {"arrival_s", frame.elapsedSeconds},
@@ -230,17 +240,23 @@ QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::F
         row["review"] = sample.event;
         row["top"] = sample.searched.firstRow;
         row["bottom"] = sample.searched.endRow;
-        row["fit_ms"] = sample.milliseconds;
+        row["left"] = sample.searched.firstColumn;
+        row["right"] = sample.searched.endColumn;
+        row["region_mode"] = frameSearch.regions;
+        row["fit_ms"] = frameSearch.milliseconds;
         row["track_stable"] = stable;
-        if (auxiliary) {
-            const auto other = auxTracker.push(image, *auxiliary, frame.ordinal == last+1, frame.elapsedSeconds);
+        if (frameSearch.other) {
+            const auto &other=*frameSearch.other;
+            row["aux_left"]=other.searched.firstColumn;
+            row["aux_top"]=other.searched.firstRow;
+            row["aux_right"]=other.searched.endColumn;
+            row["aux_bottom"]=other.searched.endRow;
             if (other.fit.point) {
                 row["aux_u"] = other.fit.point->u;
                 row["aux_v"] = other.fit.point->v;
             }
             row["aux_locked_direction"] = other.fit.lockedDirection;
             row["aux_stable"] = other.stable;
-            row["fit_ms"] = sample.milliseconds + other.milliseconds;
         }
         last=frame.ordinal;
         if (fit.point) {

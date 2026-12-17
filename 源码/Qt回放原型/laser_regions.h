@@ -16,4 +16,21 @@ struct RegionProposal {
 
 RegionProposal proposeLaserRegions(const cv::Mat &image, std::array<double,2> minimumPeaks = {24,24});
 
+struct FrameSearch {
+    TrackingSample primary;
+    std::optional<TrackingSample> other;
+    const char *regions = "fixed";
+    double milliseconds = 0;
+};
+
+// One instance per run. Saved boxes define identities, never mutable global state.
+class LaserTracker {
+public:
+    FrameSearch push(const cv::Mat &gray, const FitOptions &seed, const std::optional<FitOptions> &other,
+                     bool adjacent, double seconds, bool findStart=false);
+private:
+    AdaptiveTracker primary, secondary;
+    std::optional<std::array<FitOptions,2>> lastBoxes;
+};
+
 } // namespace weld

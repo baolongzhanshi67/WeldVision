@@ -39,7 +39,13 @@ inline QString reviewLabel(const QString &event) {
     return {};
 }
 inline QString searchLabel(const QString &scope) {
-    return scope=="local" ? "跟随" : scope=="retry" ? "原区复查" : "原选区";
+    return scope=="hold" ? "暂停出点" : scope=="local" ? "局部跟随" : scope=="retry" ? "扩大复查" : "全区搜索";
+}
+inline QString regionLabel(const QString &mode) {
+    if(mode=="outside")return "已跟出原框";
+    if(mode=="follow")return "双框跟随";
+    if(mode=="hold")return "双线不明确，暂停出点";
+    return {};
 }
 QRect recordedAnalysisRegion(const QString &folder);
 weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options,

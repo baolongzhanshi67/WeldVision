@@ -81,7 +81,9 @@ struct TrackingSample {
 
 class AdaptiveTracker {
 public:
-    TrackingSample push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds, bool allowLocal = true);
+    TrackingSample push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds,
+                        bool allowLocal = true, std::optional<PixelPoint> stripe = {}, double slope = 0);
+    TrackingSample missing(const FitOptions &box, bool adjacent, double seconds);
 private:
     int lockedDirection = 0, previousDirection = 0;
     TrackGate gate;

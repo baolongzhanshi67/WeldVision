@@ -69,6 +69,77 @@ static void testPlane()
     QTextStream(stdout)<<"Synthetic plane RMS="<<r.rms<<" holdout="<<r.heldOutMax<<" reconstructed z="<<p->z<<Qt::endl;
 }
 
+// Reposition real pixels inside a same-size test frame. No depth model and
+// no interpolation: this test only establishes recovery from image displacement.
+static void testMovingRegions(const cv::Mat &image,const weld::RegionProposal &p)
+{
+    using namespace weld;
+    const auto shifted=[&](int dx,int dy) {
+        cv::Mat out=cv::Mat::zeros(image.size(),image.type());
+        const auto target=cv::Rect(dx,dy,image.cols,image.rows)&cv::Rect(0,0,image.cols,image.rows);
+        image(target-cv::Point(dx,dy)).copyTo(out(target));
+        return out;
+    };
+    const auto moved=shifted(-550,410);
+    int tested=0;
+    for(bool start:{false,true}) for(int side:{0,1}){
+        LaserTracker tracker;
+        const auto push=[&](const cv::Mat &im, int frame) {
+            return tracker.push(im,p.boxes[side],p.boxes[1-side],true,frame*.1,start);
+        };
+        const auto checkPoint=[&](const TrackingSample &r,int i,int dx,int dy){
+            require(r.fit.point && std::abs(r.fit.point->u-p.joints[i].u-dx)<1 &&
+                    std::abs(r.fit.point->v-p.joints[i].v-dy)<1,"displacement or line identity");
+            require(r.fit.point->u>=r.searched.firstColumn && r.fit.point->u<r.searched.endColumn &&
+                    r.fit.point->v>=r.searched.firstRow && r.fit.point->v<r.searched.endRow,"full frame coordinates");
+        };
+        for(int n=1;n<=3;n++)require(push(image,n).primary.stable==(n==3),"base confirmation");
+        for(int n=4;n<=6;n++){
+            const auto sample=push(moved,n);
+            require(sample.other && std::string(sample.regions)=="outside","recovery outside saved boxes");
+            require(sample.primary.stable==(n==6) && sample.other->stable==(n==6),"jump clears stability");
+            checkPoint(sample.primary,side,-550,410);
+            checkPoint(*sample.other,1-side,-550,410);
+            ++tested;
+        }
+        cv::Mat only=moved.clone();
+        only.colRange(0,830).setTo(0);
+        const auto held=push(only,7);
+        require(std::string(held.regions)=="hold" && !held.primary.fit.point && !held.other->fit.point,"missing stripe freezes pair");
+        for(int n=8;n<=10;n++){
+            const auto sample=push(moved,n);
+            require(sample.primary.stable==(n==10),"reacquire after loss");
+        }
+        if (!start && !side) {
+            for(int n=11;n<=30;++n){
+                const auto sample=push(shifted(-550+5*(n-10),410+3*(n-10)),n);
+                require(sample.primary.stable && sample.other->stable,"continuous follow");
+                checkPoint(sample.primary,0,-550+5*(n-10),410+3*(n-10));
+            }
+        }
+    }
+    LaserTracker distance;
+    for(int n=0;n<=40;n++){
+        const int d=n*5;
+        cv::Mat pair=cv::Mat::zeros(image.size(),image.type());
+        // Two upper stripes move towards each other, changing the separation by 400 px.
+        const int split=1430;
+        image.colRange(0,split-d).copyTo(pair.colRange(d,split));
+        image.colRange(split+d,image.cols).copyTo(pair.colRange(split,image.cols-d));
+        const auto sample=distance.push(pair,p.boxes[1],p.boxes[0],true,.1*n);
+        require(sample.other && sample.primary.fit.point && sample.other->fit.point &&
+                std::abs(sample.primary.fit.point->u-p.joints[1].u+d)<1 &&
+                std::abs(sample.other->fit.point->u-p.joints[0].u-d)<1,"moving separation");
+        require(sample.primary.stable==(n>=2) && sample.other->stable==(n>=2),"changing separation continuity");
+    }
+    for(int i=1;i<=7;i++){
+        const auto lost=distance.push(cv::Mat::zeros(image.size(),image.type()),p.boxes[1],p.boxes[0],true,4+.1*i);
+        require(!lost.primary.stable && !lost.primary.fit.point && std::string(lost.primary.event)!="end_review","hold is not an endpoint");
+    }
+    QTextStream(stdout)<<"Variable spacing: 41 frames, 400 px change OK"<<Qt::endl;
+    QTextStream(stdout)<<"Displacement -550/+410: "<<tested<<" role and mode cases plus 20 moving frames OK"<<Qt::endl;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -141,6 +212,14 @@ int main(int argc, char **argv)
     require(!gate.push({},true,.4) && !gate.push(p,true,.5) && !gate.push(p,true,.6), "lost track");
     require(!gate.push(p,false,.7) && !gate.push(p,true,.8) && !gate.push(p,true,1.2), "missing id or time gap");
     require(!gate.push(p,true,1.3) && !gate.push(PixelPoint{10,19},true,1.4), "jump");
+    QTemporaryFile motion;
+    require(motion.open(),"temporary motion csv");
+    motion.write("index,frame_id,elapsed_s,event,u_px,v_px,region_mode,left,top,right,bottom,aux_left,aux_top,aux_right,aux_bottom\n"
+                 "1,7,0.1,track_stable,200,151,outside,50,80,300,500,301,100,700,510\n");
+    motion.close();
+    const auto dynamicBox=loadRecordedAnalysis(motion.fileName()).first().toObject();
+    require(dynamicBox["region_mode"]=="outside" && dynamicBox["left"].toInt()==50 &&
+            dynamicBox["aux_bottom"].toInt()==510,"recorded dynamic box");
     QTemporaryFile locked;
     require(locked.open(),"temporary direction csv");
     locked.write("index,frame_id,elapsed_s,event,u_px,v_px,locked_direction,aux_locked_direction\n"
@@ -194,7 +273,10 @@ int main(int argc, char **argv)
                 require(proposal.status==RegionStatus::Found && proposal.boxes[0].endColumn<=proposal.boxes[1].firstColumn,
                         "two distinct automatic regions");
                 require(proposal.joints[0].u<1300 && proposal.joints[1].u>1300,"physical left/right order");
-                if(frame.number==images.front().number) initial=proposal;
+                if(frame.number==images.front().number) {
+                    initial=proposal;
+                    if(name.contains("_171544_"))testMovingRegions(image,initial);
+                }
                 ++dualFrames;
             }else{
                 require(proposal.status!=RegionStatus::Found,"false pair on single stripe");
@@ -211,6 +293,9 @@ int main(int argc, char **argv)
                     maxDelta=std::max(maxDelta,std::abs(dual[i].toObject()[key].toDouble()-reference[i].toObject()[key].toDouble()));
             log<<"vs manual max pixel delta "<<maxDelta<<Qt::endl;
             require(maxDelta<.001,"fixed automatic boxes vs reference boxes");
+            double totalMs=0;
+            for (const auto &r:dual) totalMs+=r.toObject()["fit_ms"].toDouble();
+            log<<"mean dual ms="<<totalMs/dual.size()<<Qt::endl;
             int both=0;
             for(const auto &r:dual){
                 const auto row=r.toObject();

@@ -31,6 +31,8 @@ QString recordedStatus(const QJsonObject &row)
     const auto reason = row["reason"].toString();
     static const QHash<QString, QString> labels{
         {"joint", "单帧检出"},
+        {"uncertain_pair","双线位置不明确"},
+        {"stripe_mismatch","折点偏离亮带"},
         {"ambiguous_direction", "方向不明确，跳过本帧"},
         {"track_stable","稳定跟踪"},
         {"track_pending","候选 · 待确认"},
@@ -434,7 +436,8 @@ private:
             if (extra.size()==6 && recordedResults)
                 auxiliary = weld::FitOptions{extra[0].toInt(),extra[1].toInt(),0,extra[3].toDouble(),
                                              extra[4].toInt(),extra[5].toInt()};
-            dualAction->setEnabled(!frames.empty() && !QFileInfo(analysisPath).fileName().startsWith("start_points"));
+            startRecording=QFileInfo(analysisPath).fileName().startsWith("start_points");
+            dualAction->setEnabled(!frames.empty() && !startRecording);
             originalRows = std::move(analysisRows);
             if (!recordedResults) {
                 showManifest();
@@ -481,14 +484,24 @@ private:
         setBusy(false);
     }
 
-    void showAnalysisRegions()
+    void showAnalysisRegions(const QJsonObject &row={})
     {
         QRect other;
         if (auxiliary) {
             const auto &o = *auxiliary;
             other = QRect(o.firstColumn, o.firstRow, o.endColumn-o.firstColumn, o.endRow-o.firstRow);
         }
-        preview.showRegions({other,box});
+        auto primary=box;
+        if (row.contains("left") && (row.contains("aux_left") || startRecording)) {
+            const auto region=[&](QString prefix) {
+                const int x=row[prefix+"left"].toInt(), y=row[prefix+"top"].toInt();
+                return QRect(x,y,row[prefix+"right"].toInt()-x,row[prefix+"bottom"].toInt()-y);
+            };
+            primary=region("");
+            if(row.contains("aux_left"))other=region("aux_");
+        }
+        if (startRecording) preview.showRegions({primary,other});
+        else preview.showRegions({other,primary});
     }
 
     void configureDual()
@@ -580,7 +593,7 @@ private:
         QString orientation;
         if (lastResult.contains("locked_direction")) {
             orientation = " · 自动判向 " + directionText("locked_direction");
-            if (auxiliary) orientation = " · 跟踪线" + directionText("locked_direction")
+            if (auxiliary && !startRecording) orientation = " · 跟踪线" + directionText("locked_direction")
                                       + "，起点线" + directionText("aux_locked_direction");
         } else if (const int sign = recordedDirection(activeFolder)) {
             orientation = sign>0 ? " · 原设置向右" : " · 原设置向左";
@@ -598,7 +611,7 @@ private:
             summary += QString(" 阈值 %1，").arg(threshold.value());
         if (tracking)
             summary += QString("稳定跟踪 %1 帧。").arg(stable);
-        if(auxiliary) {
+        if(auxiliary && !startRecording) {
             int both=0;
             for(const auto &r : tableResults)
                 both += hasPixelPoint(r.toObject()) && r.toObject()["aux_u"].isDouble();
@@ -611,6 +624,13 @@ private:
                 break;
             }
         }
+        int outside=0,held=0;
+        for (const auto &item:tableResults) {
+            const auto flag=item.toObject()["region_mode"].toString();
+            outside+=flag=="outside";
+            held+=flag=="hold";
+        }
+        if(outside||held)summary+=QString(" 框外检出 %1 帧，双线不明确 %2 帧。").arg(outside).arg(held);
         report(summary, manifestError.isEmpty() && found > 0 ? Severity::Info : Severity::Warning);
         summarizeScan();
         play.setEnabled(tableResults.size() > 1);
@@ -724,11 +744,11 @@ private:
         const double peak=threshold.value();
         setBusy(true);
         report("正在自动判向并对比灰度阈值，原图与记录保持不变…");
-        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,peak,previous=beforeCompare]() -> ReplayOutcome {
+        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,peak,previous=beforeCompare,aux=auxiliary]() -> ReplayOutcome {
             try {
                 QStringList lines{"自动判向 / 阈值　单帧检出　稳定跟踪　最长连续稳定段"};
                 for (double level : {std::max(1.,peak*.75),peak,std::min(255.,peak*1.5)}) {
-                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,0,level,region.x(),region.right()+1});
+                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,0,level,region.x(),region.right()+1},aux);
                     const int side = rows.isEmpty() ? 0 : rows.last().toObject()["locked_direction"].toInt();
                     int total=0,stable=0,run=0,best=0;
                     for(const auto &item:rows) {
@@ -950,6 +970,7 @@ private:
         const bool hasPoint = hasPixelPoint(row);
         preview.showFrame(file, {row["u"].toDouble(), row["v"].toDouble()}, hasPoint);
         if (recordedResults) {
+            showAnalysisRegions(row);
             const QString detail = hasPoint
                 ? QString("折点 (%1, %2) px").arg(row["u"].toDouble(), 0, 'f', 1).arg(row["v"].toDouble(), 0, 'f', 1)
                 : recordedStatus(row);
@@ -957,13 +978,14 @@ private:
             caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
             if(!traces.isHidden() && traces.isChecked() && !box.isEmpty() && !preview.currentImage().isNull()) {
                 const auto gray=preview.currentImage().convertToFormat(QImage::Format_Grayscale8);
-                const weld::FitOptions opt{row["top"].toInt(box.y()),row["bottom"].toInt(box.bottom()+1),row["search_sign"].toInt(),threshold.value(),box.x(),box.right()+1};
-                if(gray.rect().contains(box)) {
+                const weld::FitOptions opt{row["top"].toInt(box.y()),row["bottom"].toInt(box.bottom()+1),row["search_sign"].toInt(),threshold.value(),row["left"].toInt(box.x()),row["right"].toInt(box.right()+1)};
+                const QRect area(opt.firstColumn,opt.firstRow,opt.endColumn-opt.firstColumn,opt.endRow-opt.firstRow);
+                if(gray.rect().contains(area) && !area.isEmpty() && row["region_mode"]!="hold") {
                     const cv::Mat mat(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
                     auto fit=weld::detectJoint(mat,opt);
-                    if (row["reason"]=="ambiguous_direction") {
+                    if (row["reason"]=="ambiguous_direction" || row["reason"]=="stripe_mismatch") {
                         fit.point.reset();
-                        fit.reason="ambiguous_direction";
+                        fit.reason=row["reason"]=="stripe_mismatch"?"stripe_mismatch":"ambiguous_direction";
                     }
                     const auto point=fit.point?fit.point:fit.rejected;
                     preview.showImage(gray,point?QPointF(point->u,point->v):QPointF(),point.has_value());
@@ -972,12 +994,14 @@ private:
                     caption.setText(QString("第 %1 帧 · 拟合详情 · %2　上段 %3 / 下段 %4").arg(number).arg(reason)
                         .arg(fit.upperSupport).arg(fit.lowerSupport)
                         +(fit.nearSupport<0?QString():QString("　近端 %1/20").arg(fit.nearSupport))
-                        +"\n"+stripeQuality(gray,box,threshold.value()));
+                        +"\n"+stripeQuality(gray,area,threshold.value()));
                 }
             }
             if(row["aux_u"].isDouble())
                 preview.showAuxiliary(weld::PixelPoint{row["aux_u"].toDouble(),row["aux_v"].toDouble()});
-            if(row.contains("search"))
+            const auto regionNote=regionLabel(row["region_mode"].toString());
+            if(!regionNote.isEmpty()) caption.setText(caption.text()+"  ·  "+regionNote);
+            if(row.contains("search") && row["region_mode"]!="hold")
                 caption.setText(caption.text()+QString("  ·  %1 %2 ms").arg(searchLabel(row["search"].toString())).arg(row["fit_ms"].toDouble(),0,'f',1));
             nextMiss.setEnabled(nextMissRow() >= 0);
         } else {
@@ -1057,7 +1081,7 @@ private:
     QHash<int, QString> paths;
     std::vector<int> missedStarts;
     QString activeFolder;
-    bool recordedResults = false;
+    bool recordedResults = false, startRecording = false;
     bool playing = false;
 };
 

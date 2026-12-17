@@ -69,7 +69,7 @@ private:
     QFutureWatcher<ExperimentSummary> worker;
     std::atomic_bool stopRequested{false};
     std::atomic_bool markEndRequested{false};
-    QString lastFolder;
+    QString lastFolder, lastRegionMode;
     ExperimentMode mode = ExperimentMode::Preview;
     std::array<weld::FitOptions, 2> fit{};
     std::array<int,2> shownDirections{};

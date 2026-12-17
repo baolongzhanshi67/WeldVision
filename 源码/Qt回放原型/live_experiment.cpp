@@ -1,4 +1,5 @@
 #include "live_experiment.h"
+#include "laser_regions.h"
 
 #include "GalaxyCapture.h"
 #include "replay_data.h"
@@ -118,7 +119,7 @@ public:
                 header += ",track_stable,search,fit_ms,aux_u,aux_v,review,aux_active";
             else
                 header += ",entry_method";
-            header += ",locked_direction,aux_locked_direction";
+            header += ",locked_direction,aux_locked_direction,region_mode,left,top,right,bottom,aux_left,aux_top,aux_right,aux_bottom";
             writeLine(analysis, header + '\n');
         }
         QJsonObject details{
@@ -193,6 +194,12 @@ public:
             line += weld::entryModeName(frame.entryMode);
         }
         line += ',' + QByteArray::number(frame.fit.lockedDirection) + ',' + QByteArray::number(frame.auxDirection);
+        const auto bounds=[](const weld::FitOptions &box) {
+            return QByteArray::number(box.firstColumn)+','+QByteArray::number(box.firstRow)+','+
+                   QByteArray::number(box.endColumn)+','+QByteArray::number(box.endRow);
+        };
+        line+=','+frame.regionMode.toUtf8()+','+bounds(frame.searched)+',';
+        line+=frame.otherSearched?bounds(*frame.otherSearched):QByteArray(",,,");
         writeLine(analysis, line + '\n');
     }
 
@@ -205,25 +212,27 @@ private:
 };
 
 void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, ExperimentFrame &record,
-              weld::AdaptiveTracker &tracker, weld::AdaptiveTracker &auxTracker, bool adjacent)
+              weld::LaserTracker &tracker, bool adjacent)
 {
     const cv::Mat gray(frame.height, frame.width, CV_8UC1, const_cast<std::uint8_t *>(frame.pixels.data()));
-    if (settings.mode == ExperimentMode::Track) {
-        auto sample = tracker.push(gray, settings.fit, adjacent, record.elapsedSeconds);
-        record.fit = std::move(sample.fit);
-        record.stable = sample.stable;
-        record.search = sample.scope;
-        record.review = sample.event;
-        record.fitMs = sample.milliseconds;
-        if (settings.auxiliary) {
-            const auto other = auxTracker.push(gray, *settings.auxiliary, adjacent, record.elapsedSeconds);
-            record.auxActive = true;
-            record.auxDirection = other.fit.lockedDirection;
-            record.auxiliary = other.fit.point;
-            record.fitMs += other.milliseconds;
+    const bool findStart=settings.mode==ExperimentMode::FindStart;
+    auto result=tracker.push(gray,settings.fit,settings.auxiliary,adjacent,record.elapsedSeconds,findStart);
+    record.fit=std::move(result.primary.fit);
+    record.searched=result.primary.searched;
+    record.regionMode=result.regions;
+    record.fitMs=result.milliseconds;
+    record.search=result.primary.scope;
+    if(!findStart){
+        record.stable=result.primary.stable;
+        record.review=result.primary.event;
+    }
+    if (result.other) {
+        record.otherSearched=result.other->searched;
+        if (!findStart) {
+            record.auxActive=true;
+            record.auxDirection=result.other->fit.lockedDirection;
+            record.auxiliary=result.other->fit.point;
         }
-    } else {
-        record.fit = tracker.push(gray, settings.fit, adjacent, record.elapsedSeconds, false).fit;
     }
     const auto &fit = record.fit;
     record.pixel = fit.point;
@@ -267,7 +276,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     ExperimentFiles files;
     int frameCount = 0;
     int validCount = 0, stableCount = 0;
-    weld::AdaptiveTracker tracker, auxTracker;
+    weld::LaserTracker tracker;
     int coordinateCount = 0;
     int discontinuities = 0;
     double firstArrival = 0;
@@ -358,7 +367,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                     throw std::runtime_error("实时图像尺寸与标定文件不一致，请核对相机图像设置。");
                 if (QSize(frame.width, frame.height) != settings.fitImageSize)
                     throw std::runtime_error("当前图像尺寸与框选时不同，请用当前分辨率重新预览并框选。");
-                applyFit(settings, frame, record, tracker, auxTracker, adjacent);
+                applyFit(settings, frame, record, tracker, adjacent);
                 if (!findStart) {
                     stableCount += record.stable;
                     if (record.pixel && !record.stable) {

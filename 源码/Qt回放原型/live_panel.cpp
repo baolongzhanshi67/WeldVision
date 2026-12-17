@@ -30,6 +30,8 @@ QString fitLabel(const QString &status)
     if (status == "joint") return "单帧折点";
     if (status == "track_pending") return "候选 · 待连续确认";
     if (status == "track_stable") return "稳定跟踪";
+    if (status == "uncertain_pair") return "双线位置不明确";
+    if (status == "stripe_mismatch") return "折点偏离亮带";
     if (status == "ambiguous_direction") return "方向不明确，跳过本帧";
     if (status == "upper_branch_gap") return "上段断开，拒绝外推";
     if (status == "start_confirmed") return "位置变化候选（待核实）";
@@ -547,7 +549,7 @@ bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptio
     auto *parameters = new QGridLayout;
     parameters->addWidget(new QLabel("激光线"), 0, 0);
     parameters->addWidget(new QLabel("最低峰值灰度"), 0, 1);
-    parameters->addWidget(new QLabel("下半条纹方向由软件分别判断。\n每次开始采集时重新判断。"),0,2,3,1);
+    parameters->addWidget(new QLabel("两框左右分开后自动跟随亮带。\n单框仍在已选范围内搜索。"),0,2,3,1);
     std::array<QDoubleSpinBox, 2> peak;
     for (int line = 0; line < 2; ++line) {
         configure(peak[line], 1, 255, fit[line].minPeak);
@@ -842,10 +844,13 @@ void LivePanel::start(ExperimentMode requested)
     settings.saveTrackingImages = analyze && trackingImages.isChecked();
     if (analyze) {
         settings.fit = fit[line];
-        if (requested == ExperimentMode::Track && !fitRegion(fit[0]).isEmpty() &&
-            !fitRegion(fit[0]).intersects(fitRegion(fit[1]))) {
-            settings.auxiliary = fit[0];
-            log->add(module(), "双线同帧分析。起点线蓝色标记仅供观察，跟踪线独立出点。");
+        const auto other=fitRegion(fit[1-line]);
+        const auto selected=fitRegion(fit[line]);
+        if (!other.isEmpty() && !other.intersects(selected)) {
+            settings.auxiliary = fit[1-line];
+            if (other.right()<selected.left() || selected.right()<other.left())
+                log->add(module(), "双框跟随已启用。按已确认的左右用途找线，双线位置不明确时暂停出点。");
+            else log->add(module(),"两框在水平方向重叠，本轮保持原选区。",Severity::Warning);
         }
         settings.fitImageSize = regionImageSize;
         settings.calibration = calibration;
@@ -857,6 +862,7 @@ void LivePanel::start(ExperimentMode requested)
     stopRequested = false;
     markEndRequested = false;
     shownDirections = {};
+    lastRegionMode.clear();
     shownPreviewFrame.reset();
     imageCameraSerial = settings.serial;
     sensorView.resetZoom();
@@ -910,24 +916,35 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
             log->add("起点定位",QString("第 %1 帧 · ").arg(frame.index) + label);
         }
     }
+    if (frame.regionMode!=lastRegionMode && !frame.regionMode.isEmpty()) {
+        lastRegionMode=frame.regionMode;
+        if(frame.regionMode!="fixed")
+            log->add(module(),QString("第 %1 帧 · ").arg(frame.index)+regionLabel(frame.regionMode),
+                     frame.regionMode=="hold"?Severity::Warning:Severity::Info);
+    }
     if (!frame.image.isNull()) {
-        if (imageCameraSerial == regionCameraSerial && frame.image.size() == regionImageSize)
-            sensorView.showRegions({fitRegion(fit[0]), fitRegion(fit[1])});
-        else
-            sensorView.showRegions({});
+        const bool match=imageCameraSerial==regionCameraSerial && frame.image.size()==regionImageSize;
+        std::array<QRect,2> areas{};
+        if (match) {
+            areas={fitRegion(fit[0]),fitRegion(fit[1])};
+            if(frame.otherSearched){
+                const int i=mode==ExperimentMode::Track?1:0;
+                areas[i]=fitRegion(frame.searched);
+                areas[1-i]=fitRegion(*frame.otherSearched);
+            }
+        }
+        sensorView.showRegions(areas);
+        deviceView.showRegions(areas);
         const QPointF marker = frame.pixel ? QPointF(frame.pixel->u, frame.pixel->v) : QPointF();
         sensorView.showImage(frame.image, marker, frame.pixel.has_value());
-        deviceView.showRegions(imageCameraSerial == regionCameraSerial && frame.image.size() == regionImageSize
-            ? std::array<QRect,2>{fitRegion(fit[0]),fitRegion(fit[1])} : std::array<QRect,2>{});
         deviceView.showImage(frame.image, marker, frame.pixel.has_value());
         sensorView.showFit(frame.fit);
         deviceView.showFit(frame.fit);
         sensorView.showAuxiliary(frame.auxiliary);
         deviceView.showAuxiliary(frame.auxiliary);
-        const bool match=imageCameraSerial==regionCameraSerial && frame.image.size()==regionImageSize;
         QStringList hints;
         if(match) for(int i=0;i<2;++i) {
-            const auto area=fitRegion(fit[i]);
+            const auto area=areas[i];
             if(!area.isEmpty()) hints << (i?"跟踪线  ":"起点线  ")+stripeQuality(frame.image,area,fit[i].minPeak);
         }
         quality.setText(hints.isEmpty()?"全图  "+stripeQuality(frame.image):hints.join("\n"));
@@ -940,7 +957,7 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
         latest.setText(QString("记录 %1 张，最新帧号 %2，采集后 %3 s%4。").arg(frame.index).arg(frame.deviceId)
                        .arg(value(frame.elapsedSeconds), shown));
     if (!frame.search.isEmpty())
-        latest.setText(latest.text() + QString("  %1 %2 ms").arg(searchLabel(frame.search)).arg(frame.fitMs,0,'f',1)
+        latest.setText(latest.text() + QString("  %1 %2 ms").arg(frame.regionMode=="fixed"?searchLabel(frame.search):regionLabel(frame.regionMode)).arg(frame.fitMs,0,'f',1)
                        + (frame.auxActive ? (frame.auxiliary ? "  起点线检出" : "  起点线未检出") : ""));
     deviceLatest.setText(latest.text());
     const bool candidate = frame.status == "start_confirmed" || frame.status == "appearance_candidate";
