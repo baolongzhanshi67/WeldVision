@@ -1,6 +1,7 @@
 #include "replay_data.h"
 #include "run_log.h"
 #include "live_panel.h"
+#include "tracking_report.h"
 
 #include <QtWidgets>
 #include <QFutureWatcher>
@@ -138,6 +139,22 @@ public:
         sources->addWidget(&openButton);
         history.setText("实验记录");
         sources->addWidget(&history);
+        auto *menu = new QMenu(&tools);
+        tools.setText("分析工具");
+        tools.setMenu(menu);
+        sources->addWidget(&tools);
+        dualAction = menu->addAction("双线框选与分析", this, [this] { configureDual(); });
+        dualAction->setEnabled(false);
+        reportAction=menu->addAction("导出跟踪报告",this,[this] {
+            const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");
+            if(path.isEmpty())return;
+            const auto desc=QString("%1 · %2 · %3").arg(activeFolder,analysisSource,status.text());
+            if(!writeTrackReport(path,desc,tableResults))QMessageBox::warning(this,"导出失败","请检查目标目录。");
+            else log->add("实验报告",path);
+        });
+        simulateAction=menu->addAction("机械臂传送时序试算",this,[this]{ showTiming(); });
+        reportAction->setEnabled(false);
+        simulateAction->setEnabled(false);
         connect(&history,&QPushButton::clicked,this,[this]{ chooseHistory(); });
         layout->addLayout(sources);
         layout->addWidget(&folderField);
@@ -234,6 +251,7 @@ public:
             compare.setEnabled(false);
             openButton.setEnabled(false);
             history.setEnabled(false);
+            tools.setEnabled(false);
             status.setText("参数已修改，正在更新整组结果…");
             refreshTimer.start(400);
         };
@@ -372,6 +390,7 @@ private:
         back.setEnabled(!busy && table.currentRow() > 0);
         forward.setEnabled(!busy && table.currentRow() + 1 < table.rowCount());
         history.setEnabled(!busy);
+        tools.setEnabled(!busy);
         runButton.setEnabled(!busy && !recordedResults && !paths.isEmpty());
         for (auto field : {&first, &last, &roiTop, &roiBottom})
             field->setEnabled(!busy);
@@ -416,6 +435,14 @@ private:
             preview.setEmptyMessage(recordedResults ? "本帧原图不可用" : "等待读取原图");
             folderField.setText(QDir::toNativeSeparators(activeFolder));
             folderField.setToolTip(folderField.text());
+            reportAction->setEnabled(false);
+            simulateAction->setEnabled(false);
+            auxiliary.reset();
+            const auto extra = data["aux_roi"].toArray();
+            if (extra.size()==6 && recordedResults)
+                auxiliary = weld::FitOptions{extra[0].toInt(),extra[1].toInt(),extra[2].toInt(),extra[3].toDouble(),
+                                             extra[4].toInt(),extra[5].toInt()};
+            dualAction->setEnabled(!frames.empty() && !QFileInfo(analysisPath).fileName().startsWith("start_points"));
             originalRows = std::move(analysisRows);
             if (!recordedResults) {
                 showManifest();
@@ -430,7 +457,7 @@ private:
                     if (frame && frame->deviceId == row["device_id"].toInteger() && QFileInfo::exists(frame->imagePath))
                         paths.insert(frame->number, frame->imagePath);
                 }
-                preview.showRegions({box, QRect()});
+                showAnalysisRegions();
                 // Preserve start confirmation and any manual end annotations.
                 // Only a complete, aligned tracking sequence can be reanalyzed as tracking.
                 const bool track = QFileInfo(analysisPath).fileName() == "path_points.csv";
@@ -462,15 +489,58 @@ private:
         setBusy(false);
     }
 
+    void showAnalysisRegions()
+    {
+        QRect other;
+        if (auxiliary) {
+            const auto &o = *auxiliary;
+            other = QRect(o.firstColumn, o.firstRow, o.endColumn-o.firstColumn, o.endRow-o.firstRow);
+        }
+        preview.showRegions({other,box});
+    }
+
+    void configureDual()
+    {
+        stopPlayback();
+        if(frames.empty()) return;
+        auto image = preview.currentImage();
+        if(image.isNull()) image=QImage(frames.front().imagePath);
+        if(image.isNull()) { report("无法获取选区参考图。",Severity::Warning);return; }
+        std::array<weld::FitOptions,2> regions{auxiliary.value_or(weld::FitOptions{}),
+            weld::FitOptions{box.top(),box.bottom()+1,box.isEmpty()?-1:refitDirection.currentData().toInt(),
+                             threshold.value(),box.left(),box.right()+1}};
+        if(!editRegions(this,image,regions,true))return;
+        applyRegions(regions);
+    }
+
+    void applyRegions(const std::array<weld::FitOptions,2> &regions)
+    {
+        const QSignalBlocker lock1(&threshold), lock2(&refitDirection);
+        const auto &o=regions[1];
+        auxiliary=regions[0];
+        box=QRect(o.firstColumn,o.firstRow,o.endColumn-o.firstColumn,o.endRow-o.firstRow);
+        threshold.setValue(o.minPeak);
+        refitDirection.setCurrentIndex(o.lowerSlopeSign>0?0:1);
+        recordedResults=true;
+        startControls.hide();
+        transport.show();
+        analysis.show();
+        paths.clear();
+        for (const auto &frame:frames) paths.insert(frame.number,frame.imagePath);
+        showAnalysisRegions();
+        analyzeTracking();
+    }
+
     void analyzeTracking()
     {
         setBusy(true);
         const int sign = refitDirection.currentData().toInt();
         const double peak = threshold.value();
         report(QString("正在分析 %1 帧跟踪原图…").arg(frames.size()));
-        replayWatcher.setFuture(QtConcurrent::run([folder = activeFolder, input = frames, sign, peak]() -> ReplayOutcome {
+        const weld::FitOptions opt{box.y(),box.bottom()+1,sign,peak,box.x(),box.right()+1};
+        replayWatcher.setFuture(QtConcurrent::run([input = frames, sign, opt, aux=auxiliary]() -> ReplayOutcome {
             try {
-                return {QJsonObject{{"refit", sign}, {"frames", refitRecording(folder, input, sign, peak)}}, {}};
+                return {QJsonObject{{"refit", sign}, {"frames", analyzeTracks(input,opt,aux)}}, {}};
             } catch (const std::exception &e) {
                 return {QJsonObject{{"refit", sign}}, "分析失败。" + QString::fromUtf8(e.what())};
             }
@@ -496,7 +566,9 @@ private:
             const auto reason = row["reason"].toString();
             tracking |= row.contains("track_stable") || reason == "track_stable" || reason == "track_pending";
             stable += row["track_stable"].toBool(reason == "track_stable");
-            if (recalculated && originalRows.at(index).toObject()["reason"] == "manual_end") {
+            if (recalculated && index<originalRows.size() &&
+                originalRows.at(index).toObject()["pair"]==row["pair"] &&
+                originalRows.at(index).toObject()["reason"] == "manual_end") {
                 auto annotated = row;
                 annotated["manual_end"] = true;
                 rows[index] = annotated;
@@ -506,6 +578,10 @@ private:
         const int missed = tableResults.size() - found;
         const int sign = recalculated ? recalculated : recordedDirection(activeFolder);
         const QString source = recalculated ? "当前算法" : "仅显示采集时记录";
+        analysisSource=source;
+        const bool isTracking=recalculated || QFileInfo(recordedAnalysisPath(activeFolder)).fileName()=="path_points.csv";
+        reportAction->setEnabled(isTracking && !tableResults.isEmpty());
+        simulateAction->setEnabled(isTracking && stable>0 && tableResults.first().toObject().contains("fit_ms"));
         const QString orientation = !sign ? "" : (sign > 0 ? " · 下半向右" : " · 下半向左");
         QString summary = source + orientation + QString("　共 %1 帧，检出 %2 帧，未检出 %3 帧。")
                               .arg(tableResults.size()).arg(found).arg(missed);
@@ -520,6 +596,19 @@ private:
             summary += QString(" 阈值 %1，").arg(threshold.value());
         if (tracking)
             summary += QString("稳定跟踪 %1 帧。").arg(stable);
+        if(auxiliary) {
+            int both=0;
+            for(const auto &r : tableResults)
+                both += hasPixelPoint(r.toObject()) && r.toObject()["aux_u"].isDouble();
+            summary += QString(" 双线同时检出 %1 帧，蓝方框为起点线。").arg(both);
+        }
+        for(const auto &item:tableResults) {
+            const auto row=item.toObject();
+            if(row["review"]=="end_review"){
+                summary+=QString(" 第 %1 帧提示疑似终点，需核实。").arg(row["pair"].toInt());
+                break;
+            }
+        }
         report(summary, manifestError.isEmpty() && found > 0 ? Severity::Info : Severity::Warning);
         summarizeScan();
         play.setEnabled(tableResults.size() > 1);
@@ -557,6 +646,67 @@ private:
         log->add("实验回放", detail);
     }
 
+    void showTiming()
+    {
+        stopPlayback();
+        QDialog dialog(this);
+        dialog.setWindowTitle("机械臂传送时序试算 · 离线");
+        QVBoxLayout layout(&dialog);
+        QLabel help("输入沿焊缝方向的实际前视距离和焊速。默认值为示例，模拟按顺序逐点发送、等待应答。不连接机械臂。");
+        help.setWordWrap(true);
+        layout.addWidget(&help);
+        QFormLayout inputs;
+        QDoubleSpinBox lead,speedBox,image,transform,send,buffer;
+        const auto field=[&](const QString &name,QDoubleSpinBox &edit,double v,double minimum) {
+            edit.setRange(minimum,60000);
+            edit.setValue(v);
+            inputs.addRow(name,&edit);
+        };
+        field("交点领先焊丝落点 mm",lead,timing.leadMm,.01);
+        field("焊接速度 mm/s",speedBox,timing.speedMmS,.01);
+        field("传图与接收 ms",image,timing.imageMs,0);
+        field("位姿同步与三维换算 ms",transform,timing.transformMs,0);
+        field("每点发送到应答 ms",send,timing.sendAckMs,0);
+        field("控制器提前量 ms",buffer,timing.bufferMs,0);
+        layout.addLayout(&inputs);
+        QLabel stats;
+        stats.setWordWrap(true);
+        stats.setMinimumWidth(480);
+        stats.setStyleSheet("background:#e7eff4;padding:9px;");
+        layout.addWidget(&stats);
+        QDialogButtonBox buttons(QDialogButtonBox::Close);
+        auto save=buttons.addButton("导出逐点时序 CSV",QDialogButtonBox::ActionRole);
+        layout.addWidget(&buttons);
+        Simulation sim;
+        const auto recalc=[&] {
+            timing={lead.value(),speedBox.value(),image.value(),transform.value(),send.value(),buffer.value()};
+            try {
+                sim=simulateDelivery(tableResults,timing);
+                const double available=1000*timing.leadMm/timing.speedMmS;
+                const double first=available-3*sim.periodMs-sim.maxFitMs-timing.imageMs-timing.transformMs-timing.sendAckMs-timing.bufferMs;
+                stats.setText(QString("焊速 %1 mm/min　枪尖到达约 %2 s\n预计点间距 %3 mm　稳定点最大间距 %4 mm\n首次三帧估算余量 %5 ms（按典型帧周期，无丢帧）\n已判稳 %6 点，按拍摄时刻计算最小余量 %7 ms，超时或无余量 %8 点。\n只模拟有点的帧，漏点仍需单独检查。")
+                    .arg(timing.speedMmS*60).arg(available/1000,0,'f',3)
+                    .arg(sim.periodMs*timing.speedMmS/1000,0,'f',2).arg(sim.maxSpacingMm,0,'f',2)
+                    .arg(first,0,'f',1).arg(sim.packets.size()).arg(sim.minSlackMs,0,'f',1).arg(sim.late));
+                save->setEnabled(true);
+            } catch(const std::exception &e) {
+                stats.setText(QString::fromUtf8(e.what()));
+                save->setEnabled(false);
+            }
+        };
+        for(auto *edit:{&lead,&speedBox,&image,&transform,&send,&buffer})
+            connect(edit,&QDoubleSpinBox::valueChanged,&dialog,recalc);
+        connect(save,&QPushButton::clicked,&dialog,[&]{
+            const auto file=QFileDialog::getSaveFileName(&dialog,"导出离线模拟记录","delivery_simulation.csv","CSV (*.csv)");
+            if(file.isEmpty())return;
+            if(!saveSimulation(file,sim,timing))QMessageBox::warning(&dialog,"导出失败","无法保存时序记录。");
+            else log->add("离线时序",file);
+        });
+        connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        recalc();
+        dialog.exec();
+    }
+
     void compareSettings()
     {
         stopPlayback();
@@ -565,12 +715,12 @@ private:
         const double peak=threshold.value();
         setBusy(true);
         report("正在对比方向和阈值，原图与记录保持不变…");
-        replayWatcher.setFuture(QtConcurrent::run([folder=activeFolder,input=frames,sign,peak,previous=beforeCompare]() -> ReplayOutcome {
+        replayWatcher.setFuture(QtConcurrent::run([region=box,input=frames,sign,peak,previous=beforeCompare]() -> ReplayOutcome {
             try {
                 QStringList lines{"方向 / 阈值　单帧检出　稳定跟踪　最长连续稳定段"};
                 for(const auto [side,level]:std::array<std::pair<int,double>,4>{{{sign,std::max(1.,peak*.75)},
                     {sign,peak},{sign,std::min(255.,peak*1.5)},{-sign,peak}}}) {
-                    const auto rows=refitRecording(folder,input,side,level);
+                    const auto rows=analyzeTracks(input,{region.y(),region.bottom()+1,side,level,region.x(),region.right()+1});
                     int total=0,stable=0,run=0,best=0;
                     for(const auto &item:rows) {
                         const auto row=item.toObject();
@@ -744,6 +894,8 @@ private:
             QString state;
             if (recordedResults) {
                 state = recordedStatus(row);
+                const auto note = reviewLabel(row["review"].toString());
+                if (!note.isEmpty()) state = note + " · " + state;
                 if (row["manual_end"].toBool())
                     state += " · 原人工终点";
                 if (index == entryRow || index == stableRow)
@@ -800,7 +952,7 @@ private:
             caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
             if(!traces.isHidden() && traces.isChecked() && !box.isEmpty() && !preview.currentImage().isNull()) {
                 const auto gray=preview.currentImage().convertToFormat(QImage::Format_Grayscale8);
-                const weld::FitOptions opt{box.y(),box.bottom()+1,refitDirection.currentData().toInt(),threshold.value(),box.x(),box.right()+1};
+                const weld::FitOptions opt{row["top"].toInt(box.y()),row["bottom"].toInt(box.bottom()+1),refitDirection.currentData().toInt(),threshold.value(),box.x(),box.right()+1};
                 if(gray.rect().contains(box)) {
                     const cv::Mat mat(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
                     const auto fit=weld::detectJoint(mat,opt);
@@ -814,6 +966,10 @@ private:
                         +"\n"+stripeQuality(gray,box,threshold.value()));
                 }
             }
+            if(row["aux_u"].isDouble())
+                preview.showAuxiliary(weld::PixelPoint{row["aux_u"].toDouble(),row["aux_v"].toDouble()});
+            if(row.contains("search"))
+                caption.setText(caption.text()+QString("  ·  %1 %2 ms").arg(searchLabel(row["search"].toString())).arg(row["fit_ms"].toDouble(),0,'f',1));
             nextMiss.setEnabled(nextMissRow() >= 0);
         } else {
             caption.setText(QString("第 %1 帧  ·  %2").arg(number).arg(QFileInfo(file).fileName()));
@@ -869,7 +1025,11 @@ private:
     FrameStrip strip;
     QCheckBox traces;
     QDoubleSpinBox threshold;
-    QPushButton compare,history;
+    QPushButton compare,history,tools;
+    QAction *dualAction, *reportAction, *simulateAction;
+    QString analysisSource;
+    TimingOptions timing;
+    std::optional<weld::FitOptions> auxiliary;
     QString beforeCompare;
     QRect box;
     QPushButton back, forward;

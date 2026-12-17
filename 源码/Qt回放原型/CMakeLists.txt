@@ -21,6 +21,8 @@ add_executable(WeldReplay WIN32
     live_panel.cpp
     profiles.cpp
     camera_calibration.cpp
+    plane_fit.cpp
+    tracking_report.cpp
     "${GALAXY_SHARED}/GalaxyCapture.cpp"
 )
 set_target_properties(WeldReplay PROPERTIES OUTPUT_NAME "${WELD_REPLAY_EXECUTABLE}")
@@ -36,7 +38,7 @@ target_link_libraries(WeldReplay PRIVATE Qt6::Widgets Qt6::Concurrent delayimp
 
 option(WELD_BUILD_CHECKS "Build offline entry checks" OFF)
 if(WELD_BUILD_CHECKS)
-    add_executable(EntryChecks entry_checks.cpp replay_data.cpp weld_start.cpp)
+    add_executable(EntryChecks entry_checks.cpp replay_data.cpp weld_start.cpp plane_fit.cpp camera_calibration.cpp tracking_report.cpp)
     target_compile_features(EntryChecks PRIVATE cxx_std_17)
     target_compile_options(EntryChecks PRIVATE /utf-8 /Zc:__cplusplus /permissive-)
     target_include_directories(EntryChecks PRIVATE "${OPENCV_SDK}/include")

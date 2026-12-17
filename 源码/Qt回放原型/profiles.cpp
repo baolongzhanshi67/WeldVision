@@ -1,5 +1,8 @@
 #include "live_panel.h"
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 #include <stdexcept>
 
 void LivePanel::setupProfiles(QHBoxLayout *bar)
@@ -76,6 +79,22 @@ bool LivePanel::saveProfile(const QString &path)
     QSaveFile out(path);
     const auto bytes=QJsonDocument(data).toJson();
     if(out.open(QIODevice::WriteOnly)&&out.write(bytes)==bytes.size()&&out.commit()) return true;
+#ifdef Q_OS_WIN
+    // Some redirected profile directories reject Qt's native temporary-file rename.
+    // Stage explicitly in the destination directory, then replace only a complete file.
+    QFile stage(path+"."+QUuid::createUuid().toString(QUuid::Id128)+".tmp");
+    if(stage.open(QIODevice::WriteOnly|QIODevice::NewOnly)){
+        const bool complete=stage.write(bytes)==bytes.size() && stage.flush();
+        stage.close();
+        const auto src=QDir::toNativeSeparators(stage.fileName()).toStdWString();
+        const auto dst=QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+        if(complete && MoveFileExW(src.c_str(),dst.c_str(),
+                                    MOVEFILE_COPY_ALLOWED|MOVEFILE_WRITE_THROUGH|MOVEFILE_REPLACE_EXISTING)) return true;
+        const auto error=GetLastError();
+        stage.remove();
+        log->add("参数",QString("备用写入失败，系统错误 %1").arg(error),Severity::Warning);
+    }
+#endif
     log->add("参数","写入失败 "+path+"  "+out.errorString(),Severity::Error);
     return false;
 }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -398,6 +399,63 @@ bool TrackGate::push(std::optional<PixelPoint> point, bool adjacent, double time
     previous = *point;
     previousTime = time;
     return run==3;
+}
+
+const char *TrackContinuity::push(bool visible, bool stable, bool adjacent, double seconds)
+{
+    const bool gap = !adjacent || seconds<=previous || seconds-previous>.35;
+    previous=seconds;
+    if (stable) {
+        armed=true;
+        missing=0;
+        const bool resumed=interrupted;
+        interrupted=false;
+        return resumed ? "reacquired" : "";
+    }
+    if (gap) {
+        missing=0;
+        interrupted |= armed;
+        armed=false;
+        return interrupted ? "frame_gap" : "";
+    }
+    if (!armed) return "";
+    interrupted=true;
+    if (visible) { missing=0; return ""; }
+    if (++missing==5) {
+        armed=false;
+        return "end_review";
+    }
+    return missing==1 ? "lost" : "";
+}
+
+TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds)
+{
+    const auto start = std::chrono::steady_clock::now();
+    TrackingSample result;
+    auto &search = result.searched;
+    search = roi;
+    // Use the same image coordinates for the local search, overlay and projection.
+    const bool local = anchor && adjacent && seconds > lastTime && seconds - lastTime <= .35 &&
+                       roi.endColumn > 0 && roi.endRow - roi.firstRow > 400;
+    if (local) {
+        const int center = cvRound(anchor->v);
+        search.firstRow = std::max(roi.firstRow, center - 200);
+        search.endRow = std::min(roi.endRow, center + 200);
+        result.scope = "local";
+    }
+    result.fit = detectJoint(image, search);
+    const auto &p = result.fit.point;
+    if (local && (!p || std::abs(p->u - anchor->u) > 8 || std::abs(p->v - anchor->v) > 8)) {
+        search = roi;
+        result.scope = "retry";
+        result.fit = detectJoint(image, search);
+    }
+    result.stable = gate.push(result.fit.point, adjacent, seconds);
+    result.event = continuity.push(result.fit.point.has_value(),result.stable,adjacent,seconds);
+    anchor = result.stable ? result.fit.point : std::nullopt;
+    lastTime = seconds;
+    result.milliseconds = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    return result;
 }
 
 const char *statusName(EntryStatus status)

@@ -31,6 +31,7 @@ public:
             resetZoom();
         }
         trace={};
+        auxiliary.reset();
         image = source;
         marker = point;
         mark = showPoint;
@@ -39,6 +40,7 @@ public:
         update();
     }
 
+    void showAuxiliary(std::optional<weld::PixelPoint> p) { auxiliary=p;update(); }
     void showFit(const weld::JointFit &fit) { trace=fit;update(); }
 
     void resetZoom()
@@ -165,6 +167,12 @@ protected:
         if (dragStart) {
             painter.setPen(QPen(Qt::white, 1, Qt::DashLine));
             painter.drawRect(dragBox);
+        }
+        if (auxiliary) {
+            const QPointF point(target.x() + auxiliary->u * target.width()/image.width(),
+                                target.y() + auxiliary->v * target.height()/image.height());
+            painter.setPen(QPen(QColor("#43dafb"), 2));
+            painter.drawRect(QRectF(point.x()-7,point.y()-7,14,14));
         }
         if (mark && !trace.rejected) {
             const QPointF point(target.x() + marker.x() * target.width() / image.width(),
@@ -296,6 +304,7 @@ private:
     QLabel *hint = nullptr;
 
     weld::JointFit trace;
+    std::optional<weld::PixelPoint> auxiliary;
     QImage image;
     QString emptyMessage = "等待读取原图";
     QPointF marker;

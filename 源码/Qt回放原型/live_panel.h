@@ -11,6 +11,8 @@
 #include <array>
 #include <functional>
 
+bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptions,2> &fit, bool both);
+
 class LivePanel : public QWidget
 {
 public:

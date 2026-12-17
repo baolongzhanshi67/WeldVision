@@ -29,6 +29,7 @@ struct ExperimentSettings
     bool saveTrackingImages = false;
     bool appearanceTrial = false;
     weld::FitOptions fit;
+    std::optional<weld::FitOptions> auxiliary;
     QSize fitImageSize;
     std::optional<CameraCalibration> calibration;
     bool useFixedBase = false;
@@ -49,6 +50,10 @@ struct ExperimentFrame
     QImage image;
     weld::JointFit fit;
     bool stable = false;
+    bool auxActive = false;
+    std::optional<weld::PixelPoint> auxiliary;
+    QString search, review;
+    double fitMs = 0;
 };
 
 struct ExperimentSummary

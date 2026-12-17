@@ -59,6 +59,35 @@ private:
     PixelPoint previous{};
 };
 
+// A visual loss event is a prompt for verification, never a robot stop command.
+class TrackContinuity {
+public:
+    const char *push(bool visible, bool stable, bool adjacent, double seconds);
+private:
+    bool armed = false, interrupted = false;
+    int missing = 0;
+    double previous = 0;
+};
+
+struct TrackingSample {
+    const char *event = "";
+    JointFit fit;
+    FitOptions searched;
+    bool stable = false;
+    const char *scope = "full";
+    double milliseconds = 0;
+};
+
+class AdaptiveTracker {
+public:
+    TrackingSample push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds);
+private:
+    TrackGate gate;
+    TrackContinuity continuity;
+    std::optional<PixelPoint> anchor;
+    double lastTime = 0;
+};
+
 enum class EntryStatus {
     Confirmed,
     ProcessingCrossesDeadline,

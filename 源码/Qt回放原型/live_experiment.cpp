@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLibrary>
 #include <QSaveFile>
@@ -114,10 +115,10 @@ public:
             tracking = settings.mode == ExperimentMode::Track;
             QByteArray header = "index,frame_id,elapsed_s,event,u_px,v_px,x_mm,y_mm,z_mm,coordinate_frame";
             if (tracking)
-                header += ",track_stable";
+                header += ",track_stable,search,fit_ms,aux_u,aux_v,review,aux_active";
             writeLine(analysis, header + '\n');
         }
-        const QJsonObject details{
+        QJsonObject details{
             {"mode", settings.mode == ExperimentMode::Track ? "track" : settings.mode == ExperimentMode::FindStart ? "find_start" : "capture"},
             {"appearance_trial", settings.appearanceTrial},
             {"camera_serial", settings.serial}, {"target_fps", settings.fps},
@@ -135,6 +136,10 @@ public:
             {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
             {"rough_search_radius_mm", settings.searchRadiusMm}
         };
+        if (settings.auxiliary) {
+            const auto &o = *settings.auxiliary;
+            details["aux_roi"] = QJsonArray{o.firstRow,o.endRow,o.lowerSlopeSign,o.minPeak,o.firstColumn,o.endColumn};
+        }
         QSaveFile setup(QDir(folder).filePath("experiment.json"));
         const auto bytes = QJsonDocument(details).toJson();
         if (!setup.open(QIODevice::WriteOnly) || setup.write(bytes) != bytes.size() || !setup.commit())
@@ -173,7 +178,12 @@ public:
                                  decimal(frame.position->z) : QByteArray(",,");
         line += ',' + frame.coordinateFrame.toUtf8();
         if (tracking)
-            line += frame.stable ? ",1" : ",0";
+            line += (frame.stable ? QByteArray(",1,") : QByteArray(",0,")) + frame.search.toUtf8() + ',' + decimal(frame.fitMs, 4);
+        if (tracking) {
+            line += ',';
+            line += frame.auxiliary ? decimal(frame.auxiliary->u) + ',' + decimal(frame.auxiliary->v) : QByteArray(",");
+            line += ',' + frame.review.toUtf8() + (frame.auxActive ? ",1" : ",0");
+        }
         writeLine(analysis, line + '\n');
     }
 
@@ -185,11 +195,27 @@ private:
     bool saveImages = false, tracking = false;
 };
 
-void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, ExperimentFrame &record)
+void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, ExperimentFrame &record,
+              weld::AdaptiveTracker &tracker, weld::AdaptiveTracker &auxTracker, bool adjacent)
 {
     const cv::Mat gray(frame.height, frame.width, CV_8UC1, const_cast<std::uint8_t *>(frame.pixels.data()));
-    const auto fit = weld::detectJoint(gray, settings.fit);
-    record.fit = fit;
+    if (settings.mode == ExperimentMode::Track) {
+        auto sample = tracker.push(gray, settings.fit, adjacent, record.elapsedSeconds);
+        record.fit = std::move(sample.fit);
+        record.stable = sample.stable;
+        record.search = sample.scope;
+        record.review = sample.event;
+        record.fitMs = sample.milliseconds;
+        if (settings.auxiliary) {
+            const auto other = auxTracker.push(gray, *settings.auxiliary, adjacent, record.elapsedSeconds);
+            record.auxActive = true;
+            record.auxiliary = other.fit.point;
+            record.fitMs += other.milliseconds;
+        }
+    } else {
+        record.fit = weld::detectJoint(gray, settings.fit);
+    }
+    const auto &fit = record.fit;
     record.pixel = fit.point;
     record.status = fit.point ? "joint" : QString::fromLatin1(fit.reason);
     if (!fit.point || !settings.calibration || !settings.calibration->plane)
@@ -235,7 +261,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     ExperimentFiles files;
     int frameCount = 0;
     int validCount = 0, stableCount = 0;
-    weld::TrackGate gate;
+    weld::AdaptiveTracker tracker, auxTracker;
     int coordinateCount = 0;
     int discontinuities = 0;
     double firstArrival = 0;
@@ -331,9 +357,8 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                     throw std::runtime_error("实时图像尺寸与标定文件不一致，请核对相机图像设置。");
                 if (QSize(frame.width, frame.height) != settings.fitImageSize)
                     throw std::runtime_error("当前图像尺寸与框选时不同，请用当前分辨率重新预览并框选。");
-                applyFit(settings, frame, record);
+                applyFit(settings, frame, record, tracker, auxTracker, adjacent);
                 if (!findStart) {
-                    record.stable = gate.push(record.pixel,adjacent,elapsed);
                     stableCount += record.stable;
                     if (record.pixel && !record.stable) {
                         record.position.reset();

@@ -89,6 +89,7 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
     const int timeCol = header.indexOf("elapsed_s");
     const int eventCol = header.indexOf("event");
     const int stableCol = header.indexOf("track_stable");
+    const int auxCol = header.indexOf("aux_u");
     const int uCol = header.indexOf("u_px");
     const int vCol = header.indexOf("v_px");
     if (std::min({indexCol, idCol, timeCol, eventCol, uCol, vCol}) < 0)
@@ -126,6 +127,15 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
             if ((value != "0" && value != "1") || (value == "1" && uField.isEmpty()))
                 throw std::runtime_error(QString("逐帧识别 CSV 第 %1 行的跟踪标记有误。").arg(lineNumber).toStdString());
             frame["track_stable"] = value == "1";
+        }
+        if(header.contains("aux_active"))frame["aux_active"]=fields.value(header.indexOf("aux_active"))=="1";
+        if (auxCol >= 0 && !fields.value(auxCol).isEmpty()) {
+            frame["aux_u"] = fields.value(auxCol).toDouble();
+            frame["aux_v"] = fields.value(header.indexOf("aux_v")).toDouble();
+        }
+        for (auto key : {"search","fit_ms","review"}) {
+            const auto col=header.indexOf(key);
+            if (col>=0) frame[key] = QString(key)=="fit_ms" ? QJsonValue(fields.value(col).toDouble()) : QJsonValue(fields.value(col));
         }
         // The live start detector appends its confirmation to the earlier candidate frame.
         frames.insert(number, frame);
@@ -179,6 +189,8 @@ int recordedDirection(const QString &folder)
     return direction == 1 || direction == -1 ? direction : 0;
 }
 
+static cv::Mat readGray(const RecordedFrame &frame, bool trackingSide);
+
 QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold)
 {
     const auto box = recordedAnalysisRegion(folder);
@@ -187,15 +199,38 @@ QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame
         throw std::runtime_error("重算需要完整原图和原实验的选区参数。");
     const double peak = threshold>0 ? threshold : QJsonDocument::fromJson(file.readAll()).object()["minimum_peak"].toDouble(24);
     const weld::FitOptions options{box.top(), box.bottom()+1, direction, peak, box.left(), box.right()+1};
+    return analyzeTracks(frames, options);
+}
+
+QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::FitOptions &options,
+                         std::optional<weld::FitOptions> auxiliary)
+{
     QJsonArray rows;
-    weld::TrackGate gate;
+    weld::AdaptiveTracker tracker, auxTracker;
     int last=0;
     for (const auto &frame : frames) {
-        const auto fit = fitRecordedFrame(frame, options);
-        const bool stable = gate.push(fit.point,frame.ordinal==last+1,frame.elapsedSeconds);
-        last=frame.ordinal;
+        const auto image = readGray(frame, false);
+        const auto sample = tracker.push(image, options, frame.ordinal == last+1, frame.elapsedSeconds);
+        const auto &fit = sample.fit;
+        const bool stable = sample.stable;
         QJsonObject row{{"pair", frame.number}, {"device_id", frame.deviceId}, {"arrival_s", frame.elapsedSeconds},
                         {"reason", fit.point ? (stable?"track_stable":"track_pending") : fit.reason}};
+        row["search"] = sample.scope;
+        row["review"] = sample.event;
+        row["top"] = sample.searched.firstRow;
+        row["bottom"] = sample.searched.endRow;
+        row["fit_ms"] = sample.milliseconds;
+        row["track_stable"] = stable;
+        if (auxiliary) {
+            const auto other = auxTracker.push(image, *auxiliary, frame.ordinal == last+1, frame.elapsedSeconds);
+            if (other.fit.point) {
+                row["aux_u"] = other.fit.point->u;
+                row["aux_v"] = other.fit.point->v;
+            }
+            row["aux_stable"] = other.stable;
+            row["fit_ms"] = sample.milliseconds + other.milliseconds;
+        }
+        last=frame.ordinal;
         if (fit.point) {
             row["u"] = fit.point->u;
             row["v"] = fit.point->v;
@@ -273,7 +308,7 @@ std::vector<RecordedFrame> loadRecordedFrames(const QString &folder)
     return frames;
 }
 
-weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options, bool trackingSide)
+static cv::Mat readGray(const RecordedFrame &frame, bool trackingSide)
 {
     const QString &imagePath = trackingSide ? frame.trackingImagePath : frame.imagePath;
     if (imagePath.isEmpty())
@@ -288,6 +323,12 @@ weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptio
     const auto image = cv::imdecode(encoded, cv::IMREAD_GRAYSCALE);
     if (image.empty())
         throw std::runtime_error(QString("第 %1 帧的原图无法解码。").arg(frame.number).toStdString());
+    return image;
+}
+
+weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options, bool trackingSide)
+{
+    const auto image = readGray(frame, trackingSide);
     if (options.firstRow < 0 || options.endRow <= options.firstRow || options.endRow > image.rows)
         throw std::runtime_error(QString("第 %1 帧的高度为 %2 px，请调整拟合行范围。")
                                 .arg(frame.number).arg(image.rows).toStdString());

@@ -28,6 +28,18 @@ QString appearanceMessage(weld::EntryStatus status);
 weld::EntryResult replayAppearance(const QJsonArray &rows);
 int recordedDirection(const QString &folder);
 QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold = 0);
+QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::FitOptions &options,
+                         std::optional<weld::FitOptions> auxiliary = {});
+inline QString reviewLabel(const QString &event) {
+    if(event=="lost") return "跟踪中断";
+    if(event=="end_review") return "疑似终点 · 连续 5 帧未检出，需核实";
+    if(event=="reacquired") return "重新跟稳";
+    if(event=="frame_gap") return "帧间隔异常";
+    return {};
+}
+inline QString searchLabel(const QString &scope) {
+    return scope=="local" ? "跟随" : scope=="retry" ? "原区复查" : "原选区";
+}
 QRect recordedAnalysisRegion(const QString &folder);
 weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options,
                                 bool trackingSide = false);

@@ -1,4 +1,9 @@
 #include "replay_data.h"
+#include "plane_fit.h"
+#include "tracking_report.h"
+#include <QTemporaryDir>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -13,11 +18,58 @@ static void require(bool ok, const char *what)
         qFatal("%s",what);
 }
 
+static void testPlane()
+{
+    // A known board and one projected stripe from the plane X + 0.1 Z = 45 mm.
+    CameraCalibration camera{};
+    camera.width=960;camera.height=720;
+    camera.intrinsic={1200,0,480,0,1200,360,0,0,1};
+    QTemporaryDir folder;
+    require(folder.isValid(),"temporary calibration path");
+    const auto generate=[&](int i,int z) {
+        cv::Mat board(720,960,CV_8U,cv::Scalar(180));
+        int cell=1200*20/z;
+        for(int row=0;row<9;row++)for(int col=0;col<12;col++)
+            cv::rectangle(board,{480+(col-6)*cell,360+row*cell-9*cell/2,cell,cell},
+                          cv::Scalar((row+col)%2?180:20),cv::FILLED);
+        for(int on:{0,1}){
+            const int u=cvRound(480+1200*(45./z-.1));
+            if(on)cv::line(board,{u,10},{u,705},cv::Scalar(255),3);
+            std::vector<uchar> data;
+            cv::imencode(".bmp",board,data);
+            QFile file(folder.filePath(QString::number(i)+(on?"_on.bmp":"_off.bmp")));
+            require(file.open(QIODevice::WriteOnly)&&file.write(reinterpret_cast<const char*>(data.data()),data.size())==qint64(data.size()),"pair write");
+        }
+    };
+    int i=0;
+    for(int z:{375,400,500,600})generate(++i,z);
+    const auto r=fitLightPlane(folder.path(),camera,{11,8},20);
+    QTextStream(stdout)<<"Known plane "<<r.plane[0]<<" "<<r.plane[1]<<" "<<r.plane[2]<<" "<<r.plane[3]<<" residual="<<r.rms<<" heldOut="<<r.heldOutMax<<Qt::endl;
+    require(r.heldOutMax<.2 && std::abs(r.plane[0]-.995)<.01 && std::abs(r.plane[3]+44.78)<1,"known plane");
+    camera.plane=r.plane;
+    auto p=projectLaserPixel(camera,{495,360});
+    require(p && std::abs(p->z-400)<2,"known depth");
+    // One stripe center lies half-way between pixels. Check projection with raster rounding too.
+    generate(3,480);
+    const auto rounded=fitLightPlane(folder.path(),camera,{11,8},20);
+    camera.plane=rounded.plane;
+    auto projected=projectLaserPixel(camera,{495,360});
+    require(rounded.heldOutMax<.5 && projected && std::abs(projected->z-400)<2,"quantized pair set");
+    QTextStream(stdout)<<"Raster holdout RMS "<<rounded.heldOutMax<<" z="<<projected->z<<Qt::endl;
+    for(int j=1;j<=4;j++)generate(j,400);
+    bool rejected=false;
+    try {fitLightPlane(folder.path(),camera,{11,8},20);}
+    catch(const std::exception&){rejected=true;}
+    require(rejected,"reject identical board depth");
+    QTextStream(stdout)<<"Synthetic plane RMS="<<r.rms<<" holdout="<<r.heldOutMax<<" reconstructed z="<<p->z<<Qt::endl;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     QTextStream log(stdout);
     using namespace weld;
+    testPlane();
     const auto test = [](std::string pattern, int gap = -1, double duration = 0) {
         AppearanceDetector d;
         int n = 0;
@@ -51,6 +103,20 @@ int main(int argc, char **argv)
     const auto csv = loadRecordedAnalysis(file.fileName());
     require(csv.size()==3 && csv[2].toObject()["track_stable"].toBool() &&
             !csv[1].toObject()["track_stable"].toBool(true), "independent tracking marker");
+    TrackContinuity loss;
+    const auto push = [&loss](int i,bool hit,bool steady,bool adjacent=true) {
+        return QString::fromLatin1(loss.push(hit,steady,adjacent,i*.1));
+    };
+    for(int i=1;i<9;++i) require(push(i,false,false).isEmpty(),"no false end before entry");
+    push(9,true,true);
+    require(push(10,false,false)=="lost","loss starts");
+    for(int i=11;i<14;++i)require(push(i,false,false).isEmpty(),"short loss");
+    require(push(14,false,false,false)=="frame_gap","drop cancels loss count");
+    for(int i=15;i<22;++i)require(push(i,false,false).isEmpty(),"no candidate across frame gap");
+    push(22,true,false);push(23,true,false);
+    require(push(24,true,true)=="reacquired","confirmed recovery");
+    for(int i=25;i<29;++i)push(i,false,false);
+    require(push(29,false,false)=="end_review" && push(30,false,false).isEmpty(),"single end review");
     log << "Synthetic checks passed" << Qt::endl;
     if (argc < 2)
         return 0;
@@ -58,6 +124,18 @@ int main(int argc, char **argv)
     int cases = 0;
     for (const auto &name : root.entryList({"20261211_*"}, QDir::Dirs | QDir::NoDotAndDotDot)) {
         const auto folder = root.filePath(name);
+        if(name.contains("_171544_")||name.contains("_184356_")){
+            const auto images=loadRecordedFrames(folder);
+            const auto dual=analyzeTracks(images,{720,1440,-1,24,1300,2230},FitOptions{720,1440,1,24,540,1300});
+            int both=0;
+            for(const auto &r:dual){
+                const auto row=r.toObject();
+                require(row["u"].isDouble()&&row["aux_u"].isDouble(),"dual detection");
+                both+=row["track_stable"].toBool() && row["aux_stable"].toBool();
+            }
+            require(both==dual.size()-2,"dual stable count");
+            log<<"Dual "<<dual.size()<<" stable="<<both<<Qt::endl;
+        }
         const auto path = recordedAnalysisPath(folder);
         if (path.isEmpty())
             continue;
@@ -81,6 +159,13 @@ int main(int argc, char **argv)
                 std::optional<weld::PixelPoint> p;
                 if(a["u"].isDouble()) p=weld::PixelPoint{a["u"].toDouble(),a["v"].toDouble()};
                 stableCount+=gate.push(p,true,a["arrival_s"].toDouble());
+                require(a["track_stable"].toBool()==(a["reason"]=="track_stable"),"gate label");
+                if(name.contains("_181734_")) {
+                    if(i==22) require(a["search"]=="local","local search");
+                    if(i==100) require(a["search"]=="retry","full retry");
+                    if(i==104) require(a["review"]=="end_review","end review frame");
+                    if(i==101) require(a["search"]=="full","full on loss");
+                }
                 if (name.contains("_181734_") && i==102) {
                     const auto fit=fitRecordedFrame(frames[i],{200,1687,1,24,598,1984});
                     log<<" 103 support="<<fit.upperSupport<<"/"<<fit.lowerSupport<<" near="<<fit.nearSupport<<" angle="<<fit.angleDeg<<" "<<fit.reason<<Qt::endl;
@@ -92,6 +177,38 @@ int main(int argc, char **argv)
             }
             require(replayAppearance(rows).confirmationSequence == entry.confirmationSequence, "raw vs CSV");
             log << " checked=" << rows.size()<<" stable="<<stableCount;
+            if(name.contains("_181734_")) {
+                TimingOptions opts;
+                auto sim=simulateDelivery(rows,opts);
+                require(sim.packets.size()==79 && sim.late==0 && sim.packets.front().frame==22 && sim.packets.back().frame==100,"on time simulation");
+                opts.sendAckMs=200;
+                auto delayed=simulateDelivery(rows,opts);
+                require(delayed.late>0 && delayed.packets[1].ackMs>=delayed.packets[0].ackMs+200,"link backlog");
+                QTemporaryDir scratch;
+                const auto report=scratch.filePath("report.html");
+                require(writeTrackReport(report,"<sample>",rows),"report");
+                QFile file(report);
+                require(file.open(QIODevice::ReadOnly),"open report");
+                const auto html=QString::fromUtf8(file.readAll());
+                require(html.contains("&lt;sample&gt;")&&html.contains("第 105 帧")&&html.contains("稳定跟踪 79 帧"),"report contents");
+                require(saveSimulation(scratch.filePath("test.csv"),sim,TimingOptions{}),"save timing");
+                if(argc>3){
+                    const auto target=QDir(app.arguments().at(3));
+                    require(target.exists() && writeTrackReport(target.filePath("手推150帧_跟踪报告.html"),"20261211_181734 · 离线回放 · 方向右 · 阈值 24",rows),"sample report");
+                    require(saveSimulation(target.filePath("手推150帧_传送时序模拟.csv"),sim,TimingOptions{}),"sample timing");
+                    log<<" packets="<<sim.packets.size()<<" min_slack="<<sim.minSlackMs<<" backlog_late="<<delayed.late;
+                }
+                // Replace two visible images with actual no-joint images, preserving timestamps.
+                auto interrupted=std::vector<RecordedFrame>(frames.begin()+45,frames.begin()+57);
+                interrupted[4].imagePath=frames.at(110).imagePath;
+                interrupted[5].imagePath=frames.at(111).imagePath;
+                const auto test=analyzeTracks(interrupted,{200,1687,1,24,598,1984});
+                require(test[4].toObject()["review"]=="lost" && test[4].toObject()["search"]=="retry","occlusion");
+                require(test[6].toObject()["reason"]=="track_pending" && test[7].toObject()["reason"]=="track_pending"
+                       && test[8].toObject()["review"]=="reacquired" && test[9].toObject()["search"]=="local","recovery");
+                for(const auto &item:test)require(item.toObject()["review"]!="end_review","short dropout");
+                log<<" two-frame loss + recovery OK";
+            }
             if (name.contains("_181210_")) {
                 const auto fixed = refitRecording(folder, frames, 1);
                 int valid = 0;
