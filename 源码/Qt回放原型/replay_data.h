@@ -44,6 +44,7 @@ inline QString searchLabel(const QString &scope) {
 inline QString regionLabel(const QString &mode) {
     if(mode=="outside")return "已跟出原框";
     if(mode=="follow")return "双框跟随";
+    if(mode=="start_only")return "起点线独立搜索";
     if(mode=="hold")return "双线不明确，暂停出点";
     return {};
 }

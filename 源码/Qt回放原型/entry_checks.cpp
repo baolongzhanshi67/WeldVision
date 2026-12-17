@@ -105,10 +105,14 @@ static void testMovingRegions(const cv::Mat &image,const weld::RegionProposal &p
         cv::Mat only=moved.clone();
         only.colRange(0,830).setTo(0);
         const auto held=push(only,7);
-        require(std::string(held.regions)=="hold" && !held.primary.fit.point && !held.other->fit.point,"missing stripe freezes pair");
+        const bool independent=start && side==1;
+        require(held.other && !held.other->fit.point && held.primary.fit.point.has_value()==independent,
+                "only the assigned start stripe may remain visible");
+        if(start)require(std::string(held.regions)=="start_only","start-only label");
+        else require(std::string(held.regions)=="hold","tracking still holds on missing stripe");
         for(int n=8;n<=10;n++){
             const auto sample=push(moved,n);
-            require(sample.primary.stable==(n==10),"reacquire after loss");
+            require(sample.primary.stable==(independent || n==10),"reacquire after loss");
         }
         if (!start && !side) {
             for(int n=11;n<=30;++n){
@@ -118,6 +122,34 @@ static void testMovingRegions(const cv::Mat &image,const weld::RegionProposal &p
             }
         }
     }
+    for(int side:{0,1}){
+        // Supply a real fold on one side only. The line at the other side
+        // never reaches the workpiece during this simulated scan.
+        cv::Mat only=image.clone();
+        const int split=p.boxes[0].endColumn;
+        if(side==0)only.colRange(split,image.cols).setTo(0);
+        else only.colRange(0,split).setTo(0);
+        for(bool swap:{false,true}){
+            LaserTracker run;
+            AutoEntryDetector entry;
+            const int role=swap ? 1-side : side;
+            const auto &roi=p.boxes[role];
+            cv::Mat background=cv::Mat::zeros(image.size(),image.type());
+            const int x=(roi.firstColumn+roi.endColumn)/2;
+            cv::line(background,{x,0},{x,image.rows-1},cv::Scalar(150),5);
+            for(int n=1;n<=8;++n){
+                const auto s=run.push(n<=5?background:only,roi,p.boxes[1-role],true,n*.1,true);
+                const auto &fit=s.primary.fit;
+                require(std::string(s.regions)=="start_only","one stripe start detector");
+                if(swap)require(!fit.point,"trailing stripe cannot supply the start");
+                entry.push({n,n*.1,fit.point},std::string(fit.reason)=="no_supported_two_branch_joint");
+            }
+            const auto r=entry.result();
+            if (swap) require(!r.candidate,"false start from trailing stripe");
+            else require(r.candidate && r.candidate->sequence==6 && r.confirmationSequence==8,"leading stripe alone can confirm");
+        }
+    }
+    QTextStream(stdout)<<"Left/right solo start 6/8, wrong line rejected"<<Qt::endl;
     LaserTracker distance;
     for(int n=0;n<=40;n++){
         const int d=n*5;
@@ -325,7 +357,23 @@ int main(int argc, char **argv)
                 const auto start=replayFrames(frames,1,50,{200,1687,0,24,598,1984});
                 require(start["entry_method"]=="从缝外进入" && start["candidate_frame"].toInt()==expected &&
                         start["confirmation_frame"].toInt()==expected+2,"start ROI vs hand-push recording");
-                log << " start ROI OK";
+                LaserTracker scan;
+                AutoEntryDetector detector;
+                const FitOptions startBox{660,1396,0,24,490,1433},trackBox{624,1360,0,24,1433,2377};
+                for (int i=0;i<50;++i) {
+                    QFile raw(frames[i].imagePath);
+                    require(raw.open(QIODevice::ReadOnly),"raw hand scan");
+                    auto bytes=raw.readAll();
+                    const auto im=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,bytes.data()),cv::IMREAD_GRAYSCALE);
+                    const auto elapsed=frames[i].elapsedSeconds;
+                    const auto r=scan.push(im,startBox,trackBox,true,elapsed,true);
+                    const auto &fit=r.primary.fit;
+                    if(detector.push({i+1,elapsed,fit.point},std::string(fit.reason)=="no_supported_two_branch_joint"))break;
+                }
+                const auto result=detector.result();
+                log<<" paired solo confirmation="<<result.confirmationSequence<<Qt::endl;
+                require(result.candidate && result.candidate->sequence==expected &&
+                        result.confirmationSequence==expected+2,"paired solo real scan");
             }
             const auto rows = refitRecording(folder, frames, 0);
             double ms=0;

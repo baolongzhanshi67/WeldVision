@@ -59,6 +59,28 @@ RegionStatus identifyPair(std::vector<Stripe> &stripes)
     return RegionStatus::Found;
 }
 
+// Two pieces of one stripe may lie on different surfaces. Reject competing
+// upper branches in the start window only if their vertical spans overlap.
+bool competingBranches(const std::vector<Stripe> &stripes,const FitOptions &box)
+{
+    for (size_t i=0;i<stripes.size();++i) {
+        const auto &a=stripes[i];
+        for(size_t j=i+1;j<stripes.size();++j) {
+            const auto &b=stripes[j];
+            const int top=std::max({a.bounds.y,b.bounds.y,box.firstRow});
+            const int bottom=std::min({a.bounds.br().y,b.bounds.br().y,box.endRow});
+            if (bottom-top<60) continue;
+            const auto inBox=[&](const Stripe &s,int y) {
+                const double x=s.baseX+s.slope*(y-s.bounds.br().y);
+                return x>=box.firstColumn && x<box.endColumn;
+            };
+            for(int y:{top,(top+bottom)/2,bottom-1})
+                if(inBox(a,y)&&inBox(b,y))return true;
+        }
+    }
+    return false;
+}
+
 FitOptions workingBox(const cv::Mat &image,const std::vector<Stripe> &stripes,int i,double peak)
 {
     const int split=(stripes[0].baseX+stripes[1].baseX)/2;
@@ -123,9 +145,18 @@ FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,
         if(!valid(seed)||!valid(*other)) throw std::invalid_argument("双线选区超出图像范围。");
         auto stripes=brightStripes(gray);
         if(identifyPair(stripes)!=RegionStatus::Found) {
-            result.regions="hold";
-            result.primary=primary.missing(lastBoxes?(*lastBoxes)[0]:seed,adjacent,seconds);
-            result.other=secondary.missing(lastBoxes?(*lastBoxes)[1]:*other,adjacent,seconds);
+            const auto &active=lastBoxes?(*lastBoxes)[0]:seed;
+            const auto &inactive=lastBoxes?(*lastBoxes)[1]:*other;
+            result.other=secondary.missing(inactive,adjacent,seconds);
+            // The lead line reaches the seam before the trailing line. Stay in
+            // its assigned region; never assign a lone stripe by scan order.
+            if (findStart && !competingBranches(stripes,active)) {
+                result.regions="start_only";
+                result.primary=primary.push(gray,active,adjacent,seconds,false);
+            } else {
+                result.regions="hold";
+                result.primary=primary.missing(active,adjacent,seconds);
+            }
         } else {
             const int side=seed.firstColumn < other->firstColumn ? 0 : 1;
             const auto follow=[&](int i,const FitOptions &reference,AdaptiveTracker &tracker) {
@@ -142,7 +173,8 @@ FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,
                              p->v<roi.firstRow || p->v>=roi.endRow);
             };
             result.regions=outside(result.primary,seed)||outside(*result.other,*other)?"outside":"follow";
-            lastBoxes=std::array<FitOptions,2>{result.primary.searched,result.other->searched};
+            if (!findStart || result.primary.fit.point)
+                lastBoxes=std::array<FitOptions,2>{result.primary.searched,result.other->searched};
         }
     }
     result.milliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();

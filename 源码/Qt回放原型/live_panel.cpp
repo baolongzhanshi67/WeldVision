@@ -549,7 +549,7 @@ bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptio
     auto *parameters = new QGridLayout;
     parameters->addWidget(new QLabel("激光线"), 0, 0);
     parameters->addWidget(new QLabel("最低峰值灰度"), 0, 1);
-    parameters->addWidget(new QLabel("两框左右分开后自动跟随亮带。\n单框仍在已选范围内搜索。"),0,2,3,1);
+    parameters->addWidget(new QLabel("双线可分时自动跟随。\n找起点不要求跟踪线可见。"),0,2,3,1);
     std::array<QDoubleSpinBox, 2> peak;
     for (int line = 0; line < 2; ++line) {
         configure(peak[line], 1, 255, fit[line].minPeak);
@@ -849,7 +849,9 @@ void LivePanel::start(ExperimentMode requested)
         if (!other.isEmpty() && !other.intersects(selected)) {
             settings.auxiliary = fit[1-line];
             if (other.right()<selected.left() || selected.right()<other.left())
-                log->add(module(), "双框跟随已启用。按已确认的左右用途找线，双线位置不明确时暂停出点。");
+                log->add(module(), requested==ExperimentMode::FindStart ?
+                    "用起点线判定起点。双线可分时跟随亮带，跟踪线不可见时在起点框内独立搜索。" :
+                    "双框跟随已启用。按已确认的左右用途找线，双线位置不明确时暂停出点。");
             else log->add(module(),"两框在水平方向重叠，本轮保持原选区。",Severity::Warning);
         }
         settings.fitImageSize = regionImageSize;
@@ -888,7 +890,7 @@ void LivePanel::start(ExperimentMode requested)
     latest.setText("等待相机首帧");
     entryState.setText(mode == ExperimentMode::FindStart ? "自动判断 · 等待初始参照" : "起点模式 · 自动判断");
     notify(mode == ExperimentMode::FindStart
-        ? "先保持条纹清晰稳定，再平稳扫过起点。自动判断折点出现或位置变化。"
+        ? "先保持起点线清晰稳定，再平稳扫过起点。跟踪线可以在焊件外。"
         : "正在打开相机并开始采集…");
     deviceState.setText("连接中 · " + settings.serial);
     setBusy(true, true);
