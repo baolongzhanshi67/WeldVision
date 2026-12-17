@@ -144,7 +144,7 @@ public:
         tools.setText("分析工具");
         tools.setMenu(menu);
         sources->addWidget(&tools);
-        dualAction = menu->addAction("双线框选与分析", this, [this] { configureDual(); });
+        dualAction = menu->addAction("双线选区与分析", this, [this] { configureDual(); });
         dualAction->setEnabled(false);
         reportAction=menu->addAction("导出跟踪报告",this,[this] {
             const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");

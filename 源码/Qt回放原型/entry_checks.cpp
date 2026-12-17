@@ -1,5 +1,6 @@
 #include "replay_data.h"
 #include "plane_fit.h"
+#include "laser_regions.h"
 #include "tracking_report.h"
 #include <QTemporaryDir>
 #include <opencv2/imgproc.hpp>
@@ -74,6 +75,12 @@ int main(int argc, char **argv)
     QTextStream log(stdout);
     using namespace weld;
     testPlane();
+    require(proposeLaserRegions(cv::Mat::zeros(720,1024,CV_8U)).status==RegionStatus::Missing,"blank region search");
+    cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
+    for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);
+    require(proposeLaserRegions(bars).status==RegionStatus::Unverified,"two straight reflections");
+    cv::line(bars,{650,0},{650,400},cv::Scalar(210),9);
+    require(proposeLaserRegions(bars).status==RegionStatus::Ambiguous,"three bright lines");
     const FitOptions box{0,440,0,24,0,520};
     cv::Mat left(440,520,CV_8U,cv::Scalar(0));
     cv::line(left,{260,0},{260,200},cv::Scalar(220),5);
@@ -168,11 +175,42 @@ int main(int argc, char **argv)
         return 0;
     QDir root(app.arguments().at(1));
     int cases = 0;
+    int dualFrames=0, singleFrames=0;
     for (const auto &name : root.entryList({"20261211_*"}, QDir::Dirs | QDir::NoDotAndDotDot)) {
         const auto folder = root.filePath(name);
-        if(name.contains("_171544_")||name.contains("_184356_")){
-            const auto images=loadRecordedFrames(folder);
-            const auto dual=analyzeTracks(images,{720,1440,0,24,1300,2230},FitOptions{720,1440,0,24,540,1300});
+        const bool dualRecording=name.contains("_171544_") || name.contains("_184356_");
+        const auto images=QDir(folder).exists("frames.csv")?loadRecordedFrames(folder):std::vector<RecordedFrame>{};
+        RegionProposal initial;
+        for(const auto &frame:images){
+            QFile file(frame.imagePath);
+            require(file.open(QIODevice::ReadOnly),"region input");
+            const auto bytes=file.readAll();
+            const auto image=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,const_cast<char*>(bytes.constData())),cv::IMREAD_GRAYSCALE);
+            require(!image.empty(),"region decode");
+            const auto proposal=proposeLaserRegions(image);
+            if(dualRecording){
+                if(proposal.status!=RegionStatus::Found)
+                    log<<name<<" frame "<<frame.number<<" region status "<<int(proposal.status)<<Qt::endl;
+                require(proposal.status==RegionStatus::Found && proposal.boxes[0].endColumn<=proposal.boxes[1].firstColumn,
+                        "two distinct automatic regions");
+                require(proposal.joints[0].u<1300 && proposal.joints[1].u>1300,"physical left/right order");
+                if(frame.number==images.front().number) initial=proposal;
+                ++dualFrames;
+            }else{
+                require(proposal.status!=RegionStatus::Found,"false pair on single stripe");
+                ++singleFrames;
+            }
+        }
+        if(dualRecording){
+            for (const auto &r:initial.boxes) log<<"ROI "<<r.firstColumn<<","<<r.firstRow<<" - "<<r.endColumn<<","<<r.endRow<<Qt::endl;
+            const auto dual=analyzeTracks(images,initial.boxes[1],initial.boxes[0]);
+            const auto reference=analyzeTracks(images,{720,1440,0,24,1300,2230},FitOptions{720,1440,0,24,540,1300});
+            double maxDelta=0;
+            for(int i=0;i<dual.size();++i)
+                for(auto key:{"u","v","aux_u","aux_v"})
+                    maxDelta=std::max(maxDelta,std::abs(dual[i].toObject()[key].toDouble()-reference[i].toObject()[key].toDouble()));
+            log<<"vs manual max pixel delta "<<maxDelta<<Qt::endl;
+            require(maxDelta<.001,"fixed automatic boxes vs reference boxes");
             int both=0;
             for(const auto &r:dual){
                 const auto row=r.toObject();
@@ -286,6 +324,8 @@ int main(int argc, char **argv)
         }
         log << Qt::endl;
     }
+    log<<"Auto pair "<<dualFrames<<" single rejected "<<singleFrames<<Qt::endl;
+    require(dualFrames>=121 && singleFrames>=340,"missing region tests");
     require(cases >= 7, "missing recordings");
     const auto scans = loadRecordedFrames(app.arguments().at(2));
     const auto legacy = replayFrames(scans,26,50,{});

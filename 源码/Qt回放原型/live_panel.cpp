@@ -1,4 +1,5 @@
 #include "live_panel.h"
+#include "laser_regions.h"
 #include "replay_data.h"
 #include "plane_fit.h"
 #include "tracking_report.h"
@@ -225,8 +226,9 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     devices->addWidget(chooseFolder, 9, 3);
     outputFolder.setToolTip(outputFolder.text());
     connect(&outputFolder,&QLineEdit::textChanged,this,[this](const QString &path){outputFolder.setToolTip(path);});
-    auto *fitButton = new QPushButton("两条激光线选区");
+    auto *fitButton = new QPushButton("激光线选区");
     fitButton->setObjectName("fitSettings");
+    fitButton->setToolTip("停止预览后进入。首次自动找双线，可交换蓝橙框或手动调整。");
     preview.setText("预览图像");
     capture.setText("采集图像");
     capture.setObjectName("captureImages");
@@ -240,7 +242,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     devices->addWidget(&quality,11,0,1,4);
     devices->setRowStretch(11,1);
     deviceLatest.setWordWrap(true);
-    deviceLatest.setText("刷新相机并预览，停止采集后框选激光线。");
+    deviceLatest.setText("首次使用先预览两个清晰折点，停止后点「激光线选区」。");
     devices->addWidget(&deviceLatest,12,0,1,4);
     taskInputs = new QWidget;
     auto *grid = new QGridLayout(taskInputs);
@@ -288,7 +290,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     run->addWidget(&latest);
     status.setObjectName("liveStatus");
     status.setWordWrap(true);
-    status.setText("请先到「设备调试」刷新相机、预览并框选激光线。");
+    status.setText("请到「设备调试」刷新相机。已保存的选区可直接复用。");
     replayOutput.setText("回放本次结果");
     replayOutput.setEnabled(false);
     auto *footer = new QHBoxLayout;
@@ -435,9 +437,9 @@ void LivePanel::refreshDevices()
             camera.addItem("未发现设备");
         else if (const int match = camera.findData(previous); match >= 0)
             camera.setCurrentIndex(match);
-        deviceLatest.setText(devices.empty() ? "等待相机连接" : "选择相机后点「预览图像」，再停止采集并框选激光线。");
+        deviceLatest.setText(devices.empty() ? "等待相机连接" : "首次配置请先预览，停止后点「激光线选区」自动找双线。");
         notify(devices.empty() ? "SDK 枚举到 0 台相机。请检查网口链路和相机 IP，再刷新。"
-                       : QString("发现 %1 台相机。选择实验相机，预览画面后为两条激光线分别框选区域。")
+                       : QString("发现 %1 台相机。已有选区可直接定位，首次请预览后点「激光线选区」。")
                              .arg(static_cast<qulonglong>(devices.size())), devices.empty() ? Severity::Warning : Severity::Info);
     } catch (const std::exception &error) {
         camera.clear();
@@ -457,8 +459,8 @@ void LivePanel::editFitSettings()
 {
     const auto &image = sensorView.currentImage();
     if (image.isNull() || imageCameraSerial != camera.currentData().toString()) {
-        log->add("设备调试","没有当前相机的预览图，无法框选。",Severity::Warning);
-        QMessageBox::information(this, "两条激光线选区", "先预览这台相机的画面，能看到激光线后点「停止」，再来框选。");
+        log->add("设备调试","没有当前相机的预览图，无法设置选区。",Severity::Warning);
+        QMessageBox::information(this, "两条激光线选区", "先预览这台相机，画面中两个折点都清晰后停止采集，再点「激光线选区」。");
         return;
     }
 
@@ -475,46 +477,71 @@ void LivePanel::editFitSettings()
     deviceView.showRegions(bounds);
     updateReadiness();
     log->add("设备调试",regionState.text());
-    status.setText("已更新选区，可返回「实时定位」选择起点精定位或实时跟踪。");
+    status.setText("已更新选区，同一台相机和分辨率下自动复用。安装位置变化后请复核。");
 }
 
 bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptions,2> &fit, bool both)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle("两条激光线选区");
+    dialog.setWindowTitle(both ? "回放 · 双线选区" : "设备调试 · 激光线选区");
     dialog.resize(820, 680);
     QVBoxLayout layout(&dialog);
-    auto *help = new QLabel("选择激光线，在图上拖框，包含这条线拐点上下两段。给条纹移动留些余量，两个框分别只包含各自的线。");
+    auto *help = new QLabel("蓝框用于找起点，橙框用于跟踪。请按实际安装位置核对用途。需要手动调整时，选择一条线并在图上拖框。");
     help->setWordWrap(true);
     layout.addWidget(help);
     auto *lineChoice = new QComboBox;
     lineChoice->addItems({"起点激光线（蓝框）", "跟踪激光线（橙框）"});
-    layout.addWidget(lineChoice);
+    auto *tools=new QHBoxLayout;
+    auto *locate=new QPushButton("自动找双线");
+    auto *exchange=new QPushButton("交换蓝橙框");
+    locate->setObjectName("findLaserPair");
+    exchange->setObjectName("swapLaserPair");
+    exchange->setToolTip("只交换两框的位置。光平面和灰度阈值仍按起点、跟踪用途配置。");
+    tools->addWidget(locate);
+    tools->addWidget(exchange);
+    tools->addStretch();
+    tools->addWidget(new QLabel("手动调整"));
+    tools->addWidget(lineChoice);
+    layout.addLayout(tools);
     auto *editor = new ImagePreview;
     editor->setMinimumSize(420, 280);
     editor->showImage(image);
     layout.addWidget(editor, 1);
 
-    std::array<QRect, 2> bounds;
-    bounds = {fitRegion(fit[0]), fitRegion(fit[1])};
+    std::array<QRect,2> bounds{fitRegion(fit[0]),fitRegion(fit[1])};
+    std::optional<std::array<weld::PixelPoint,2>> marks;
     auto *summary = new QLabel;
+    summary->setObjectName("pairSummary");
     summary->setWordWrap(true);
     layout.addWidget(summary);
-    const auto redraw = [&] {
+    const auto complete=[&] {return !bounds[0].isEmpty() && !bounds[1].isEmpty();};
+    const auto redraw = [&](const QString &message) {
         editor->showRegions(bounds);
-        const auto description = [](const QRect &region) {
-            return region.isEmpty() ? QString("待框选") : QString("%1 × %2 像素").arg(region.width()).arg(region.height());
-        };
-        summary->setText(QString("起点激光线 %1　　跟踪激光线 %2").arg(description(bounds[0]), description(bounds[1])));
+        if (marks) {
+            editor->showImage(image,{(*marks)[1].u,(*marks)[1].v},true);
+            editor->showAuxiliary((*marks)[0]);
+        } else editor->showImage(image);
+        exchange->setEnabled(complete());
+        QString assignment;
+        if (complete() && !bounds[0].intersects(bounds[1])) {
+            if (bounds[0].right()<bounds[1].left()) assignment="左侧找起点，右侧跟踪。";
+            else if (bounds[1].right()<bounds[0].left()) assignment="左侧跟踪，右侧找起点。";
+        }
+        summary->setText(message + " " + assignment);
     };
-    redraw();
     editor->onRegionSelected([&](const QRect &region) {
         if (region.width() > 24 && region.height() >= 150) {
             bounds[lineChoice->currentIndex()] = region;
-            redraw();
+            marks.reset();
+            redraw("已调整选区，请保留折点上下两段条纹。");
         } else {
-            summary->setText("框太小了。请把这条线拐点上下两段一起框进去。");
+            summary->setText("框太小了。请把这条线折点上下两段一起框进去。");
         }
+    });
+    QObject::connect(exchange,&QPushButton::clicked,&dialog,[&] {
+        std::swap(bounds[0],bounds[1]);
+        if(marks) std::swap((*marks)[0],(*marks)[1]);
+        redraw("已交换两个框，请核对对应的光平面。");
     });
 
     auto *parameters = new QGridLayout;
@@ -528,10 +555,43 @@ bool editRegions(QWidget *parent, const QImage &image, std::array<weld::FitOptio
         parameters->addWidget(&peak[line], line + 1, 1);
     }
     layout.addLayout(parameters);
+    const auto findPair=[&] {
+        const bool reverse=complete() && bounds[0].center().x()>bounds[1].center().x();
+        const int startSide=reverse?1:0;
+        const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+        const cv::Mat input(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
+        weld::RegionProposal pair;
+        try {
+            pair=weld::proposeLaserRegions(input,{peak[startSide].value(),peak[1-startSide].value()});
+        } catch(const std::exception &) {
+            redraw("图像分析失败，保留原选区。可以手动拖框。");
+            return;
+        }
+        if (pair.status!=weld::RegionStatus::Found) {
+            const QString reason = pair.status==weld::RegionStatus::Missing ? "未找到两条清晰亮带" :
+                pair.status==weld::RegionStatus::Ambiguous ? "亮带数量或间距不明确" : "未能同时验证两个折点";
+            redraw(reason+"，未改动选区。请换一帧或手动拖框。");
+            return;
+        }
+        bounds={fitRegion(pair.boxes[startSide]),fitRegion(pair.boxes[1-startSide])};
+        marks=pair.joints;
+        if(reverse) std::swap((*marks)[0],(*marks)[1]);
+        redraw("已找到两个折点，请核对用途。");
+    };
+    QObject::connect(locate,&QPushButton::clicked,&dialog,findPair);
+    if (!complete() && (both || (bounds[0].isEmpty() && bounds[1].isEmpty()))) findPair();
+    else redraw("已载入原选区。需要重新识别时点「自动找双线」。");
     QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons.button(QDialogButtonBox::Ok)->setText(both ? "确认并分析" : "保存并复用");
+    buttons.button(QDialogButtonBox::Cancel)->setText("取消");
+    buttons.button(QDialogButtonBox::Ok)->setDefault(true);
     layout.addWidget(&buttons);
     QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (both && (bounds[0].isEmpty() || bounds[1].isEmpty())) {
+        if (bounds[0].isEmpty() && bounds[1].isEmpty()) {
+            summary->setText("请先自动找双线，或选择需要的激光线并拖框。");
+            return;
+        }
+        if (both && !complete()) {
             QMessageBox::warning(&dialog, "双线分析", "请分别选择起点线和跟踪线。");
             return;
         }
@@ -747,7 +807,7 @@ void LivePanel::updateReadiness()
     deviceState.setText(sn.isEmpty() ? "相机未选择" : "已枚举 · " + sn);
     const auto ready = [&](int i) {
         return !sn.isEmpty() && sn == regionCameraSerial && !fitRegion(fit[i]).isEmpty()
-            ? "已选 · 方向自动" : "待框选";
+            ? "已配置" : "待配置";
     };
     regionState.setText(QString("起点线 %1　跟踪线 %2").arg(ready(0), ready(1)));
     if (!worker.isRunning())
@@ -769,7 +829,7 @@ void LivePanel::start(ExperimentMode requested)
         return;
     }
     if (analyze && (settings.serial != regionCameraSerial || fitRegion(fit[line]).isEmpty())) {
-        notify("请先到「设备调试」预览并停止，再框选本次要用的激光线。", Severity::Warning);
+        notify("请到「设备调试」预览并停止，点「激光线选区」确认蓝框和橙框。", Severity::Warning);
         return;
     }
     settings.fps = fps.value();
