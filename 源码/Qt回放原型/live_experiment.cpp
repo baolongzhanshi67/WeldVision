@@ -143,6 +143,15 @@ public:
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
         if (tracking || settings.mode==ExperimentMode::FindStart)
             details["region_policy"]="independent";
+        if(settings.timeSource!=alignment::Source::CameraOnly){
+            auto fields=calibrationOutputFields(*settings.calibration);
+            details["base_output"]=QJsonObject{
+                {"calibration",fields},{"frame_clock",settings.timeSource==alignment::Source::CameraClock?"timestamp_latch":"host_arrival_estimate"},
+                {"advance_ns",settings.advanceNs},{"pose_clock","ReadPOSE2_host_midpoint"},
+                {"host_clock","steady_ns"},{"max_pose_interval_ns",alignment::maxSpan},
+                {"max_matrix_rtt_ns",alignment::maxRoundTrip},{"max_age_ns",alignment::maxAge},
+                {"motion_control",false},{"hardware_synced",false}};
+        }
         QSaveFile setup(QDir(folder).filePath("experiment.json"));
         const auto bytes = QJsonDocument(details).toJson();
         if (!setup.open(QIODevice::WriteOnly) || setup.write(bytes) != bytes.size() || !setup.commit())
@@ -276,6 +285,9 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             throw std::runtime_error("请先刷新相机并选择设备序列号。");
         if (analyze && settings.calibration && settings.calibration->serial != settings.serial)
             throw std::runtime_error("标定文件的相机序列号与所选设备不一致。");
+        if(settings.timeSource!=alignment::Source::CameraOnly&&
+           (!analyze||!settings.calibration||!settings.calibration->eye||!settings.calibration->plane))
+            throw std::runtime_error("输出基座点需要本侧光平面和手眼标定。");
         loadGalaxyRuntime();
         GalaxySession session;
         // Refresh the SDK device list in the session that will open the camera.
@@ -296,6 +308,20 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             camera.setExposureAndGain(settings.exposureUs, settings.gainDb);
         camera.setFrameRate(settings.fps);
         const quint64 tickHz = camera.cameraTickHz();
+        alignment::Clock frameClock;
+        const auto latch=[&](int attempts){
+            alignment::Anchor best{};
+            for(int i=0;i<attempts;++i){
+                std::uint64_t tick=0;
+                auto begin=alignment::nanos();
+                if(!camera.timestampLatch(tick))break;
+                auto end=alignment::nanos();
+                if(!best.tick||end-begin<best.end-best.begin)best={tick,begin,end};
+            }
+            return frameClock.sample(best,tickHz);
+        };
+        if(settings.timeSource==alignment::Source::CameraClock&&(!tickHz||!latch(3)))
+            throw std::runtime_error("相机时钟无法锁存，未启用基座输出。检查设备支持与网络，台架可手动选收帧估算。");
         if (!findStart) {
             operation = "创建实验记录";
             files.open(settings, tickHz);
@@ -303,6 +329,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
         operation = "启动图像采集";
         camera.start();
         const auto started = HostClock::now();
+        auto nextClockCheck=started+std::chrono::seconds(5);
         operation = "读取相机图像";
         if (findStart) {
             operation = "创建实验记录";
@@ -338,6 +365,16 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             record.index = ++frameCount;
             record.deviceId = frame.frameId;
             record.elapsedSeconds = elapsed;
+            if(settings.timeSource!=alignment::Source::CameraOnly){
+                record.resultFolder=files.folder;
+                record.time=frameClock.frame(frame.cameraTicks,tickHz,alignment::nanos(frame.hostReceived),
+                                              settings.timeSource,settings.advanceNs);
+                if(findStart)record.deadlineNs=alignment::nanos(started)+5000*alignment::ms;
+                if(settings.timeSource==alignment::Source::CameraClock&&frame.hostReceived>=nextClockCheck){
+                    latch(1);
+                    nextClockCheck=frame.hostReceived+std::chrono::seconds(5);
+                }
+            }
             if (frameCount == 1)
                 firstArrival = elapsed;
             const bool adjacent = frameCount == 1 || isAdjacent(previousId, frame.frameId);

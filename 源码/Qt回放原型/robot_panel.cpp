@@ -136,7 +136,7 @@ RobotPanel::RobotPanel(RunLog *logger,QLabel *indicator):log(logger),header(indi
     fileInfo.setTextInteractionFlags(Qt::TextSelectableByMouse);
     fileInfo.setText("连接后自动按会话保存 CSV，时间取自本机。");
     page->addWidget(&fileInfo);
-    auto *hint=new QLabel("核对端口与工具号后再连接。仅查询基座坐标系下的位姿与状态，数据未与相机对时，不参与运动控制。");
+    auto *hint=new QLabel("核对端口与工具号后再连接。仅查询基座坐标系下的位姿与状态，基座输出请到实时定位页选择时间匹配方式。仅查询，不发送运动指令。");
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#526e81;");
     page->addWidget(hint);
@@ -199,6 +199,7 @@ RobotPanel::~RobotPanel()
 void RobotPanel::clearReadings()
 {
     matrixSample={};
+    if(onLoss)onLoss();
     for(auto &v:values)v.setText("—");
     mode.setText("—");
     flags.setText("等待有效状态");
@@ -304,6 +305,7 @@ void RobotPanel::receive(const QJsonObject &r)
         matrixSample["tool"]=tool.value();
         matrixSample["controller"]=controller();
         matrixSample["seq"]=samples;
+        if(onMatrix)onMatrix(matrixSample);
     }
     for(int i=0;i<6;++i)values[i].setText(QString::number(p[i].toDouble(),'f',3));
     mode.setText(modeName(bits));
@@ -358,6 +360,7 @@ void RobotPanel::finished()
     watchdog.stop();
     stale.stop();
     csv.close();
+    if(onLoss)onLoss();
     if(!failed){
         const auto message=checking?QString("本机 SDK 初始化和释放成功。尚未连接控制器。"):
              QString("已断开连接，共读取 %1 组有效数据。").arg(samples);

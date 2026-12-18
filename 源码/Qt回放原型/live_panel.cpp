@@ -269,7 +269,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
             auto &field = row ? roughEnd[i] : rough[i];
             configure(field, -100000, 100000, 0, 3);
             field.setAccessibleName(name + axes[i]);
-            field.setToolTip("仅随实验记录保存。移动中图像与机器人位姿尚未对时。");
+            field.setToolTip("仅随实验记录保存。当前粗点不参与控制。");
             addField(grid, row, 2*i+1, axes[i], field);
         }
     }
@@ -278,6 +278,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     entryState.setToolTip("连续 5 帧有条纹但无折点，等待折点出现。已有连续 3 帧稳定折点，等待位置变化。");
     grid->addWidget(&entryState,0,7);
     grid->addWidget(new QLabel("粗起终点仅记录"),1,7);
+    setupSync(grid);
     run->addWidget(taskInputs);
     auto *actions = new QHBoxLayout;
     seek.setText("起点精定位（5 秒）");
@@ -388,7 +389,22 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     });
     connect(&replayOutput, &QPushButton::clicked, this, [this, replayResult] { tabs->setCurrentIndex(3); replayResult(lastFolder); });
     connect(&worker, &QFutureWatcher<ExperimentSummary>::finished, this, [this] {
-        const auto result = worker.result();
+        if(baseSession&&worker.result().outcome==ExperimentSummary::Failure)
+            baseSession->disconnect("cancelled");
+        pollBase();
+        if(baseSession&&baseSession->pending()){
+            finishing=true;stop.setEnabled(false);markEnd.setEnabled(false);
+            latest.setText("采集结束，等待最后的位姿匹配…");return;
+        }
+        finishExperiment();
+    });
+    setupProfiles(header);
+}
+
+void LivePanel::finishExperiment()
+{
+        auto result = worker.result();
+        endBase(result);
         if (!result.folder.isEmpty())
             lastFolder = result.folder;
         if (mode == ExperimentMode::Preview || mode == ExperimentMode::Capture)
@@ -409,14 +425,17 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
         updateReadiness();
         if(result.outcome==ExperimentSummary::Failure) deviceState.setText("任务异常 · 查看日志");
         else if(!camera.currentData().toString().isEmpty()) deviceState.setText("已停止 · "+camera.currentData().toString());
-    });
-    setupProfiles(header);
 }
 
 LivePanel::~LivePanel()
 {
     stopRequested = true;
     worker.waitForFinished();
+    if(baseSession){
+        robotPanel->onMatrix={};robotPanel->onLoss={};
+        baseSession->disconnect("cancelled");
+        baseSession->poll(alignment::nanos(),[](const auto&){});
+    }
     if (saveTimer.isActive()) saveProfile(autoPath);
 }
 
@@ -631,7 +650,7 @@ void LivePanel::setupCalibration()
                 }
         }
         if(calibration&&calibration->eye)
-            details << QString("手眼已载入    相机 → 工具 %1    %2    ·    仅静态核对，运动对时待接入")
+            details << QString("手眼已载入    相机 → 工具 %1    %2    ·    实时定位页可启用基座输出")
                        .arg(calibration->eye->tool).arg(calibration->eye->controller);
         else details << "手眼待标定  ·  相机随臂移动，棋盘固定。静态标定不需要激光。";
         summary->setText(description + "\n\n" + details.join("\n"));
@@ -847,6 +866,7 @@ void LivePanel::start(ExperimentMode requested)
         if (settings.calibration)
             settings.calibration->plane = laserPlanes[line];
     }
+    if(analyze&&!beginBase(settings))return;
     settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
     settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
     stopRequested = false;
@@ -984,7 +1004,7 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     QStringList fields{QString::number(frame.deviceId), value(frame.elapsedSeconds), {}, {}, {}, {}, fitLabel(frame.status)};
     if (frame.pixel)
         fields[2] = QString("(%1, %2)").arg(value(frame.pixel->u), value(frame.pixel->v));
-    if (frame.position) {
+    if (frame.position&&!baseSession) {
         fields[3] = value(frame.position->x);
         fields[4] = value(frame.position->y);
         fields[5] = value(frame.position->z);
@@ -996,5 +1016,6 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     trajectory.insertRow(row);
     for (int column = 0; column < fields.size(); ++column)
         trajectory.setItem(row, column, new QTableWidgetItem(fields[column]));
+    submitBase(frame,candidate,row);
     trajectory.scrollToBottom();
 }

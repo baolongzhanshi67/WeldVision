@@ -1,4 +1,5 @@
 #include "robot_reader.h"
+#include "base_sync.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -190,7 +191,11 @@ int runReader()
                 float n[3]{},o[3]{},a[3]{},p[3]{};
                 int word=0;
                 result["matrixStart"]=utc();
+                const auto queryBegin=alignment::nanos();
                 int code=sdk.noap?sdk.noap(n,o,a,p,axes,word,1,tool,0,sdk.id):-15;
+                const auto queryEnd=alignment::nanos();
+                result["matrix_begin_ns"]=queryBegin;
+                result["matrix_end_ns"]=queryEnd;
                 result["matrixEnd"]=utc();
                 if(code)result["matrixError"]=QString("ReadPOSE2 返回 %1，%2").arg(code).arg(sdkProblem(code));
                 else{

@@ -36,6 +36,8 @@ void LivePanel::setupProfiles(QHBoxLayout *bar)
         connect(box,&QSpinBox::valueChanged,this,[this]{scheduleSave();});
     for(auto *box : {&trackingImages,&manualExposure})
         connect(box,&QCheckBox::toggled,this,[this]{scheduleSave();});
+    connect(&outputMode,&QComboBox::currentIndexChanged,this,[this]{scheduleSave();});
+    connect(&advance,&QDoubleSpinBox::valueChanged,this,[this]{scheduleSave();});
     connect(&outputFolder,&QLineEdit::textChanged,this,[this]{scheduleSave();});
 }
 
@@ -55,6 +57,8 @@ QJsonObject LivePanel::snapshot() const
         {"saveImages",trackingImages.isChecked()},{"imageCount",imageCount.value()},{"limit",trackingLimit.value()},
         {"rough",origin},{"end",end},{"lines",lines},{"roiSerial",regionCameraSerial},
         {"width",regionImageSize.width()},{"height",regionImageSize.height()},{"calibration",QJsonValue::Null}};
+    data["outputMode"]=outputMode.currentIndex();
+    data["timeAdvanceMs"]=advance.value();
     if(calibration){
         auto fields=calibrationOutputFields(*calibration);
         for(int i=0;i<2;++i)
@@ -113,6 +117,8 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
         };
         for(auto key:{"manual","saveImages"}) check(d[key].isBool());
         check(d["camera"].isString() && d["roiSerial"].isString());
+        if(d.contains("outputMode"))number(d["outputMode"],0,2,true);
+        if(d.contains("timeAdvanceMs"))number(d["timeAdvanceMs"],-250,250);
         number(d["fps"],1,23.5);number(d["gain"],0,24);number(d["exposure"],1,1000000);
         number(d["imageCount"],1,5000,true);number(d["limit"],0,100000,true);
         for(auto key:{"rough","end"}){
@@ -153,6 +159,8 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
             log->add("参数","已忽略旧版固定基座和手动模式设置，起点将自动判断。");
         preferredCamera=selected.isEmpty()?d["camera"].toString():selected;
         calibration=cal;laserPlanes=planes;fit=options;
+        outputMode.setCurrentIndex(d["outputMode"].toInt());
+        advance.setValue(d["timeAdvanceMs"].toDouble());
         regionCameraSerial=d["roiSerial"].toString();regionImageSize=size;
         fps.setValue(d["fps"].toDouble());gain.setValue(d["gain"].toDouble());
         exposure.setValue(d["exposure"].toDouble());

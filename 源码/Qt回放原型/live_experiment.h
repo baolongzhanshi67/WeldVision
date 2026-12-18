@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera_calibration.h"
+#include "base_sync.h"
 
 #include <QImage>
 #include <QString>
@@ -27,6 +28,8 @@ struct ExperimentSettings
     int frameLimit = 0;
     QString outputRoot;
     bool saveTrackingImages = false;
+    alignment::Source timeSource=alignment::Source::CameraOnly;
+    qint64 advanceNs=0;
     weld::FitOptions fit;
     QSize fitImageSize;
     std::optional<CameraCalibration> calibration;
@@ -50,6 +53,9 @@ struct ExperimentFrame
     QString search, review, regionMode;
     weld::FitOptions searched;
     double fitMs = 0;
+    alignment::FrameStamp time;
+    qint64 deadlineNs=0;
+    QString resultFolder;
 };
 
 struct ExperimentSummary

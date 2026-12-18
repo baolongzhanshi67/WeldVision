@@ -1,0 +1,131 @@
+#include "live_panel.h"
+#include "robot_panel.h"
+
+void LivePanel::setupSync(QGridLayout *grid)
+{
+    auto *bar=new QHBoxLayout;
+    outputMode.setObjectName("baseMode");
+    outputMode.addItems({"相机坐标 / 像素","基座坐标 · 相机时钟","基座坐标 · 收帧估算"});
+    advance.setObjectName("baseAdvance");
+    advance.setRange(-250,250);advance.setDecimals(1);advance.setSuffix(" ms");
+    advance.setToolTip("匹配时刻 = 图像时刻 − 补偿。正数向前找位姿。仅按实测调整。");
+    baseHint.setObjectName("baseHint");
+    baseHint.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    baseHint.setStyleSheet("color:#12687a;font-weight:600;");
+    bar->addWidget(new QLabel("输出"));bar->addWidget(&outputMode);
+    bar->addWidget(new QLabel("时间补偿"));bar->addWidget(&advance);
+    bar->addWidget(&baseHint,1);
+    grid->addLayout(bar,2,0,1,8);
+    auto refresh=[this]{
+        advance.setEnabled(outputMode.currentIndex()!=0);
+        baseHint.setText(QStringList{"不需要连接机械臂","优先使用 · 需相机支持时间戳锁存","仅台架估算 · 含传输延迟"}[outputMode.currentIndex()]);
+        baseHint.setToolTip("仅本机显示及文件输出。机器人时刻用位姿查询中点估计，不向机器人发送指令。");
+    };
+    connect(&outputMode,&QComboBox::currentIndexChanged,this,refresh);
+    refresh();
+    syncTimer.setInterval(20);
+    connect(&syncTimer,&QTimer::timeout,this,[this]{pollBase();});
+}
+bool LivePanel::beginBase(ExperimentSettings &cfg)
+{
+    if(outputMode.currentIndex()==0)return true;
+    auto fail=[&](QString txt){notify(txt,Severity::Warning);baseHint.setText("未启动 · 查看提示");return false;};
+    if(!cfg.calibration||!cfg.calibration->plane||!cfg.calibration->eye||cfg.calibration->serial!=cfg.serial)
+        return fail("基座输出需要匹配当前相机的内参、本侧光平面和手眼标定。");
+    if(!robotPanel->online())return fail("请先到「机器人通信」连接并读取新松位姿。");
+    const auto &eye=*cfg.calibration->eye;
+    if(eye.tool!=robotPanel->toolNumber()||eye.controller!=robotPanel->controller())
+        return fail("控制器或工具号与手眼标定不符，未启动基座输出。");
+    if(robotPanel->interval()>350)return fail("读取间隔过长，请断开后设置 200–350 ms 再连接。");
+    cfg.timeSource=alignment::Source(outputMode.currentIndex());
+    cfg.advanceNs=qRound64(advance.value()*alignment::ms);
+    baseSession=std::make_unique<alignment::Session>(eye);
+    lastSyncState.clear();
+    robotPanel->onMatrix=[this](const QJsonObject &o){
+        if(!baseSession)return;
+        baseSession->ingest(o,alignment::nanos());
+        if(!baseSession->lastFault.isEmpty())syncStatus(baseSession->lastFault);
+        pollBase();
+    };
+    robotPanel->onLoss=[this]{
+        if(!baseSession)return;
+        baseSession->disconnect();
+        syncStatus("disconnected");
+        pollBase();
+    };
+    robotPanel->requestMatrices(true);
+    syncTimer.start();
+    baseHint.setText("等待前后位姿 · 只读");
+    log->add("时间匹配",QString("%1  ·  工具 %2  ·  补偿 %3 ms  ·  位姿查询中点估计")
+              .arg(outputMode.currentText()).arg(eye.tool).arg(advance.value()));
+    return true;
+}
+void LivePanel::syncStatus(const QString &code)
+{
+    if(lastSyncState==code)return;
+    lastSyncState=code;
+    const auto reason=alignment::explanation(code);
+    if(code!="ok")baseHint.setText("暂停出点 · "+reason);
+    log->add("时间匹配",code=="ok"?"已匹配前后位姿，输出基座坐标":reason,
+             code=="ok"?Severity::Info:Severity::Warning);
+}
+void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
+{
+    if(!baseSession)return;
+    baseSession->open(f.resultFolder);
+    if(!f.time.error.isEmpty())syncStatus(f.time.error);
+    if(!f.position||(!candidate&&!f.stable))return;
+    trajectory.item(row,0)->setData(Qt::UserRole,f.index);
+    trajectory.item(row,6)->setText("等待位姿");
+    trajectory.item(row,6)->setToolTip(QString("相机 XYZ (mm)   %1   %2   %3").arg(f.position->x).arg(f.position->y).arg(f.position->z));
+    baseSession->submit({f.time,f.index,f.deviceId,candidate?QString("start"):f.status,*f.position,f.deadlineNs});
+    pollBase();
+}
+void LivePanel::pollBase()
+{
+    if(!baseSession)return;
+    baseSession->poll(alignment::nanos(),[this](const alignment::Output &o){
+        syncStatus(o.status);
+        const auto &f=o.input;
+        QString text=alignment::explanation(o.status);
+        if(o.base){
+            const double span=double(o.right.at-o.left.at)/alignment::ms;
+            const double lag=double(o.emitted-f.time.target)/alignment::ms;
+            text=QString("%1 · %2").arg(f.event=="start"?"起点":f.event=="manual_end"?"标记终点":"跟踪",
+                outputMode.currentIndex()==1?"基座":"基座估算");
+            baseHint.setText(QString("基座 %1 点  ·  跳过 %2  ·  位姿间隔 %3 ms  ·  延迟 %4 ms")
+                .arg(baseSession->accepted).arg(baseSession->skipped).arg(span,0,'f',0).arg(lag,0,'f',0));
+            if(f.event=="start")
+                log->add("时间匹配",QString("起点帧 %1 · 基座 XYZ (mm)  %2  %3  %4")
+                    .arg(f.deviceId).arg((*o.base)[0],0,'f',3).arg((*o.base)[1],0,'f',3).arg((*o.base)[2],0,'f',3));
+        }
+        for(int i=trajectory.rowCount()-1;i>=0;--i){
+            if(trajectory.item(i,0)->data(Qt::UserRole).toInt()!=f.index)continue;
+            trajectory.item(i,6)->setText(text);
+            if(o.base)for(int k=0;k<3;++k)trajectory.item(i,k+3)->setText(QString::number((*o.base)[k],'f',3));
+            break;
+        }
+    });
+    if(!baseSession->ioError.isEmpty())syncStatus("write");
+    if(finishing&&!baseSession->pending()){
+        // Avoid clearing the active robot callback while it is being invoked.
+        finishing=false;
+        QTimer::singleShot(0,this,[this]{finishExperiment();});
+    }
+}
+void LivePanel::endBase(ExperimentSummary &result)
+{
+    if(!baseSession)return;
+    syncTimer.stop();
+    robotPanel->onMatrix={};robotPanel->onLoss={};robotPanel->requestMatrices(false);
+    const auto &s=*baseSession;
+    const auto summary=QString("基座输出 %1 点，未匹配 %2 点").arg(s.accepted).arg(s.skipped);
+    baseHint.setText(summary);
+    result.message+="  "+summary+"。";
+    if(s.skipped||!s.accepted){
+        if(result.outcome==ExperimentSummary::Success)result.outcome=ExperimentSummary::Notice;
+        if(!lastSyncState.isEmpty()&&lastSyncState!="ok")result.message+=alignment::explanation(lastSyncState);
+    }
+    if(!s.ioError.isEmpty()){result.message+=s.ioError;result.outcome=ExperimentSummary::Failure;}
+    baseSession.reset();
+}

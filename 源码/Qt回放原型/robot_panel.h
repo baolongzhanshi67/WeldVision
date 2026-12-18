@@ -1,6 +1,7 @@
 #pragma once
 #include "run_log.h"
 #include <array>
+#include <functional>
 #include <optional>
 
 class RobotPanel final : public QWidget {
@@ -8,6 +9,8 @@ public:
     RobotPanel(RunLog *log,QLabel *header);
     ~RobotPanel() override;
     void requestMatrices(bool on){wantMatrix=on;matrixSample={};}
+    std::function<void(const QJsonObject&)> onMatrix;
+    std::function<void()> onLoss;
     QJsonObject matrixReading() const {return matrixSample;}
     int toolNumber() const {return tool.value();}
     QString controller() const {return address.text().trimmed()+":"+QString::number(port.value());}

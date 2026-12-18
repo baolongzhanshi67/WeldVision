@@ -1,6 +1,7 @@
 #include "replay_data.h"
 #include "plane_fit.h"
 #include "hand_eye.h"
+#include "base_sync.h"
 #include <opencv2/calib3d.hpp>
 #include "laser_regions.h"
 #include "tracking_report.h"
@@ -75,6 +76,70 @@ static void testDualPlanes()
         require(p&&std::abs(p->z-400)<1 && r[i].depthRms.size()==4,"dual depth or role");
     }
     QTextStream(stdout)<<"Dual planes: both roles, depth, no light, double, movement, duplicate laser, insufficient/repeated poses and switched roles OK"<<Qt::endl;
+}
+
+static void testBaseSync()
+{
+    using namespace alignment;
+    Clock clock;
+    constexpr auto hz=125000000ULL;
+    constexpr qint64 t=100000*ms;
+    require(clock.sample({1000000,t-ms,t+ms},hz),"timestamp latch");
+    auto stamp=clock.frame(13500000,hz,t+141*ms,Source::CameraClock,5*ms);
+    require(stamp.error.isEmpty()&&stamp.target==t+95*ms,"camera time ignores transport jitter");
+    require(!clock.frame(1000,hz,t+145*ms,Source::CameraClock,0).error.isEmpty(),"clock reset");
+    Clock unknown;
+    require(unknown.frame(10,0,t,Source::CameraClock,0).error=="no_clock","missing clock fallback");
+    require(unknown.frame(10,0,t,Source::Arrival,42*ms).target==t-42*ms,"explicit host advance");
+    auto pose=[](double degrees,double x){
+        eye::Pose p=eye::Pose::eye();
+        const double a=degrees*CV_PI/180.;
+        p(0,0)=p(1,1)=std::cos(a);p(0,1)=-std::sin(a);p(1,0)=std::sin(a);p(0,3)=x;
+        return p;
+    };
+    HandEye hand{pose(0,2),7,"sim"};
+    auto sample=[&](int seq,int time,double angle,int bits=16){
+        const auto at=t+time*ms;
+        return QJsonObject{{"tool",7},{"controller","sim"},{"matrix_begin_ns",at-ms},{"matrix_end_ns",at+ms},
+            {"seq",seq},{"bits",bits},{"base_from_tool",eye::rows(pose(angle,time*.1))}};
+    };
+    auto observation=[&](int i,int time){
+        Observation o;
+        o.index=i;o.deviceId=100+i;o.event="track_stable";
+        o.time.host=t+(time+42)*ms;o.time.target=t+time*ms;o.camera={3,0,400};return o;
+    };
+    std::vector<Output> events;
+    auto receiver=[&](const Output &r){events.push_back(r);};
+    auto first=sample(1,0,179),second=sample(2,200,-179);
+    Session s(hand);
+    QTemporaryDir dir;
+    require(dir.isValid(),"sync temp");s.open(dir.path());
+    s.ingest(first,t+ms);s.submit(observation(1,100));s.submit(observation(2,150));
+    s.poll(t+195*ms,receiver);require(events.empty()&&s.pending(),"never extrapolate");
+    s.ingest(second,t+202*ms);s.poll(t+202*ms,receiver);
+    require(events.size()==2&&events[0].base&&events[1].base&&events[0].ratio==.5&&events[1].ratio==.75&&
+            cv::norm(*events[0].base-cv::Vec3d(5,0,400))<.00001,"ordered interpolation across +/-180 and TCP offset");
+    s.submit(observation(3,230));s.disconnect();s.poll(t+300*ms,receiver);
+    require(!events.back().base&&events.back().status=="disconnected"&&s.accepted==2&&s.skipped==1,"drop on disconnect");
+    QFile csv(dir.filePath("base_points.csv"));require(csv.open(QIODevice::ReadOnly),"base csv");
+    const auto lines=csv.readAll().trimmed().split('\n');
+    require(lines.size()==3&&lines[1].split(',')[5]=="5.000000"&&lines[2].startsWith("2,2,102,"),"ordered base CSV");
+    auto rejection=[&](QJsonObject b,int now,int target,QString reason){
+        Session q(hand);q.ingest(first,t+ms);
+        if(!b.isEmpty())q.ingest(b,t+now*ms);
+        auto v=observation(4,target);
+        if(reason=="deadline")v.deadline=t+200*ms;
+        q.submit(v);q.poll(t+now*ms,receiver);
+        require(!q.pending()&&!events.back().base&&events.back().status==reason,reason.toUtf8().constData());
+    };
+    rejection({},999,100,"timeout");rejection(second,203,-10,"before");
+    rejection(second,204,100,"deadline");rejection(sample(2,500,-179),502,100,"gap");
+    rejection(sample(3,200,-179),202,100,"gap");rejection(sample(2,200,10),202,100,"jump");
+    rejection(sample(2,200,-179,4),202,100,"state");
+    auto wrong=second;wrong["tool"]=5;rejection(wrong,202,100,"identity");
+    auto broken=second;broken.remove("base_from_tool");rejection(broken,202,100,"no_matrix");
+    auto late=second;late["matrix_begin_ns"]=t+110*ms;rejection(late,202,100,"late_pose");
+    QTextStream(stdout)<<"Motion sync: clock, compensation, 180 wrap, queue, CSV, disconnect and rejections OK"<<Qt::endl;
 }
 
 static void testHandEye()
@@ -282,6 +347,7 @@ int main(int argc, char **argv)
     testPlane();
     testDualPlanes();
     testHandEye();
+    testBaseSync();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
     for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);

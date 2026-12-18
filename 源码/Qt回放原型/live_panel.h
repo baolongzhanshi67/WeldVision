@@ -9,6 +9,7 @@
 #include <QFutureWatcher>
 
 #include <array>
+#include <memory>
 #include <functional>
 
 bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,int line,bool replay);
@@ -27,6 +28,20 @@ private:
     void selectOutputFolder();
     void editFitSettings(int line);
     void setupCalibration();
+    void setupSync(QGridLayout *grid);
+    bool beginBase(ExperimentSettings &settings);
+    void submitBase(const ExperimentFrame &frame,bool candidate,int row);
+    void pollBase();
+    void syncStatus(const QString &code);
+    void finishExperiment();
+    void endBase(ExperimentSummary &result);
+    QComboBox outputMode;
+    QDoubleSpinBox advance;
+    QLabel baseHint;
+    QTimer syncTimer;
+    std::unique_ptr<alignment::Session> baseSession;
+    bool finishing=false;
+    QString lastSyncState;
     void setupProfiles(QHBoxLayout *bar);
     QJsonObject snapshot() const;
     bool loadProfile(const QString &path, bool automatic);

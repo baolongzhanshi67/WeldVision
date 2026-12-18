@@ -53,6 +53,21 @@ public:
     void setFrameRate(double fps);
     void setExposureAndGain(double exposureUs, double gainDb);
     std::uint64_t cameraTickHz();
+#ifdef WELD_CAPTURE_TIMING
+    // Only the timing-enabled workbench requests a snapshot. Never reset device time.
+    bool timestampLatch(std::uint64_t &value)
+    {
+        try {
+            if(!features_->IsImplemented("TimestampLatch") ||
+               !features_->IsImplemented("TimestampLatchValue"))return false;
+            features_->GetCommandFeature("TimestampLatch")->Execute();
+            const auto ticks=features_->GetIntFeature("TimestampLatchValue")->GetValue();
+            if(ticks<=0)return false;
+            value=static_cast<std::uint64_t>(ticks);
+            return true;
+        } catch(CGalaxyException &) {return false;}
+    }
+#endif
     void start();
     CapturedFrame grabFrame(std::uint32_t timeoutMs = frameTimeoutMs);
     bool close() noexcept;

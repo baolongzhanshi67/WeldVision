@@ -1,0 +1,76 @@
+#pragma once
+#include "hand_eye.h"
+#include <QFile>
+#include <deque>
+#include <functional>
+#include <chrono>
+
+namespace alignment {
+constexpr qint64 ms=1000000;
+constexpr qint64 maxSpan=450*ms,maxRoundTrip=80*ms,maxAge=750*ms;
+inline qint64 nanos(std::chrono::steady_clock::time_point t=std::chrono::steady_clock::now()){
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+enum class Source { CameraOnly, CameraClock, Arrival };
+struct Anchor { quint64 tick=0; qint64 begin=0,end=0; };
+struct FrameStamp {
+    quint64 ticks=0,hz=0;
+    qint64 host=0,target=0;
+    Anchor anchor;
+    QString error;
+};
+class Clock {
+    Anchor anchor;
+    qint64 last=0;
+    quint64 previous=0;
+    bool broken=false;
+public:
+    bool sample(Anchor a,quint64 hz);
+    FrameStamp frame(quint64 ticks,quint64 hz,qint64 host,Source source,qint64 advance);
+};
+struct Observation {
+    FrameStamp time;
+    int index=0;
+    quint64 deviceId=0;
+    QString event;
+    ScanPosition camera{};
+    qint64 deadline=0;
+};
+struct Pose {
+    qint64 at=0,rtt=0,seq=0;
+    eye::Pose matrix=eye::Pose::eye();
+    QString error;
+};
+struct Output {
+    Observation input;
+    std::optional<cv::Vec3d> base;
+    QString status;
+    Pose left,right;
+    double ratio=0;
+    qint64 emitted=0;
+};
+QString explanation(const QString &status);
+eye::Pose interpolate(const eye::Pose &a,const eye::Pose &b,double alpha);
+class Session {
+    HandEye hand;
+    std::deque<Pose> history;
+    std::deque<Observation> queue;
+    QString ended;
+    qint64 lastTarget=0;
+    QFile matches,points,poses;
+    std::deque<QByteArray> preRoll;
+    bool opened=false;
+    void write(const Output &out);
+    void record(QJsonObject o);
+public:
+    explicit Session(const HandEye &v):hand(v){}
+    void open(const QString &dir);
+    void ingest(const QJsonObject &raw,qint64 now);
+    void disconnect(QString why="disconnected");
+    void submit(Observation point);
+    void poll(qint64 now,const std::function<void(const Output&)> &receive);
+    bool pending() const {return !queue.empty();}
+    int accepted=0,skipped=0;
+    QString ioError,lastFault;
+};
+}

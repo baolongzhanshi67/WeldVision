@@ -27,13 +27,15 @@ add_executable(WeldReplay WIN32
     plane_fit.cpp
     dual_dialog.cpp
     hand_eye.cpp
+    base_sync.cpp
+    sync_panel.cpp
     eye_dialog.cpp
     tracking_report.cpp
     "${GALAXY_SHARED}/GalaxyCapture.cpp"
 )
 set_target_properties(WeldReplay PROPERTIES OUTPUT_NAME "${WELD_REPLAY_EXECUTABLE}")
 target_compile_features(WeldReplay PRIVATE cxx_std_17)
-target_compile_definitions(WeldReplay PRIVATE NOMINMAX)
+target_compile_definitions(WeldReplay PRIVATE NOMINMAX WELD_CAPTURE_TIMING)
 target_compile_options(WeldReplay PRIVATE /utf-8 /Zc:__cplusplus /permissive-)
 target_include_directories(WeldReplay PRIVATE "${GALAXY_SHARED}" "${GALAXY_DEVELOPMENT}/C++ SDK/inc" "${OPENCV_SDK}/include")
 target_link_options(WeldReplay PRIVATE /DELAYLOAD:GxIAPICPPEx.dll)
@@ -44,7 +46,7 @@ target_link_libraries(WeldReplay PRIVATE Qt6::Widgets Qt6::Concurrent delayimp
 
 option(WELD_BUILD_CHECKS "Build offline entry checks" OFF)
 if(WELD_BUILD_CHECKS)
-    add_executable(EntryChecks entry_checks.cpp replay_data.cpp weld_start.cpp laser_regions.cpp plane_fit.cpp camera_calibration.cpp hand_eye.cpp tracking_report.cpp)
+    add_executable(EntryChecks entry_checks.cpp replay_data.cpp weld_start.cpp laser_regions.cpp plane_fit.cpp camera_calibration.cpp hand_eye.cpp base_sync.cpp tracking_report.cpp)
     target_compile_features(EntryChecks PRIVATE cxx_std_17)
     target_compile_options(EntryChecks PRIVATE /utf-8 /Zc:__cplusplus /permissive-)
     target_include_directories(EntryChecks PRIVATE "${OPENCV_SDK}/include")
