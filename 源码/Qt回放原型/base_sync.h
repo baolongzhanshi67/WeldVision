@@ -35,6 +35,7 @@ struct Observation {
     QString event;
     ScanPosition camera{};
     qint64 deadline=0;
+    bool probe=false; // Check pose continuity without inventing a weld point.
 };
 struct Pose {
     qint64 at=0,rtt=0,seq=0;
@@ -44,6 +45,7 @@ struct Pose {
 struct Output {
     Observation input;
     std::optional<cv::Vec3d> base;
+    std::optional<eye::Pose> pose;
     QString status;
     Pose left,right;
     double ratio=0;

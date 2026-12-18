@@ -2,6 +2,7 @@
 #include "plane_fit.h"
 #include "hand_eye.h"
 #include "base_sync.h"
+#include "seam_end.h"
 #include <opencv2/calib3d.hpp>
 #include "laser_regions.h"
 #include "tracking_report.h"
@@ -78,6 +79,67 @@ static void testDualPlanes()
     QTextStream(stdout)<<"Dual planes: both roles, depth, no light, double, movement, duplicate laser, insufficient/repeated poses and switched roles OK"<<Qt::endl;
 }
 
+static void testSeamEnd()
+{
+    using namespace alignment;
+    const seam::EndConfig config{{0,3,4},{10,3,4},2};
+    require(config.valid()&&!seam::EndConfig{}.valid()&&
+            !seam::EndConfig{{0,0,0},{1,0,0},2}.valid(),"end configuration");
+    auto frame=[](int i,bool probe,double x,double y=3.) {
+        Output s;
+        s.input.index=i;s.input.deviceId=i+500;
+        s.input.time.target=i*100*ms;s.input.time.host=i*100*ms+20*ms;
+        s.input.probe=probe;s.input.event=probe?"end_probe":"track_stable";
+        s.pose=eye::Pose::eye();(*s.pose)(0,3)=x;
+        if(!probe)s.base=cv::Vec3d(x,y,4);
+        s.status="ok";return s;
+    };
+    auto run=[&](QString fault){
+        seam::EndDetector d(config);
+        for(int i=1;i<=10;++i){
+            const bool probe=i>5;
+            double x=4+i;
+            if(fault=="backward")x=14-i;
+            if(fault=="stationary")x=9;
+            if(fault=="stopped"&&probe)x=9;
+            if(fault=="far")x-=5;
+            auto s=frame(i,probe,x,fault=="lateral"?12.:3.);
+            if(i==7){
+                if(fault=="gap")s.input.deviceId+=3;
+                if(fault=="clock")s.input.time.target+=400*ms;
+                if(fault=="loss"){s.pose.reset();s.status="disconnected";}
+                if(fault=="delay"){s.pose.reset();s.status="late_pose";}
+                if(fault=="hold"||fault=="return"){
+                    require(!d.observe(i,false,false),"reject uncertain stripe or new candidate");
+                    continue;
+                }
+            }
+            if(i==5&&fault=="unmatched"){s.base.reset();s.status="timeout";}
+            const bool submit=d.observe(i,!probe,probe);
+            if((submit||!probe)&&d.matched(s))require(i==10&&fault.isEmpty(),"false or early end");
+        }
+        return d;
+    };
+    for(const auto reason:{"backward","stationary","stopped","far","lateral","gap","clock","loss","delay","hold","unmatched"})
+        require(!run(reason).confirmed(),reason);
+    auto d=run("");
+    require(d.confirmed()&&d.record()["index"]==5&&d.record()["confirmation_index"]==10&&
+        d.record()["x_mm"]==9&&d.record()["distance_mm"]==1,"use last measured point");
+    require(!d.matched(frame(11,true,15)),"end only once");
+    QTemporaryDir temp;
+    require(d.save(temp.path())&&seam::recordedEnd(temp.path()).contains("第 5 帧末点"),"saved seam end");
+    seam::EndDetector late(config);
+    for(int i=1;i<=10;++i)late.observe(i,i<=5,i>5);
+    late.observe(11,false,false);
+    for(int i=1;i<=10;++i)require(!late.matched(frame(i,i>5,i+4)),"recovered before pose");
+    for(int i=12;i<=21;++i){
+        const bool probe=i>=17;
+        late.observe(i,!probe,probe);
+        require(late.matched(frame(i,probe,i-7))==(i==21),"recover after short loss");
+    }
+    QTextStream(stdout)<<"End: range, direction, movement, pose, image gaps, recovery, single event OK"<<Qt::endl;
+}
+
 static void testBaseSync()
 {
     using namespace alignment;
@@ -119,6 +181,9 @@ static void testBaseSync()
     s.ingest(second,t+202*ms);s.poll(t+202*ms,receiver);
     require(events.size()==2&&events[0].base&&events[1].base&&events[0].ratio==.5&&events[1].ratio==.75&&
             cv::norm(*events[0].base-cv::Vec3d(5,0,400))<.00001,"ordered interpolation across +/-180 and TCP offset");
+    auto probe=observation(3,180);probe.probe=true;probe.event="end_probe";
+    s.submit(probe);s.poll(t+203*ms,receiver);
+    require(events.back().pose&&!events.back().base&&s.accepted==2&&s.skipped==0,"probe has pose only");
     s.submit(observation(3,230));s.disconnect();s.poll(t+300*ms,receiver);
     require(!events.back().base&&events.back().status=="disconnected"&&s.accepted==2&&s.skipped==1,"drop on disconnect");
     QFile csv(dir.filePath("base_points.csv"));require(csv.open(QIODevice::ReadOnly),"base csv");
@@ -348,6 +413,7 @@ int main(int argc, char **argv)
     testDualPlanes();
     testHandEye();
     testBaseSync();
+    testSeamEnd();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
     for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);

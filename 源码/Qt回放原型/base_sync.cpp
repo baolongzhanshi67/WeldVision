@@ -148,8 +148,9 @@ void Session::write(const Output &o){
     QStringList row{QString::number(v.index),QString::number(v.deviceId),v.event,o.status,
         QString::number(t.ticks),QString::number(t.hz),id(t.host),QString::number(t.anchor.tick),
         id(t.anchor.begin),id(t.anchor.end),t.error.isEmpty()?id(t.target):QString(),
-        id(a.seq),id(a.at),id(a.rtt),id(b.seq),id(b.at),id(b.rtt),span,o.base?n(o.ratio):QString(),
-        id(o.emitted),lag,n(v.camera.x),n(v.camera.y),n(v.camera.z)};
+        id(a.seq),id(a.at),id(a.rtt),id(b.seq),id(b.at),id(b.rtt),span,o.pose?n(o.ratio):QString(),
+        id(o.emitted),lag};
+    for(double c:{v.camera.x,v.camera.y,v.camera.z})row<<(v.probe?QString():n(c));
     for(int i=0;i<3;++i)row<< (o.base?n((*o.base)[i]):QString());
     if(!append(matches,(row.join(',')+'\n').toUtf8())){ioError="无法写入 time_match.csv";return;}
     if(o.base){
@@ -183,14 +184,15 @@ void Session::poll(qint64 now,const std::function<void(const Output&)> &receive)
                     const auto &v=r.input.camera;
                     try{
                         auto p=interpolate(a.matrix,b.matrix,r.ratio);
-                        r.base=eye::toBase(hand,p,hand.tool,hand.controller,{v.x,v.y,v.z});r.status="ok";
+                        if(!r.input.probe)r.base=eye::toBase(hand,p,hand.tool,hand.controller,{v.x,v.y,v.z});
+                        r.pose=p;r.status="ok";
                     }catch(const std::exception &){r.status="no_matrix";}
                 }
             }
         }
         write(r);
         if(!ioError.isEmpty()){r.status="write";r.base.reset();}
-        if(r.base)++accepted;else ++skipped;
+        if(!r.input.probe){if(r.base)++accepted;else ++skipped;}
         queue.pop_front();
         receive(r);
     }

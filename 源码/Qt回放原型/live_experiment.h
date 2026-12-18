@@ -1,7 +1,7 @@
 #pragma once
 
 #include "camera_calibration.h"
-#include "base_sync.h"
+#include "seam_end.h"
 
 #include <QImage>
 #include <QString>
@@ -35,6 +35,7 @@ struct ExperimentSettings
     std::optional<CameraCalibration> calibration;
     ScanPosition rough{0, 0, 0};
     ScanPosition roughEnd{0, 0, 0};
+    std::optional<seam::EndConfig> automaticEnd;
 };
 
 struct ExperimentFrame

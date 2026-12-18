@@ -35,6 +35,10 @@ private:
     void syncStatus(const QString &code);
     void finishExperiment();
     void endBase(ExperimentSummary &result);
+    QCheckBox autoEnd;
+    QDoubleSpinBox endRadius;
+    std::unique_ptr<seam::EndDetector> endDetector;
+    int receivedIndex=0;
     QComboBox outputMode;
     QDoubleSpinBox advance;
     QLabel baseHint;

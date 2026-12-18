@@ -22,7 +22,7 @@ QString point(const QJsonObject &r,const QString &prefix)
 }
 }
 
-bool writeTrackReport(const QString &path,const QString &source,const QJsonArray &rows)
+bool writeTrackReport(const QString &path,const QString &source,const QJsonArray &rows,const QString &endNote)
 {
     if(rows.isEmpty())return false;
     int hits=0,stable=0,run=0,best=0,first=0,last=0,local=0,retry=0,gaps=0;
@@ -47,6 +47,7 @@ bool writeTrackReport(const QString &path,const QString &source,const QJsonArray
         hold+=r["region_mode"]=="hold";
         solo+=r["region_mode"]=="track_only";
         auto note=reviewLabel(r["review"].toString());
+        if(!endNote.isEmpty()&&r["review"]=="end_review")note="连续 5 帧未检出折点，判定见自动终点记录";
         if(r["manual_end"].toBool() || r["reason"]=="manual_end") note+=" 人工标记终点";
         if(!note.isEmpty()) events+=QString("<li>第 %1 帧　%2</li>").arg(frame).arg(note);
         detail+=QString("<tr><td>%1</td><td>%2</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td></tr>")
@@ -72,7 +73,8 @@ td,th{text-align:left;padding:5px;border-bottom:1px solid #cfdde4}th{background:
         html+=QString("<br>算法耗时中位数 %1 ms　95 分位 %2 ms　最大 %3 ms")
               .arg(fmt((times[(n-1)/2]+times[n/2])/2),fmt(times[int(std::ceil(.95*n))-1]),fmt(times.back()));
     }
-    html+="<p>时间仅含视觉识别和判稳。检出数无法衡量定位精度。中断需排查遮挡和反光，疑似终点仅供核实。</p>";
+    if(!endNote.isEmpty())html+="<h2>自动终点记录</h2><p>"+endNote.toHtmlEscaped()+"</p>";
+    html+="<p>耗时统计仅含视觉识别和判稳。检出数无法衡量定位精度。中断需排查遮挡和反光。</p>";
     if(!events.isEmpty())html+="<h2>事件</h2><ul>"+events+"</ul>";
     return save(path,html+"<h2>逐帧结果</h2><table><thead><tr><th>序号</th><th>时间 s</th><th>跟踪线 px</th><th>搜索</th><th>耗时 ms</th><th>状态与诊断</th></tr></thead><tbody>"+detail+"</tbody></table>");
 }

@@ -3,7 +3,7 @@
 #include <QString>
 #include <vector>
 
-bool writeTrackReport(const QString &path,const QString &source,const QJsonArray &rows);
+bool writeTrackReport(const QString &path,const QString &source,const QJsonArray &rows,const QString &endNote={});
 struct TimingOptions {
     double leadMm=27.2, speedMmS=10;
     double imageMs=50, transformMs=5, sendAckMs=20, bufferMs=100;

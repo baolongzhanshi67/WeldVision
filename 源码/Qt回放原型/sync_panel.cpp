@@ -40,15 +40,24 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     cfg.timeSource=alignment::Source(outputMode.currentIndex());
     cfg.advanceNs=qRound64(advance.value()*alignment::ms);
     baseSession=std::make_unique<alignment::Session>(eye);
+    receivedIndex=0;
+    if(cfg.automaticEnd){
+        endDetector=std::make_unique<seam::EndDetector>(*cfg.automaticEnd);
+        log->add("终点确认",QString("自动终点 · 基座系，半径 %1 mm，连续 %2 帧复核").arg(cfg.automaticEnd->radius).arg(seam::lossFrames));
+    }
     lastSyncState.clear();
     robotPanel->onMatrix=[this](const QJsonObject &o){
         if(!baseSession)return;
         baseSession->ingest(o,alignment::nanos());
-        if(!baseSession->lastFault.isEmpty())syncStatus(baseSession->lastFault);
+        if(!baseSession->lastFault.isEmpty()){
+            if(endDetector)endDetector->cancel(receivedIndex,alignment::explanation(baseSession->lastFault));
+            syncStatus(baseSession->lastFault);
+        }
         pollBase();
     };
     robotPanel->onLoss=[this]{
         if(!baseSession)return;
+        if(endDetector)endDetector->cancel(receivedIndex,"机器人断线");
         baseSession->disconnect();
         syncStatus("disconnected");
         pollBase();
@@ -74,6 +83,20 @@ void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
     if(!baseSession)return;
     baseSession->open(f.resultFolder);
     if(!f.time.error.isEmpty())syncStatus(f.time.error);
+    if(endDetector&&!markEndRequested&&!stopRequested){
+        receivedIndex=f.index;
+        // LaserTracker uses either a resolved bright contour or sufficient stripe rows.
+        // Requiring both here would discard valid single-stripe frames at the edge.
+        const bool clear=!f.pixel&&f.regionMode=="track_only"&&
+            f.status!="ambiguous_direction"&&f.status!="uncertain_line"&&f.time.error.isEmpty()&&f.review!="frame_gap";
+        const bool probe=endDetector->observe(f.index,f.stable&&f.position.has_value(),clear);
+        if(probe){
+            baseSession->submit({f.time,f.index,f.deviceId,"end_probe",{},0,true});
+            pollBase();
+            return;
+        }
+        status.setText("自动终点 · "+endDetector->state());
+    }
     if(!f.position||(!candidate&&!f.stable))return;
     trajectory.item(row,0)->setData(Qt::UserRole,f.index);
     trajectory.item(row,6)->setText("等待位姿");
@@ -87,6 +110,22 @@ void LivePanel::pollBase()
     baseSession->poll(alignment::nanos(),[this](const alignment::Output &o){
         syncStatus(o.status);
         const auto &f=o.input;
+        if(endDetector&&!stopRequested&&!markEndRequested){
+            const bool done=endDetector->matched(o);
+            status.setText(done?endDetector->state():"自动终点 · "+endDetector->state());
+            if(done){
+                stopRequested=true;
+                stop.setEnabled(false);markEnd.setEnabled(false);
+                log->add("终点确认",endDetector->state());
+                const int last=endDetector->record()["index"].toInt();
+                for(int i=trajectory.rowCount()-1;i>=0;--i)
+                    if(trajectory.item(i,0)->data(Qt::UserRole).toInt()==last){
+                        trajectory.item(i,6)->setText("自动终点 · 基座");
+                        break;
+                    }
+            }else if(f.probe&&f.index==receivedIndex)log->add("终点确认",endDetector->state());
+        }
+        if(f.probe)return;
         QString text=alignment::explanation(o.status);
         if(o.base){
             const double span=double(o.right.at-o.left.at)/alignment::ms;
@@ -127,5 +166,24 @@ void LivePanel::endBase(ExperimentSummary &result)
         if(!lastSyncState.isEmpty()&&lastSyncState!="ok")result.message+=alignment::explanation(lastSyncState);
     }
     if(!s.ioError.isEmpty()){result.message+=s.ioError;result.outcome=ExperimentSummary::Failure;}
+    if(endDetector){
+        if(!endDetector->confirmed()){
+            if(result.outcome==ExperimentSummary::Failure)endDetector->cancel(receivedIndex,"采集失败");
+            else if(markEndRequested)endDetector->cancel(receivedIndex,"已选择人工标记");
+            else if(!lastSyncState.isEmpty()&&lastSyncState!="ok")endDetector->cancel(receivedIndex,alignment::explanation(lastSyncState));
+            if(result.outcome==ExperimentSummary::Success&&!markEndRequested)result.outcome=ExperimentSummary::Notice;
+        }
+        const QString message=(endDetector->confirmed()?QString():QString("未自动确认终点 · "))+endDetector->state();
+        if(result.outcome!=ExperimentSummary::Failure){
+            log->add("跟踪统计",result.message);
+            if(!markEndRequested)result.message=message;
+            else result.message=message+"。 "+result.message;
+        }else result.message=message+"。 "+result.message;
+        if(!endDetector->confirmed())log->add("终点确认",message,Severity::Warning);
+        if(!result.folder.isEmpty()&&!endDetector->save(result.folder)){
+            result.message+=" 终点记录写入失败。";result.outcome=ExperimentSummary::Failure;
+        }
+        endDetector.reset();
+    }
     baseSession.reset();
 }

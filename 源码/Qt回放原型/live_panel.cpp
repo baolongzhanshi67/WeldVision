@@ -269,7 +269,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
             auto &field = row ? roughEnd[i] : rough[i];
             configure(field, -100000, 100000, 0, 3);
             field.setAccessibleName(name + axes[i]);
-            field.setToolTip("仅随实验记录保存。当前粗点不参与控制。");
+            field.setToolTip("机器人基座坐标，单位 mm。自动终点用粗起点到粗终点确定扫描方向。");
             addField(grid, row, 2*i+1, axes[i], field);
         }
     }
@@ -277,7 +277,15 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     entryState.setObjectName("entryState");
     entryState.setToolTip("连续 5 帧有条纹但无折点，等待折点出现。已有连续 3 帧稳定折点，等待位置变化。");
     grid->addWidget(&entryState,0,7);
-    grid->addWidget(new QLabel("粗起终点仅记录"),1,7);
+    auto *endBar=new QHBoxLayout;
+    autoEnd.setText("自动终点");
+    autoEnd.setToolTip("仅实时跟踪使用。填写基座系粗起终点，选基座输出。进入半径且向前扫描，条纹可见但连续 5 帧无折点，确认后结束采集。");
+    endRadius.setRange(1,100);endRadius.setDecimals(1);endRadius.setValue(10);endRadius.setSuffix(" mm");
+    endRadius.setToolTip("最后稳定基座点与粗终点的三维距离上限。按粗定位误差设置。");
+    endRadius.setEnabled(false);
+    connect(&autoEnd,&QCheckBox::toggled,&endRadius,&QDoubleSpinBox::setEnabled);
+    endBar->addWidget(&autoEnd);endBar->addWidget(new QLabel("半径"));endBar->addWidget(&endRadius);
+    grid->addLayout(endBar,1,7);
     setupSync(grid);
     run->addWidget(taskInputs);
     auto *actions = new QHBoxLayout;
@@ -374,11 +382,13 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     connect(&seek, &QPushButton::clicked, this, [this] { start(ExperimentMode::FindStart); });
     connect(&track, &QPushButton::clicked, this, [this] { start(ExperimentMode::Track); });
     connect(&markEnd, &QPushButton::clicked, this, [this] {
+        if(endDetector)endDetector->cancel(receivedIndex,"已选择人工标记");
         markEndRequested = true;
         markEnd.setEnabled(false);
         notify("等待下一条稳定跟踪点作为本次试验终点…");
     });
     connect(&stop, &QPushButton::clicked, this, [this] {
+        if(endDetector)endDetector->cancel(receivedIndex,"已人工停止");
         stopRequested = true;
         stop.setEnabled(false);
         notify("正在停止并保存本次记录…");
@@ -417,7 +427,7 @@ void LivePanel::finishExperiment()
             try {
                 const auto rows=loadRecordedAnalysis(recordedAnalysisPath(result.folder));
                 const auto path=QDir(result.folder).filePath("tracking_report.html");
-                if(writeTrackReport(path,"实机记录 · "+result.folder,rows))log->add("实验报告",path);
+                if(writeTrackReport(path,"实机记录 · "+result.folder,rows,seam::recordedEnd(result.folder)))log->add("实验报告",path);
                 else log->add("实验报告","保存报告失败。",Severity::Warning);
             } catch(const std::exception &e){log->add("实验报告",QString::fromUtf8(e.what()),Severity::Warning);}
         }
@@ -815,6 +825,9 @@ QString LivePanel::module() const
 
 void LivePanel::notify(const QString &text, Severity severity)
 {
+    status.setMinimumHeight(status.fontMetrics().horizontalAdvance(text)>status.width()-24?
+                            2*status.fontMetrics().lineSpacing()+16:0);
+    status.setToolTip(text);
     status.setText(text);
     log->add(module(), text, severity);
 }
@@ -866,9 +879,20 @@ void LivePanel::start(ExperimentMode requested)
         if (settings.calibration)
             settings.calibration->plane = laserPlanes[line];
     }
-    if(analyze&&!beginBase(settings))return;
     settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
     settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
+    if(requested==ExperimentMode::Track&&autoEnd.isChecked()){
+        settings.automaticEnd=seam::EndConfig{settings.rough,settings.roughEnd,endRadius.value()};
+        if(!settings.automaticEnd->valid()){
+            notify("请填写同一基座系的粗起点和粗终点，两点距离应大于终点半径。",Severity::Warning);
+            return;
+        }
+        if(!outputMode.currentIndex()){
+            notify("自动终点需要基座坐标输出。仅调试图像时请取消勾选。",Severity::Warning);
+            return;
+        }
+    }
+    if(analyze&&!beginBase(settings))return;
     stopRequested = false;
     markEndRequested = false;
     shownDirections = {};
@@ -911,6 +935,7 @@ void LivePanel::start(ExperimentMode requested)
 
 void LivePanel::showFrame(const ExperimentFrame &frame)
 {
+    if(endDetector&&endDetector->confirmed())return;
     const auto showDirection = [&](int i,int sign) {
         if (!sign || sign == shownDirections[i]) return;
         shownDirections[i] = sign;
@@ -996,8 +1021,10 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     }
     if (!frame.review.isEmpty()) {
         const auto note=QString("帧 %1 · ").arg(frame.index)+reviewLabel(frame.review);
-        log->add(module(),note,frame.review=="reacquired"?Severity::Info:Severity::Warning);
-        if(frame.review=="end_review" || frame.review=="reacquired")status.setText(note);
+        if(endDetector&&frame.review=="end_review")
+            log->add("终点确认","视觉连续 5 帧未检出折点，结合基座位置和运动复核。");
+        else log->add(module(),note,frame.review=="reacquired"?Severity::Info:Severity::Warning);
+        if(!endDetector&&(frame.review=="end_review" || frame.review=="reacquired"))status.setText(note);
     }
     if (mode == ExperimentMode::Track)
         markEnd.setEnabled(frame.stable && !markEndRequested && worker.isRunning());

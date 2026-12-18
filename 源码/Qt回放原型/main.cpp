@@ -2,6 +2,7 @@
 #include "run_log.h"
 #include "live_panel.h"
 #include "tracking_report.h"
+#include "seam_end.h"
 
 #include <QtWidgets>
 #include <QFutureWatcher>
@@ -155,7 +156,7 @@ public:
             const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");
             if(path.isEmpty())return;
             const auto desc=QString("%1 · %2 · %3").arg(activeFolder,analysisSource,status.text());
-            if(!writeTrackReport(path,desc,tableResults))QMessageBox::warning(this,"导出失败","请检查目标目录。");
+            if(!writeTrackReport(path,desc,tableResults,seam::recordedEnd(activeFolder)))QMessageBox::warning(this,"导出失败","请检查目标目录。");
             else log->add("实验报告",path);
         });
         simulateAction=menu->addAction("机械臂传送时序试算",this,[this]{ showTiming(); });
@@ -605,7 +606,9 @@ private:
             summary += QString(" 阈值 %1%2").arg(threshold.value()).arg(tracking?"，":"。");
         if (tracking)
             summary += QString("稳定跟踪 %1 帧。").arg(stable);
-        for(const auto &item:tableResults) {
+        const auto originalEnd=isTracking?seam::recordedEnd(activeFolder):QString();
+        if(!originalEnd.isEmpty())summary+=" "+originalEnd;
+        else for(const auto &item:tableResults) {
             const auto row=item.toObject();
             if(row["review"]=="end_review"){
                 summary+=QString(" 第 %1 帧提示疑似终点，需核实。").arg(row["pair"].toInt());

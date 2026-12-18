@@ -140,6 +140,7 @@ public:
             {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
             {"rough_start_used_for_control", false}
         };
+        if(settings.automaticEnd)details["automatic_end"]=settings.automaticEnd->json();
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
         if (tracking || settings.mode==ExperimentMode::FindStart)
             details["region_policy"]="independent";
