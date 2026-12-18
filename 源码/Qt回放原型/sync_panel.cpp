@@ -1,5 +1,6 @@
 #include "live_panel.h"
 #include "robot_panel.h"
+#include "transfer_panel.h"
 
 void LivePanel::setupSync(QGridLayout *grid)
 {
@@ -19,7 +20,7 @@ void LivePanel::setupSync(QGridLayout *grid)
     auto refresh=[this]{
         advance.setEnabled(outputMode.currentIndex()!=0);
         baseHint.setText(QStringList{"不需要连接机械臂","优先使用 · 需相机支持时间戳锁存","仅台架估算 · 含传输延迟"}[outputMode.currentIndex()]);
-        baseHint.setToolTip("仅本机显示及文件输出。机器人时刻用位姿查询中点估计，不向机器人发送指令。");
+        baseHint.setToolTip("默认只在本机记录。可在轨迹发送页单次启用。机器人时刻用位姿查询中点估计。");
     };
     connect(&outputMode,&QComboBox::currentIndexChanged,this,refresh);
     refresh();
@@ -40,6 +41,7 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     cfg.timeSource=alignment::Source(outputMode.currentIndex());
     cfg.advanceNs=qRound64(advance.value()*alignment::ms);
     baseSession=std::make_unique<alignment::Session>(eye);
+    transfer->begin(cfg);
     receivedIndex=0;
     if(cfg.automaticEnd){
         endDetector=std::make_unique<seam::EndDetector>(*cfg.automaticEnd);
@@ -58,6 +60,7 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     robotPanel->onLoss=[this]{
         if(!baseSession)return;
         if(endDetector)endDetector->cancel(receivedIndex,"机器人断线");
+        transfer->fail("机器人位姿连接中断");
         baseSession->disconnect();
         syncStatus("disconnected");
         pollBase();
@@ -82,6 +85,7 @@ void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
 {
     if(!baseSession)return;
     baseSession->open(f.resultFolder);
+    transfer->openLog(f.resultFolder);
     if(!f.time.error.isEmpty())syncStatus(f.time.error);
     if(endDetector&&!markEndRequested&&!stopRequested){
         receivedIndex=f.index;
@@ -128,6 +132,7 @@ void LivePanel::pollBase()
         if(f.probe)return;
         QString text=alignment::explanation(o.status);
         if(o.base){
+            transfer->sendPoint(o);
             const double span=double(o.right.at-o.left.at)/alignment::ms;
             const double lag=double(o.emitted-f.time.target)/alignment::ms;
             text=QString("%1 · %2").arg(f.event=="start"?"起点":f.event=="manual_end"?"标记终点":"跟踪",
@@ -145,7 +150,7 @@ void LivePanel::pollBase()
             break;
         }
     });
-    if(!baseSession->ioError.isEmpty())syncStatus("write");
+    if(!baseSession->ioError.isEmpty()){transfer->fail("基座记录写入失败");syncStatus("write");}
     if(finishing&&!baseSession->pending()){
         // Avoid clearing the active robot callback while it is being invoked.
         finishing=false;
@@ -166,6 +171,7 @@ void LivePanel::endBase(ExperimentSummary &result)
         if(!lastSyncState.isEmpty()&&lastSyncState!="ok")result.message+=alignment::explanation(lastSyncState);
     }
     if(!s.ioError.isEmpty()){result.message+=s.ioError;result.outcome=ExperimentSummary::Failure;}
+    QJsonObject endEvent;
     if(endDetector){
         if(!endDetector->confirmed()){
             if(result.outcome==ExperimentSummary::Failure)endDetector->cancel(receivedIndex,"采集失败");
@@ -183,7 +189,9 @@ void LivePanel::endBase(ExperimentSummary &result)
         if(!result.folder.isEmpty()&&!endDetector->save(result.folder)){
             result.message+=" 终点记录写入失败。";result.outcome=ExperimentSummary::Failure;
         }
+        if(endDetector->confirmed())endEvent=endDetector->record();
         endDetector.reset();
     }
+    transfer->finish(result,endEvent,markEndRequested,stopRequested);
     baseSession.reset();
 }

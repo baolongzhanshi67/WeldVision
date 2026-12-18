@@ -1,5 +1,6 @@
 #include "live_panel.h"
 #include "robot_panel.h"
+#include "transfer_panel.h"
 #include "laser_regions.h"
 #include "replay_data.h"
 #include "plane_fit.h"
@@ -133,6 +134,9 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     title->setObjectName("brand");
     header->addWidget(title);
     header->addStretch();
+    auto *deliveryState=new QLabel;
+    header->addWidget(deliveryState);
+    header->addSpacing(12);
     header->addWidget(&deviceState);
     header->addSpacing(12);
     auto *robotState=new QLabel("机械臂 · 未连接");
@@ -155,6 +159,8 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     tabs->addTab(replayPage, "实验回放");
     robotPanel=new RobotPanel(log,robotState);
     tabs->addTab(robotPanel, "机器人通信");
+    transfer=new TransferPanel(log,deliveryState);
+    tabs->addTab(transfer,"轨迹发送");
     auto *stack = new QSplitter(Qt::Vertical);
     stack->setChildrenCollapsible(false);
     stack->addWidget(tabs);
@@ -451,6 +457,7 @@ LivePanel::~LivePanel()
 
 void LivePanel::setBusy(bool busy, bool activeStream)
 {
+    transfer->setMeasuring(busy);
     importProfile.setEnabled(!busy);
     inputs->setEnabled(!busy);
     taskInputs->setEnabled(!busy);
@@ -891,6 +898,10 @@ void LivePanel::start(ExperimentMode requested)
             notify("自动终点需要基座坐标输出。仅调试图像时请取消勾选。",Severity::Warning);
             return;
         }
+    }
+    if(analyze&&!transfer->canRun(outputMode.currentIndex())){
+        notify("请先等待发送就绪并选择基座坐标输出。仅做视觉试验可到「轨迹发送」断开。",Severity::Warning);
+        return;
     }
     if(analyze&&!beginBase(settings))return;
     stopRequested = false;

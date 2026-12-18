@@ -3,6 +3,12 @@
 #include "hand_eye.h"
 #include "base_sync.h"
 #include "seam_end.h"
+#include "trajectory_link.h"
+#include <QNetworkProxy>
+#include <QJsonDocument>
+#include <QTcpServer>
+#include <QElapsedTimer>
+#include <QThread>
 #include <opencv2/calib3d.hpp>
 #include "laser_regions.h"
 #include "tracking_report.h"
@@ -78,6 +84,94 @@ static void testDualPlanes()
     }
     QTextStream(stdout)<<"Dual planes: both roles, depth, no light, double, movement, duplicate laser, insufficient/repeated poses and switched roles OK"<<Qt::endl;
 }
+
+static void testTrajectoryLink()
+{
+    using wire::Link;
+    auto wait=[](auto fn){
+        QElapsedTimer t;t.start();
+        while(!fn()&&t.elapsed()<3500){QCoreApplication::processEvents();QThread::msleep(1);}
+        require(fn(),"wire wait");
+    };
+    QTemporaryDir files;
+    QTcpServer server;
+    server.setProxy(QNetworkProxy::NoProxy);
+    require(files.isValid()&&server.listen(QHostAddress::LocalHost,0),"wire test port");
+    Link link;
+    QString old;
+    for(QString fault:{"good","seq","reject","session","disconnect","timeout","overload","badPoint","badEnd","manual","start","oversize","duplicate"}){
+        const auto path=files.filePath(fault);
+        require(QDir().mkpath(path),"wire dir");
+        link.open(QHostAddress::LocalHost,server.serverPort(),"A",false);
+        require(!link.session().isEmpty()&&link.session()!=old,"new session ID");
+        old=link.session();
+        wait([&]{return server.hasPendingConnections();});
+        std::unique_ptr<QTcpSocket> peer(server.nextPendingConnection());
+        int seq=0;
+        auto read=[&](QString kind){
+            wait([&]{return peer->canReadLine();});
+            auto item=QJsonDocument::fromJson(peer->readLine()).object();
+            require(item["seq"].toInt(-1)==seq&&item["type"]==kind&&item["session"]==old,"type, session and seq");
+            return item;
+        };
+        auto ack=[&](QString how={}){
+            QByteArray data=QJsonDocument(QJsonObject{{"type","ack"},{"protocol","WV1"},{"session",how=="session"?QString("old"):old},
+                {"seq",how=="seq"?seq+1:seq},{"ok",how!="reject"}}).toJson(QJsonDocument::Compact)+'\n';
+            ++seq;
+            if(how=="duplicate")data+=data;
+            if(how=="oversize")data=QByteArray(4097,'a');
+            if(how=="split"){
+                peer->write(data.left(9));peer->flush();
+                QCoreApplication::processEvents();
+                require(link.confirmed()==0,"fragment not ack");
+                data.remove(0,9);
+            }
+            peer->write(data);peer->flush();
+        };
+        read("hello");ack();wait([&]{return link.state()==Link::Ready;});
+        link.begin(path,fault=="start",2,"test");
+        read("begin");
+        if(fault=="overload"){
+            for(int k=1;k<=38;++k)link.point(k,k,100*k,1,2,3);
+            require(link.state()==Link::Failed&&!link.queued(),"bounded backlog");
+            continue;
+        }
+        ack();wait([&]{return link.queued()==0;});
+        link.point(5,500,5000,1.25,-2.,3.);
+        if(fault=="badPoint"){
+            link.point(4,501,6000,3,4,5);require(link.state()==Link::Failed,"out of order point");continue;
+        }
+        if(fault=="manual"||fault=="start")link.finish(fault);
+        else{
+            link.point(7,502,7000,4.,5.,6.);
+            link.finish({},{{"event","auto_end"},{"confirmed",true},{"index",fault=="badEnd"?6:7},
+                            {"target_ns",7000},{"confirmation_index",12}});
+        }
+        if(fault=="badEnd"){require(link.state()==Link::Failed,"mismatched endpoint");continue;}
+        auto m=read(fault=="start"?"start":"point");
+        require(m["order"]==1&&m["x_mm"]==1.25&&m["target_ns"]=="5000"&&!peer->bytesAvailable(),"no point before ACK");
+        if(fault=="good"){
+            ack("split");
+            auto b=read("point");
+            require(b["gap"].toBool()&&b["order"]==2&&!peer->bytesAvailable(),"loss marked and no early end");
+            ack();
+            auto e=read("end");
+            require(e["index"]==7&&e["order"]==2&&e["confirmation_index"]==12&&link.confirmed()==2,"end reference");
+            ack();
+        }else if(fault=="manual"||fault=="start"){
+            ack();require(read("finish")["reason"]==fault,"no false end");ack();
+        }else if(fault=="disconnect")peer->abort();
+        else if(fault!="timeout")ack(fault);
+        wait([&]{return !link.busy();});
+        const bool ok=fault=="good"||fault=="manual"||fault=="start";
+        require(link.state()==(ok?Link::Complete:Link::Failed)&&!link.queued(),"wire completion");
+        QFile log(path+"/transmission.jsonl");require(log.open(QIODevice::ReadOnly),"wire log");
+        auto bytes=log.readAll();
+        if(!ok)require(link.confirmed()==0&&bytes.contains("failed")&&!bytes.contains("\"type\":\"end\""),"no stale output");
+    }
+    QTextStream(stdout)<<"TCP: ordered XYZ, fragmented ACK, auto end, manual, start, stale ACK, refusal, disconnect, timeouts and limits OK"<<Qt::endl;
+}
+
 
 static void testSeamEnd()
 {
@@ -414,6 +508,7 @@ int main(int argc, char **argv)
     testHandEye();
     testBaseSync();
     testSeamEnd();
+    testTrajectoryLink();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
     for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);
