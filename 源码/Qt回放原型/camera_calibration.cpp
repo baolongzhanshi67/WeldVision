@@ -1,4 +1,5 @@
 #include "camera_calibration.h"
+#include "hand_eye.h"
 
 #include <QFile>
 #include <QFileInfo>
@@ -215,6 +216,7 @@ CameraCalibration parseCameraCalibration(const QJsonObject &fields)
 
     calibration.plane = parseLaserPlane(fields["laser_plane"]);
 
+    if(fields.contains("hand_eye")) calibration.eye=eye::decode(fields["hand_eye"].toObject());
     return calibration;
 }
 
@@ -226,6 +228,7 @@ QJsonObject calibrationOutputFields(const CameraCalibration &calibration)
     QJsonObject result{{"camera_serial", calibration.serial}, {"image_width", calibration.width},
                        {"image_height", calibration.height}, {"camera_matrix", matrixRows(calibration.intrinsic)},
                        {"distortion_coefficients", distortion}, {"laser_plane", QJsonValue::Null}};
+    if(calibration.eye)result["hand_eye"]=eye::encode(*calibration.eye);
     if (calibration.plane) {
         const auto &plane = *calibration.plane;
         result["laser_plane"] = QJsonArray{plane[0], plane[1], plane[2], plane[3]};

@@ -198,6 +198,7 @@ RobotPanel::~RobotPanel()
 
 void RobotPanel::clearReadings()
 {
+    matrixSample={};
     for(auto &v:values)v.setText("—");
     mode.setText("—");
     flags.setText("等待有效状态");
@@ -250,7 +251,8 @@ void RobotPanel::request()
     waiting=true;
     watchdog.start(6000);
     stale.start(1500);
-    if(reader.write("read\n")!=5)fail("无法向只读进程提交查询。");
+    const QByteArray command=wantMatrix?"matrix\n":"read\n";
+    if(reader.write(command)!=command.size())fail("无法向只读进程提交查询。");
 }
 
 void RobotPanel::consume()
@@ -297,6 +299,12 @@ void RobotPanel::receive(const QJsonObject &r)
         openRecord();
     }
     ++samples;
+    if(wantMatrix&&r.contains("matrixEnd")){
+        matrixSample=r;
+        matrixSample["tool"]=tool.value();
+        matrixSample["controller"]=controller();
+        matrixSample["seq"]=samples;
+    }
     for(int i=0;i<6;++i)values[i].setText(QString::number(p[i].toDouble(),'f',3));
     mode.setText(modeName(bits));
     flags.setText(QString("%1　%2　%3\n%4　%5")

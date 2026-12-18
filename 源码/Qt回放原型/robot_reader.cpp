@@ -83,6 +83,7 @@ struct Session {
     int (*close)(int)=nullptr;
     int (*status)(unsigned &,int)=nullptr;
     int (*pose)(Rpy*,float*,int,int,int,int)=nullptr;
+    int (*noap)(float*,float*,float*,float*,float*,int&,int,int,int,int)=nullptr;
     bool initialized=false;
     int id=0;
 
@@ -99,6 +100,7 @@ struct Session {
            !bind(open,"ConnectUDP") || !bind(close,"Disconnect") ||
            !bind(status,"ReadStatus") || !bind(pose,"ReadPOSE_RPY2"))
             return "新松接口版本不匹配。"+library.errorString();
+        bind(noap,"ReadPOSE2"); // Optional for static hand-eye sessions only.
         return {};
     }
     QString finish(){
@@ -157,7 +159,8 @@ int runReader()
         reply({{"kind","ready"}});
         char command[32];
         while(std::fgets(command,sizeof command,stdin)){
-            if(QByteArray(command).trimmed()!="read")break;
+            const bool matrix=QByteArray(command).trimmed()=="matrix";
+            if(!matrix&&QByteArray(command).trimmed()!="read")break;
             QElapsedTimer clock;
             clock.start();
             unsigned status=0;
@@ -179,9 +182,25 @@ int runReader()
                 if(!std::isfinite(v))return fail("ReadPOSE_RPY2 返回无效位姿");
                 values.append(double(v));
             }
-            reply({{"kind","sample"},{"bits",qint64(status)},{"pose",values},{"mword",r.mWord},
+            QJsonObject result{{"kind","sample"},{"bits",qint64(status)},{"pose",values},{"mword",r.mWord},
                    {"request",started},{"statusTime",statusTime},{"poseStart",poseStart},{"poseTime",poseTime},
-                   {"statusUs",statusUs},{"totalUs",totalUs}});
+                   {"statusUs",statusUs},{"totalUs",totalUs}};
+            if(matrix){
+                // SX322009 §4.3.15: base frame, same queried TCP as RPY. Columns N,O,A,P.
+                float n[3]{},o[3]{},a[3]{},p[3]{};
+                int word=0;
+                result["matrixStart"]=utc();
+                int code=sdk.noap?sdk.noap(n,o,a,p,axes,word,1,tool,0,sdk.id):-15;
+                result["matrixEnd"]=utc();
+                if(code)result["matrixError"]=QString("ReadPOSE2 返回 %1，%2").arg(code).arg(sdkProblem(code));
+                else{
+                    QJsonArray rows;
+                    for(int i=0;i<3;++i)rows.append(QJsonArray{double(n[i]),double(o[i]),double(a[i]),double(p[i])});
+                    rows.append(QJsonArray{0,0,0,1});
+                    result["base_from_tool"]=rows;
+                }
+            }
+            reply(result);
         }
     }
     const auto errors=sdk.finish();

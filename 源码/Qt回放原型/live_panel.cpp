@@ -4,6 +4,7 @@
 #include "replay_data.h"
 #include "plane_fit.h"
 #include "dual_dialog.h"
+#include "eye_dialog.h"
 #include "tracking_report.h"
 
 #include <QDesktopServices>
@@ -152,7 +153,8 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     tabs->addTab(device, "设备调试");
     tabs->addTab(calibrationPage, "系统标定");
     tabs->addTab(replayPage, "实验回放");
-    tabs->addTab(new RobotPanel(log,robotState), "机器人通信");
+    robotPanel=new RobotPanel(log,robotState);
+    tabs->addTab(robotPanel, "机器人通信");
     auto *stack = new QSplitter(Qt::Vertical);
     stack->setChildrenCollapsible(false);
     stack->addWidget(tabs);
@@ -267,7 +269,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
             auto &field = row ? roughEnd[i] : rough[i];
             configure(field, -100000, 100000, 0, 3);
             field.setAccessibleName(name + axes[i]);
-            field.setToolTip("仅随实验记录保存。手眼标定和机器人位姿对时尚未接入。");
+            field.setToolTip("仅随实验记录保存。移动中图像与机器人位姿尚未对时。");
             addField(grid, row, 2*i+1, axes[i], field);
         }
     }
@@ -603,6 +605,10 @@ void LivePanel::setupCalibration()
     dual->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
     actions->addWidget(load);
     actions->addWidget(dual);
+    auto *hand=new QPushButton("机械臂手眼标定");
+    hand->setObjectName("eyeWizard");
+    hand->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
+    actions->addWidget(hand);
     actions->addWidget(solve);
     actions->addWidget(save);
     actions->addWidget(clear);
@@ -624,7 +630,10 @@ void LivePanel::setupCalibration()
                         .arg(plane[0]).arg(plane[1]).arg(plane[2]).arg(plane[3]);
                 }
         }
-        details << "移动相机手眼标定及机器人位姿同步待接入。";
+        if(calibration&&calibration->eye)
+            details << QString("手眼已载入    相机 → 工具 %1    %2    ·    仅静态核对，运动对时待接入")
+                       .arg(calibration->eye->tool).arg(calibration->eye->controller);
+        else details << "手眼待标定  ·  相机随臂移动，棋盘固定。静态标定不需要激光。";
         summary->setText(description + "\n\n" + details.join("\n"));
         save->setEnabled(calibration.has_value());
         clear->setEnabled(calibration.has_value());
@@ -671,6 +680,14 @@ void LivePanel::setupCalibration()
             log->add("系统标定",path + "  " + QString::fromUtf8(error.what()),Severity::Error);
             QMessageBox::warning(calibrationPage, "标定配置", QString::fromUtf8(error.what()));
         }
+    });
+    connect(hand,&QPushButton::clicked,this,[this,updateSummary] {
+        if(!calibration){QMessageBox::information(this,"机械臂手眼标定","请先导入相机内参或双光平面结果。");return;}
+        ExperimentSettings cfg;
+        cfg.serial=camera.currentData().toString();cfg.fps=fps.value();
+        cfg.manualExposure=manualExposure.isChecked();cfg.exposureUs=exposure.value();cfg.gainDb=gain.value();
+        cfg.outputRoot=outputFolder.text();
+        if(runHandEye(this,robotPanel,*calibration,laserPlanes,cfg,log))updateSummary();
     });
     connect(dual,&QPushButton::clicked,this,[this,updateSummary] {
         if(!calibration){QMessageBox::information(this,"双激光自动标定","请先导入相机内参。");return;}

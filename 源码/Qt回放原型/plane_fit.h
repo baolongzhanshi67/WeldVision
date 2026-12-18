@@ -16,6 +16,7 @@ struct BoardPose {
     std::vector<cv::Point2f> corners;
     cv::Vec3d normal;
     double offset = 0, rms = 0, centerZ = 0;
+    cv::Matx44d cameraFromBoard=cv::Matx44d::eye();
 };
 struct StripeSample {
     std::vector<cv::Point2d> pixels;

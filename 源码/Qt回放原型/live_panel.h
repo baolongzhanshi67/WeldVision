@@ -13,6 +13,7 @@
 
 bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,int line,bool replay);
 
+class RobotPanel;
 class LivePanel : public QWidget
 {
 public:
@@ -44,6 +45,7 @@ private:
     void setBusy(bool busy, bool activeStream);
 
     RunLog *log;
+    RobotPanel *robotPanel;
     QTabWidget *tabs;
     QWidget *taskInputs, *calibrationPage;
     QLabel deviceState, counts, regionState, deviceLatest;

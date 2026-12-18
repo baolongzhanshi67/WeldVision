@@ -5,6 +5,13 @@
 #include <QJsonObject>
 #include <opencv2/core.hpp>
 
+struct HandEye
+{
+    cv::Matx44d toolFromCamera = cv::Matx44d::eye();
+    int tool = 0;
+    QString controller;
+};
+
 struct CameraCalibration
 {
     QString serial;
@@ -13,6 +20,7 @@ struct CameraCalibration
     cv::Matx33d intrinsic;
     std::vector<double> distortion;
     std::optional<cv::Vec4d> plane;
+    std::optional<HandEye> eye;
 };
 
 QJsonObject readCameraCalibrationFile(const QString &fileName);

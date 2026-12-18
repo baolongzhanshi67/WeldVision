@@ -57,7 +57,14 @@ BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size
     if(!std::isfinite(err)||err>1.) throw std::runtime_error("棋盘重投影误差超过 1 px。");
     cv::Matx33d R;cv::Rodrigues(rv,R);
     cv::Vec3d normal(R(0,2),R(1,2),R(2,2));
-    return {pts,normal,normal.dot(t),err,t[2]+.5*pitch*(R(2,0)*(corners.width-1)+R(2,1)*(corners.height-1))};
+    // Use the board center as origin. This leaves the hand-eye transform unchanged.
+    const auto center=t+R*cv::Vec3d(.5*pitch*(corners.width-1),.5*pitch*(corners.height-1),0);
+    BoardPose result{pts,normal,normal.dot(t),err,center[2]};
+    for(int i=0;i<3;i++){
+        result.cameraFromBoard(i,3)=center[i];
+        for(int j=0;j<3;j++)result.cameraFromBoard(i,j)=R(i,j);
+    }
+    return result;
 }
 
 StripeSample measureStripe(const cv::Mat &off,const cv::Mat &on,const CameraCalibration &cam,const BoardPose &board)

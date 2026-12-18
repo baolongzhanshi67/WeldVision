@@ -1,5 +1,7 @@
 #include "replay_data.h"
 #include "plane_fit.h"
+#include "hand_eye.h"
+#include <opencv2/calib3d.hpp>
 #include "laser_regions.h"
 #include "tracking_report.h"
 #include <QTemporaryDir>
@@ -73,6 +75,53 @@ static void testDualPlanes()
         require(p&&std::abs(p->z-400)<1 && r[i].depthRms.size()==4,"dual depth or role");
     }
     QTextStream(stdout)<<"Dual planes: both roles, depth, no light, double, movement, duplicate laser, insufficient/repeated poses and switched roles OK"<<Qt::endl;
+}
+
+static void testHandEye()
+{
+    using namespace eye;
+    const auto transform=[](cv::Vec3d rotation,cv::Vec3d pos){
+        cv::Matx33d R;
+        cv::Rodrigues(rotation,R);
+        Pose p=Pose::eye();
+        for(int i=0;i<3;i++){
+            p(i,3)=pos[i];
+            for(int j=0;j<3;j++)p(i,j)=R(i,j);
+        }
+        return p;
+    };
+    const auto x=transform({.3,-.04,.2},{98,-41,65});
+    const auto b=transform({-.2,.01,.35},{390,100,710});
+    std::vector<Pair> data,flat,axis;
+    for(int i=0;i<12;++i){
+        auto v=cv::Vec3d(3.*i,-double(i),400.+i);
+        for(auto *set:{&data,&axis,&flat}){
+            cv::Vec3d w{};
+            if(set==&data)w={.24*std::cos(i),.3*std::sin(i),.05*i};
+            if(set==&axis)w={0,0,.04*i};
+            auto c=transform(w,v);
+            set->push_back({b*c.inv()*x.inv(),c});
+        }
+    }
+    auto r=solve(data);
+    require(distance(r.toolFromCamera,x)<1.e-6 && angle(r.toolFromCamera,x)<1.e-6 && r.rms<1.e-6,
+            "eye-in-hand transform direction");
+    auto calib=decode(encode({r.toolFromCamera,3,"test"}));
+    auto q=toBase(calib,data[0].baseFromTool,3,"test",{0,0,400});
+    require(cv::norm(q-cv::Vec3d(390,100,710))<1.e-6,"base from camera");
+    auto fails=[](auto f){try{f();}catch(const std::exception &){return true;}return false;};
+    require(fails([&]{solve(flat);})&&fails([&]{solve(axis);}),"hand eye excitation");
+    require(fails([&]{toBase(calib,data[0].baseFromTool,4,"test",{});})&&
+            fails([&]{toBase(calib,data[0].baseFromTool,3,"other",{});}),"wrong tool/controller");
+    auto reflection=Pose::eye();reflection(0,0)=-1.;
+    require(fails([&]{check(reflection);})&&fails([&]{checkStill(data[0].baseFromTool,data[1].baseFromTool);}),"bad pose guard");
+    auto bad=data;bad[3]=bad[2];
+    require(fails([&]{solve(bad);}),"duplicate hand-eye pose");
+    bad=data;bad[4].cameraFromBoard(0,3)+=15;
+    auto shifted=solve(bad);
+    require(shifted.heldMm[shifted.worst]>10,"mismatched image");
+    data.resize(6);require(fails([&]{solve(data);}),"insufficient samples");
+    QTextStream(stdout)<<"Eye in hand: transform, fixed point, holdout, bad matrix, motion, controller/tool, coverage checks OK"<<Qt::endl;
 }
 
 static void testPlane()
@@ -232,6 +281,7 @@ int main(int argc, char **argv)
     using namespace weld;
     testPlane();
     testDualPlanes();
+    testHandEye();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
     for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);

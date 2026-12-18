@@ -7,6 +7,12 @@ class RobotPanel final : public QWidget {
 public:
     RobotPanel(RunLog *log,QLabel *header);
     ~RobotPanel() override;
+    void requestMatrices(bool on){wantMatrix=on;matrixSample={};}
+    QJsonObject matrixReading() const {return matrixSample;}
+    int toolNumber() const {return tool.value();}
+    QString controller() const {return address.text().trimmed()+":"+QString::number(port.value());}
+    bool online() const {return samples>0&&!failed&&!stopping&&reader.state()==QProcess::Running;}
+    int interval() const {return period.value();}
 private:
     void begin(bool check);
     void request();
@@ -32,6 +38,8 @@ private:
     QTimer poll,watchdog,stale;
     QFile csv;
     QString folder,endpoint;
+    bool wantMatrix=false;
+    QJsonObject matrixSample;
     int samples=0;
     std::optional<quint32> previous;
     bool checking=false,stopping=false,success=false,failed=false,waiting=false;
