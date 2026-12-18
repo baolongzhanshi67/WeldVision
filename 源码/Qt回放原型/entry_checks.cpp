@@ -23,6 +23,58 @@ static void require(bool ok, const char *what)
     }
 }
 
+static void testDualPlanes()
+{
+    CameraCalibration cam{};
+    cam.serial="synthetic";cam.width=960;cam.height=720;
+    cam.intrinsic={1200,0,480,0,1200,360,0,0,1};
+    auto rejects=[](auto f,const char *msg){
+        bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}
+        require(rejected,msg);
+    };
+    std::vector<DualPose> poses;
+    for(int z:{375,400,500,600}){
+        cv::Mat off(720,960,CV_8U,cv::Scalar(170));
+        const int w=1200*20/z;
+        for(int y=0;y<9;++y)for(int x=0;x<12;++x)
+            if((x+y)%2==0)cv::rectangle(off,{480+(x-6)*w,360+y*w-9*w/2,w,w},cv::Scalar(25),cv::FILLED);
+        DualPose pose;
+        pose.board=findBoardPose(off,cam,{11,8},20);
+        auto doubleOn=off.clone();
+        for(int i=0;i<2;++i){
+            int u=cvRound(480+(i?1:-1)*1200*(60./z-.05));
+            auto on=off.clone();
+            for(auto &m:{&on,&doubleOn})cv::line(*m,{u,0},{u,719},cv::Scalar(255),3);
+            pose.stripes[i]=measureStripe(off,on,cam,pose.board);
+        }
+        if(poses.empty()){
+            rejects([&]{measureStripe(off,off,cam,pose.board);},"empty line accepted");
+            rejects([&]{measureStripe(off,doubleOn,cam,pose.board);},"two lines accepted");
+            cv::Mat shifted;
+            cv::warpAffine(off,shifted,cv::Mat(cv::Matx23d(1,0,5,0,1,0)),off.size());
+            cv::line(shifted,{535,0},{535,719},cv::Scalar(255),3);
+            rejects([&]{measureStripe(off,shifted,cam,pose.board);},"motion accepted");
+            auto bad=pose;bad.stripes[1]=bad.stripes[0];
+            rejects([&]{checkDistinctLasers(bad);},"same laser accepted");
+        }
+        poses.push_back(pose);
+    }
+    rejects([&]{solveDualPlanes({poses[0],poses[1],poses[2]});},"three poses accepted");
+    rejects([&]{solveDualPlanes({poses[0],poses[1],poses[0],poses[1]});},"repeated boards accepted");
+    auto swapped=poses;
+    std::swap(swapped.back().stripes[0],swapped.back().stripes[1]);
+    rejects([&]{solveDualPlanes(swapped);},"role swap accepted");
+    auto r=solveDualPlanes(poses);
+    const auto fields=dualPlaneFields(cam,r);
+    auto restored=parseCameraCalibration(fields);
+    for(int i=0;i<2;++i){
+        restored.plane=parseLaserPlane(fields[i?"tracking_laser_plane":"start_laser_plane"]);
+        auto p=projectLaserPixel(restored,{i?600.:360.,360.});
+        require(p&&std::abs(p->z-400)<1 && r[i].depthRms.size()==4,"dual depth or role");
+    }
+    QTextStream(stdout)<<"Dual planes: both roles, depth, no light, double, movement, duplicate laser, insufficient/repeated poses and switched roles OK"<<Qt::endl;
+}
+
 static void testPlane()
 {
     // A known board and one projected stripe from the plane X + 0.1 Z = 45 mm.
@@ -179,6 +231,7 @@ int main(int argc, char **argv)
     QTextStream log(stdout);
     using namespace weld;
     testPlane();
+    testDualPlanes();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));
     for(int x:{300,850})cv::line(bars,{x,0},{x,400},cv::Scalar(210),9);

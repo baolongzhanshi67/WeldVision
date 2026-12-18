@@ -25,6 +25,7 @@ add_executable(WeldReplay WIN32
     profiles.cpp
     camera_calibration.cpp
     plane_fit.cpp
+    dual_dialog.cpp
     tracking_report.cpp
     "${GALAXY_SHARED}/GalaxyCapture.cpp"
 )

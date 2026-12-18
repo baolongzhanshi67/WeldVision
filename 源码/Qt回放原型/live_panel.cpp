@@ -3,6 +3,7 @@
 #include "laser_regions.h"
 #include "replay_data.h"
 #include "plane_fit.h"
+#include "dual_dialog.h"
 #include "tracking_report.h"
 
 #include <QDesktopServices>
@@ -585,7 +586,7 @@ void LivePanel::setupCalibration()
     auto *layout = new QVBoxLayout(calibrationPage);
     layout->setContentsMargins(22,18,22,18);
     layout->setSpacing(18);
-    auto *description = new QLabel("相机内参只需导入一次。每条激光线各用自己的光平面。分别选择开关光配对图求解，确认后导出标定 JSON。");
+    auto *description = new QLabel("先导入内参，再进入双激光自动标定。每组拍三张，程序分别求解起点线和跟踪线，并保存到采集目录。");
     description->setWordWrap(true);
     layout->addWidget(description);
     auto *summary = &calibrationState;
@@ -596,8 +597,12 @@ void LivePanel::setupCalibration()
     auto *load = new QPushButton("导入标定文件");
     auto *save = new QPushButton("导出标定 JSON");
     auto *clear = new QPushButton("清除标定");
-    auto *solve = new QPushButton("求解光平面");
+    auto *solve = new QPushButton("单线配对图求解");
+    auto *dual = new QPushButton("双激光自动标定");
+    dual->setObjectName("dualWizard");
+    dual->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
     actions->addWidget(load);
+    actions->addWidget(dual);
     actions->addWidget(solve);
     actions->addWidget(save);
     actions->addWidget(clear);
@@ -666,6 +671,15 @@ void LivePanel::setupCalibration()
             log->add("系统标定",path + "  " + QString::fromUtf8(error.what()),Severity::Error);
             QMessageBox::warning(calibrationPage, "标定配置", QString::fromUtf8(error.what()));
         }
+    });
+    connect(dual,&QPushButton::clicked,this,[this,updateSummary] {
+        if(!calibration){QMessageBox::information(this,"双激光自动标定","请先导入相机内参。");return;}
+        ExperimentSettings cfg;
+        cfg.serial=camera.currentData().toString();
+        cfg.fps=fps.value();cfg.manualExposure=manualExposure.isChecked();
+        cfg.exposureUs=exposure.value();cfg.gainDb=gain.value();
+        cfg.outputRoot=outputFolder.text();
+        if(calibrateDual(this,*calibration,cfg,log,laserPlanes))updateSummary();
     });
     connect(solve,&QPushButton::clicked,this,[this,updateSummary] {
         if (!calibration) {QMessageBox::information(this,"光平面","请先导入相机内参。");return;}
