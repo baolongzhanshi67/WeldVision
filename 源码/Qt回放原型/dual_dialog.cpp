@@ -1,4 +1,5 @@
 #include "dual_dialog.h"
+#include "board_fields.h"
 #include "image_preview.h"
 #include "plane_fit.h"
 #include <QtConcurrentRun>
@@ -88,11 +89,7 @@ public:
         root->setContentsMargins(16,14,16,14);
         auto *bar=new QHBoxLayout;
         root->addLayout(bar);
-        nx.setRange(3,40);ny.setRange(3,40);nx.setValue(11);ny.setValue(8);
-        pitch.setDecimals(3);pitch.setRange(.01,500);pitch.setValue(8);pitch.setSuffix(" mm");
-        bar->addWidget(new QLabel("内角点  列"));bar->addWidget(&nx);
-        bar->addWidget(new QLabel("行"));bar->addWidget(&ny);
-        bar->addWidget(new QLabel("实际格长"));bar->addWidget(&pitch);
+        addBoardFields(*bar,nx,ny,pitch);
         bar->addStretch();
         bar->addWidget(&load);bar->addWidget(&browse);
         auto *body=new QHBoxLayout;
