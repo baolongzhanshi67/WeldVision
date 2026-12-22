@@ -1,6 +1,7 @@
 #include "live_panel.h"
 #include "robot_panel.h"
 #include "transfer_panel.h"
+#include "cloud_panel.h"
 #include "laser_regions.h"
 #include "replay_data.h"
 #include "plane_fit.h"
@@ -161,6 +162,8 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     tabs->addTab(robotPanel, "机器人通信");
     transfer=new TransferPanel(log,deliveryState);
     tabs->addTab(transfer,"轨迹发送");
+    cloud=new CloudPanel([this]{start(ExperimentMode::Cloud);},[this]{return experimentRoot();});
+    tabs->addTab(cloud,"立焊点云");
     auto *stack = new QSplitter(Qt::Vertical);
     stack->setChildrenCollapsible(false);
     stack->addWidget(tabs);
@@ -438,6 +441,8 @@ void LivePanel::finishExperiment()
             } catch(const std::exception &e){log->add("实验报告",QString::fromUtf8(e.what()),Severity::Warning);}
         }
         setBusy(false, false);
+        if(mode==ExperimentMode::Cloud)
+            cloud->finished(result.folder,result.message,result.outcome!=ExperimentSummary::Failure);
         updateReadiness();
         if(result.outcome==ExperimentSummary::Failure) deviceState.setText("任务异常 · 查看日志");
         else if(!camera.currentData().toString().isEmpty()) deviceState.setText("已停止 · "+camera.currentData().toString());
@@ -457,6 +462,7 @@ LivePanel::~LivePanel()
 
 void LivePanel::setBusy(bool busy, bool activeStream)
 {
+    cloud->setCapturing(busy);
     transfer->setMeasuring(busy);
     importProfile.setEnabled(!busy);
     inputs->setEnabled(!busy);
@@ -823,6 +829,7 @@ void LivePanel::setupCalibration()
 QString LivePanel::module() const
 {
     switch (mode) {
+    case ExperimentMode::Cloud: return "立焊点云";
     case ExperimentMode::Track: return "实时跟踪";
     case ExperimentMode::FindStart: return "起点定位";
     case ExperimentMode::Capture: return "原图采集";
@@ -888,6 +895,17 @@ void LivePanel::start(ExperimentMode requested)
     }
     settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
     settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
+    if(requested==ExperimentMode::Cloud){
+        if(!transfer->canRun(0)){
+            notify("立焊点云只记录数据，请先在轨迹发送页断开发送。",Severity::Warning);
+            return;
+        }
+        settings.frameLimit=cloud->frameLimit();
+        settings.calibration=calibration;
+        if(settings.calibration)settings.calibration->plane=laserPlanes[1];
+        if(!beginBase(settings))return;
+        cloud->started();
+    }
     if(requested==ExperimentMode::Track&&autoEnd.isChecked()){
         settings.automaticEnd=seam::EndConfig{settings.rough,settings.roughEnd,endRadius.value()};
         if(!settings.automaticEnd->valid()){
@@ -1008,6 +1026,13 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
         && !(previousFrame == 65535 && frame.deviceId == 1))
         log->add("相机",QString("帧号不连续 %1 → %2").arg(previousFrame).arg(frame.deviceId),Severity::Warning);
     previousFrame = frame.deviceId;
+    if(mode==ExperimentMode::Cloud && baseSession){
+        baseSession->open(frame.resultFolder);
+        baseSession->submit({frame.time,frame.index,frame.deviceId,"cloud_profile",{},0,true});
+        cloud->progress(frame);
+        pollBase();
+        return;
+    }
     if (mode != ExperimentMode::Track && mode != ExperimentMode::FindStart)
         return;
     if (!candidate) {

@@ -1,6 +1,7 @@
 #include "live_panel.h"
 #include "robot_panel.h"
 #include "transfer_panel.h"
+#include "cloud_panel.h"
 
 void LivePanel::setupSync(QGridLayout *grid)
 {
@@ -29,7 +30,8 @@ void LivePanel::setupSync(QGridLayout *grid)
 }
 bool LivePanel::beginBase(ExperimentSettings &cfg)
 {
-    if(outputMode.currentIndex()==0)return true;
+    const bool profile=cfg.mode==ExperimentMode::Cloud;
+    if(!profile&&outputMode.currentIndex()==0)return true;
     auto fail=[&](QString txt){notify(txt,Severity::Warning);baseHint.setText("未启动 · 查看提示");return false;};
     if(!cfg.calibration||!cfg.calibration->plane||!cfg.calibration->eye||cfg.calibration->serial!=cfg.serial)
         return fail("基座输出需要匹配当前相机的内参、本侧光平面和手眼标定。");
@@ -38,10 +40,10 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     if(eye.tool!=robotPanel->toolNumber()||eye.controller!=robotPanel->controller())
         return fail("控制器或工具号与手眼标定不符，未启动基座输出。");
     if(robotPanel->interval()>350)return fail("读取间隔过长，请断开后设置 200–350 ms 再连接。");
-    cfg.timeSource=alignment::Source(outputMode.currentIndex());
-    cfg.advanceNs=qRound64(advance.value()*alignment::ms);
+    cfg.timeSource=profile?alignment::Source::CameraClock:alignment::Source(outputMode.currentIndex());
+    cfg.advanceNs=profile?0:qRound64(advance.value()*alignment::ms);
     baseSession=std::make_unique<alignment::Session>(eye);
-    transfer->begin(cfg);
+    if(!profile)transfer->begin(cfg);
     receivedIndex=0;
     if(cfg.automaticEnd){
         endDetector=std::make_unique<seam::EndDetector>(*cfg.automaticEnd);
@@ -60,7 +62,8 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     robotPanel->onLoss=[this]{
         if(!baseSession)return;
         if(endDetector)endDetector->cancel(receivedIndex,"机器人断线");
-        transfer->fail("机器人位姿连接中断");
+        if(mode==ExperimentMode::Cloud)stopRequested=true;
+        else transfer->fail("机器人位姿连接中断");
         baseSession->disconnect();
         syncStatus("disconnected");
         pollBase();
@@ -69,7 +72,7 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     syncTimer.start();
     baseHint.setText("等待前后位姿 · 只读");
     log->add("时间匹配",QString("%1  ·  工具 %2  ·  补偿 %3 ms  ·  位姿查询中点估计")
-              .arg(outputMode.currentText()).arg(eye.tool).arg(advance.value()));
+              .arg(profile?"立焊点云 · 相机时钟":outputMode.currentText()).arg(eye.tool).arg(cfg.advanceNs/double(alignment::ms)));
     return true;
 }
 void LivePanel::syncStatus(const QString &code)
@@ -114,6 +117,10 @@ void LivePanel::pollBase()
     baseSession->poll(alignment::nanos(),[this](const alignment::Output &o){
         syncStatus(o.status);
         const auto &f=o.input;
+        if(f.event=="cloud_profile"){
+            cloud->matched(o);
+            return;
+        }
         if(endDetector&&!stopRequested&&!markEndRequested){
             const bool done=endDetector->matched(o);
             status.setText(done?endDetector->state():"自动终点 · "+endDetector->state());
@@ -150,7 +157,11 @@ void LivePanel::pollBase()
             break;
         }
     });
-    if(!baseSession->ioError.isEmpty()){transfer->fail("基座记录写入失败");syncStatus("write");}
+    if(!baseSession->ioError.isEmpty()){
+        if(mode==ExperimentMode::Cloud)stopRequested=true;
+        else transfer->fail("基座记录写入失败");
+        syncStatus("write");
+    }
     if(finishing&&!baseSession->pending()){
         // Avoid clearing the active robot callback while it is being invoked.
         finishing=false;
@@ -163,6 +174,13 @@ void LivePanel::endBase(ExperimentSummary &result)
     syncTimer.stop();
     robotPanel->onMatrix={};robotPanel->onLoss={};robotPanel->requestMatrices(false);
     const auto &s=*baseSession;
+    if(mode==ExperimentMode::Cloud){
+        if(!s.ioError.isEmpty()){result.outcome=ExperimentSummary::Failure;result.message+=s.ioError;}
+        cloud->saveMatches(result);
+        baseSession.reset();
+        baseHint.setText("立焊采集已结束 · 查看立焊点云页");
+        return;
+    }
     const auto summary=QString("基座输出 %1 点，未匹配 %2 点").arg(s.accepted).arg(s.skipped);
     baseHint.setText(summary);
     result.message+="  "+summary+"。";

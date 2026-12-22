@@ -15,7 +15,7 @@ struct CameraDevice
     QString serial;
 };
 
-enum class ExperimentMode { Preview, Capture, FindStart, Track };
+enum class ExperimentMode { Preview, Capture, FindStart, Track, Cloud };
 
 struct ExperimentSettings
 {

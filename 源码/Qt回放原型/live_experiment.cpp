@@ -92,7 +92,7 @@ class ExperimentFiles
 public:
     void open(const ExperimentSettings &settings, quint64 tickHz)
     {
-        saveImages = settings.mode == ExperimentMode::Capture || settings.saveTrackingImages;
+        saveImages = settings.mode == ExperimentMode::Capture || settings.mode==ExperimentMode::Cloud || settings.saveTrackingImages;
         const bool saveAnalysis = settings.mode == ExperimentMode::Track || settings.mode == ExperimentMode::FindStart;
         if (!saveImages && !saveAnalysis)
             return;
@@ -140,6 +140,7 @@ public:
             {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
             {"rough_start_used_for_control", false}
         };
+        if(settings.mode==ExperimentMode::Cloud)details["mode"]="vertical_tracking_laser";
         if(settings.automaticEnd)details["automatic_end"]=settings.automaticEnd->json();
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
         if (tracking || settings.mode==ExperimentMode::FindStart)
@@ -284,10 +285,13 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     try {
         if (settings.serial.isEmpty())
             throw std::runtime_error("请先刷新相机并选择设备序列号。");
-        if (analyze && settings.calibration && settings.calibration->serial != settings.serial)
+        const bool cloud=settings.mode==ExperimentMode::Cloud;
+        if(cloud&&settings.timeSource!=alignment::Source::CameraClock)
+            throw std::runtime_error("立焊点云需要相机时钟匹配。");
+        if ((analyze||cloud) && settings.calibration && settings.calibration->serial != settings.serial)
             throw std::runtime_error("标定文件的相机序列号与所选设备不一致。");
         if(settings.timeSource!=alignment::Source::CameraOnly&&
-           (!analyze||!settings.calibration||!settings.calibration->eye||!settings.calibration->plane))
+           ((!analyze&&!cloud)||!settings.calibration||!settings.calibration->eye||!settings.calibration->plane))
             throw std::runtime_error("输出基座点需要本侧光平面和手眼标定。");
         loadGalaxyRuntime();
         GalaxySession session;
@@ -384,6 +388,8 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             lastArrival = elapsed;
             record.status = "frame";
             const QImage raw(frame.pixels.data(), frame.width, frame.height, frame.width, QImage::Format_Grayscale8);
+            if(cloud&&(frame.width!=settings.calibration->width||frame.height!=settings.calibration->height))
+                throw std::runtime_error("图像尺寸与标定不一致，立缝采集停止。");
             if (analyze) {
                 operation = "识别与坐标换算";
                 if (settings.calibration && (frame.width != settings.calibration->width || frame.height != settings.calibration->height))
@@ -466,7 +472,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
     if (analyze)
         return {QString("跟踪结束。%1 帧，单帧检出 %2，稳定跟踪 %4，毫米坐标 %3 个。")
                     .arg(frameCount).arg(validCount).arg(coordinateCount).arg(stableCount), files.folder};
-    QString summary = QString(settings.mode == ExperimentMode::Capture ? "采集结束，保存 %1 张灰度原图。" : "预览结束，收到 %1 帧。")
+    QString summary = QString(settings.mode != ExperimentMode::Preview ? "采集结束，保存 %1 张灰度原图。" : "预览结束，收到 %1 帧。")
         .arg(frameCount);
     if (frameCount > 1 && lastArrival > firstArrival) {
         summary += QString(" 实测 %1 帧/秒，帧号不连续 %2 次。")

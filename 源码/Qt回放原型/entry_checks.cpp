@@ -498,12 +498,17 @@ static void testMovingRegions(const cv::Mat &image,const std::vector<weld::Laser
     QTextStream(stdout)<<"Variable spacing: 41 frames, 400 px change OK"<<Qt::endl;
 }
 
+void testVertical();
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     QTextStream log(stdout);
     using namespace weld;
     testPlane();
+    try{testVertical();}catch(const std::exception &e){
+        log << "Vertical test failed " << e.what() << Qt::endl;return 1;
+    }
+    log << "Vertical cloud checks passed" << Qt::endl;
     testDualPlanes();
     testHandEye();
     testBaseSync();
