@@ -164,6 +164,38 @@ double meanAt(const unsigned char *row, int x)
     return (row[x - 1] + row[x] + row[x + 1]) / 3.0;
 }
 
+// A steep stripe can turn towards vertical without changing the sign of dx/dy.
+// Demand a continuous single ridge through the joint. A fork can otherwise
+// look like a perfectly fitted pair when the brightest pixel picks one arm.
+bool clearTiltedJoint(const cv::Mat &image, const FitOptions &box,
+                      const Line &upper, const Line &lower, double v)
+{
+    int near[2]{}, supported[2]{}, competing[2]{};
+    for (int side : {0,1}) {
+        const Line &line = side ? lower : upper;
+        for (int d=1; d<=64; ++d) {
+            const int y=cvRound(v)+(side ? d : -d);
+            if (y<box.firstRow || y>=box.endRow) continue;
+            const int x=cvRound(line.slope*y+line.intercept);
+            if (x<4 || x+4>=image.cols) continue;
+            const auto row=image.ptr<unsigned char>(y);
+            const int level=*std::max_element(row+x-4,row+x+5);
+            if (level<box.minPeak) continue;
+            ++supported[side];
+            if (d<=16) ++near[side];
+            const double cut=std::max(box.minPeak,level*.65);
+            int runs=0, width=0;
+            for (int i=std::max(0,x-150); i<std::min(image.cols,x+151); ++i) {
+                width=row[i]>=cut ? width+1 : 0;
+                if (width==3) ++runs;
+            }
+            if (runs>1) ++competing[side];
+        }
+        if (near[side]<12 || supported[side]<55 || competing[side]>=12) return false;
+    }
+    return true;
+}
+
 JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFit result)
 {
     constexpr int upperSpan = 85;
@@ -359,7 +391,9 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
         if (!upper || !lower)
             continue;
         const double slope = options.lowerSlopeSign ? options.lowerSlopeSign * lower->slope : std::abs(lower->slope);
-        if (std::abs(upper->slope) > 0.18 || slope <= 0.25 || slope >= 2)
+        const bool tilted = std::abs(upper->slope) > 0.18;
+        if ((tilted && (!options.endColumn || std::abs(upper->slope)>1.5)) ||
+            slope <= 0.25 || slope >= 2)
             continue;
         const double maxRmse = std::max(upper->rmse, lower->rmse);
         if (maxRmse > 1.5 || std::min(upper->coverage, lower->coverage) < 0.70)
@@ -373,10 +407,17 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
         const double angle = std::abs(std::atan(lower->slope) - std::atan(upper->slope)) * 180 / CV_PI;
         if (angle <= 15 || angle >= 75)
             continue;
-        ++result.structuralCandidates;
         const int upperHits = localSupport(points, *upper, v - 60, v - 15);
         const int lowerHits = localSupport(points, *lower, v + 15, v + 60);
+        // Distant pieces of a background stripe may extrapolate to a tilted
+        // intersection. They must not interrupt the pre-entry baseline.
+        if (tilted && std::min(upperHits,lowerHits)<36) continue;
+        ++result.structuralCandidates;
         if (std::min(upperHits, lowerHits) < 22) {
+            insufficientLocalSupport = true;
+            continue;
+        }
+        if (tilted && !clearTiltedJoint(stripeImage,options,*upper,*lower,v)) {
             insufficientLocalSupport = true;
             continue;
         }

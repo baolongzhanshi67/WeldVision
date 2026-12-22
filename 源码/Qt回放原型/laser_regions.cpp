@@ -17,7 +17,7 @@ struct Stripe {
 
 // Estimate the lower end of the bright upper stripe. The diagonal and its
 // reflection below the seam are weaker and should not determine the split.
-std::vector<Stripe> brightStripes(const cv::Mat &image)
+std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *bends=nullptr)
 {
     double peak = 0;
     cv::minMaxLoc(image,nullptr,&peak);
@@ -28,8 +28,27 @@ std::vector<Stripe> brightStripes(const cv::Mat &image)
     std::vector<Stripe> stripes;
     for (const auto &c:contours) {
         const auto r=cv::boundingRect(c);
-        if (r.height<std::max(180,image.rows*12/100) || r.width>r.height*.8 ||
+        if (r.height<std::max(180,image.rows*12/100) || r.width>r.height*2 ||
             cv::contourArea(c)<1.5*r.height) continue;
+        // Both branches can form one long contour. Its end may be hundreds
+        // of rows past the joint. Use bends only as seeds for the two fits.
+        if (bends) {
+            std::vector<cv::Point> poly;
+            cv::approxPolyDP(c,poly,10,true);
+            for (size_t i=0;i<poly.size();++i) {
+                const auto p=poly[i];
+                auto a=poly[(i+poly.size()-1)%poly.size()], b=poly[(i+1)%poly.size()];
+                if (a.y>b.y) std::swap(a,b);
+                if (p.y-a.y<65 || b.y-p.y<65) continue;
+                const double top=double(p.x-a.x)/(p.y-a.y), bottom=double(b.x-p.x)/(b.y-p.y);
+                if (std::abs(top)<.15 || std::abs(top)>1.7 ||
+                    std::abs(std::atan(top)-std::atan(bottom))<.18) continue;
+                if (std::none_of(bends->begin(),bends->end(),[p](cv::Point q){
+                    return std::abs(p.x-q.x)<48 && std::abs(p.y-q.y)<48;
+                })) bends->push_back(p);
+            }
+        }
+        if (r.width>r.height*.8) continue;
         cv::Vec4f axis;
         cv::fitLine(c,axis,cv::DIST_L2,0,.01,.01);
         if (std::abs(axis[0])>.6*std::abs(axis[1])) continue;
@@ -75,22 +94,27 @@ std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPe
 {
     std::vector<LaserCandidate> candidates;
     if(gray.empty() || gray.type()!=CV_8UC1)return candidates;
-    for(const auto &s:brightStripes(gray)){
-        const int x=s.baseX,y=s.bounds.br().y;
-        FitOptions b{std::max(0,y-540),std::min(gray.rows,y+360),0,minimumPeak,
+    std::vector<cv::Point> bends;
+    const auto stripes=brightStripes(gray,&bends);
+    const auto propose=[&](int x,int y,bool bend){
+        const int radius=bend?200:360;
+        FitOptions b{std::max(0,y-(bend?200:540)),std::min(gray.rows,y+radius),0,minimumPeak,
                      std::max(0,x-320),std::min(gray.cols,x+320)};
         const auto fit=detectJoint(gray,b);
-        if(!fit.point || std::abs(fit.point->u-x)>190 || std::abs(fit.point->v-y)>360)continue;
+        if(!fit.point || std::abs(fit.point->u-x)>(bend?48:190) ||
+           std::abs(fit.point->v-y)>(bend?48:360))return;
         b=centered(gray,b,*fit.point);
         b.firstRow=std::max(0,cvRound(fit.point->v)-368);
         b.endRow=std::min(gray.rows,cvRound(fit.point->v)+368);
         const auto check=detectJoint(gray,b);
         if(!check.point || std::abs(check.point->u-fit.point->u)>8 ||
-           std::abs(check.point->v-fit.point->v)>8 || check.lowerSlope*fit.lowerSlope<=0)continue;
+           std::abs(check.point->v-fit.point->v)>8 || check.lowerSlope*fit.lowerSlope<=0)return;
         if(std::none_of(candidates.begin(),candidates.end(),[&](const auto &c){
             return std::abs(c.joint.u-check.point->u)<32 && std::abs(c.joint.v-check.point->v)<32;
         })) candidates.push_back({b,*check.point});
-    }
+    };
+    for(const auto &s:stripes) propose(s.baseX,s.bounds.br().y,false);
+    for(const auto &p:bends) propose(p.x,p.y,true);
     std::sort(candidates.begin(),candidates.end(),[](const auto &a,const auto &b){return a.joint.u<b.joint.u;});
     return candidates;
 }

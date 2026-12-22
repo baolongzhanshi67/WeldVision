@@ -499,11 +499,51 @@ static void testMovingRegions(const cv::Mat &image,const std::vector<weld::Laser
 }
 
 void testVertical();
+static void testTiltedStripe()
+{
+    using namespace weld;
+    const FitOptions box{0,640,0,24,0,900};
+    for (int sign : {-1,1}) {
+        const auto stripe=[&](int lower,int gap=0,int dx=0) {
+            cv::Mat im(640,900,CV_8UC1,cv::Scalar(9));
+            const int x=450+dx;
+            cv::line(im,{x-sign*288,0},{x-sign*cvRound(.9*gap),320-gap},cv::Scalar(240),9);
+            cv::line(im,{x+sign*cvRound(lower*gap/320.),320+gap},{x+sign*lower,639},cv::Scalar(240),9);
+            return im;
+        };
+        const auto image=stripe(144);
+        const auto choices=laserCandidates(image);
+        require(choices.size()==1 && std::abs(choices.front().joint.u-450)<2 &&
+                std::abs(choices.front().joint.v-320)<2,"inclined automatic selection");
+        auto wrong=box;
+        wrong.lowerSlopeSign=-sign;
+        require(!detectJoint(image,wrong).point,"inclined wrong direction");
+        for (bool start : {false,true}) {
+            LaserTracker tracker;
+            for (int i=0;i<8;++i) {
+                const auto sample=tracker.push(stripe(144,0,4*i),choices.front().box,i>0,i*.1,start);
+                const auto &p=sample.primary.fit.point;
+                require(p && std::abs(p->u-450-4*i)<2 && std::abs(p->v-320)<2 &&
+                        sample.primary.stable==(i>=2),"inclined tracking");
+            }
+        }
+        for (auto bad : {stripe(288),stripe(250),stripe(144,35)}) {
+            require(!detectJoint(bad,box).point && laserCandidates(bad).empty(),
+                    "inclined straight, shallow or interrupted stripe");
+        }
+        auto fork=image.clone();
+        cv::line(fork,{450,320},{450-sign*144,639},cv::Scalar(240),9);
+        require(!detectJoint(fork,box).point && laserCandidates(fork).empty(),"inclined fork");
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     QTextStream log(stdout);
     using namespace weld;
+    testTiltedStripe();
+    log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
     testPlane();
     try{testVertical();}catch(const std::exception &e){
         log << "Vertical test failed " << e.what() << Qt::endl;return 1;
