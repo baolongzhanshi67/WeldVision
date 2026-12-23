@@ -1,5 +1,6 @@
 #include "replay_data.h"
 #include "plane_fit.h"
+#include "split_plane.h"
 #include "intrinsic_fit.h"
 #include "hand_eye.h"
 #include "base_sync.h"
@@ -374,6 +375,55 @@ static void testIntrinsics()
     require(rejected(),"insufficient board poses");
 }
 
+static void testSplitPlane()
+{
+    CameraCalibration cam{};
+    cam.width=960;cam.height=720;cam.serial="test";
+    cam.intrinsic={4800,0,480,0,4800,360,0,0,1};
+    cam.distortion={0,0,0,0,0};
+    QTemporaryDir temp;
+    auto save=[&](QString name,cv::Mat im){
+        QFile f(temp.filePath(name+".png"));
+        std::vector<uchar> bytes;
+        cv::imencode(".png",im,bytes);
+        require(f.open(QIODevice::WriteOnly)&&f.write((const char*)bytes.data(),bytes.size())==qint64(bytes.size()),"split png");
+        return f.fileName();
+    };
+    std::vector<splitplane::Sample> samples;
+    for(int cell:{64,60,56,50}){
+        cv::Mat board(720,960,CV_8U,cv::Scalar(120));
+        for(int j=0;j<9;j++)for(int i=0;i<12;i++)if((i+j)%2)
+            cv::rectangle(board,{480+(i-6)*cell,360+j*cell-9*cell/2,cell,cell},cv::Scalar(15),cv::FILLED);
+        cv::GaussianBlur(board,board,{9,9},2);
+        cv::Mat laser=board/30;
+        int x=480+cell*9-480;
+        cv::line(laser,{x,0},{x,718},cv::Scalar(255),5);
+        auto base=QString::number(cell);
+        auto off=save(base+"_off",board);
+        auto on=save(base+"_on",laser);
+        auto s=splitplane::analyze({off,on},cam,{11,8},5);
+        require(s.usable() && s.clipped>.8,"two exposures and clipped stripe");
+        samples.push_back(s);
+        if(cell==60){
+            require(!splitplane::analyze({off,save("blank",board/30)},cam,{11,8},5).usable(),"no laser");
+            cv::line(laser,{x+90,0},{x+90,718},cv::Scalar(240),5);
+            require(!splitplane::analyze({off,save("two",laser)},cam,{11,8},5).usable(),"two lasers");
+        }
+    }
+    require(splitplane::discover(temp.path(),cam,0,{11,8},5).pairs.size()==4,"pair import");
+    std::vector<const splitplane::Sample*> list;
+    for(auto& s:samples)list.push_back(&s);
+    auto r=splitplane::solve(list,{});
+    require(r.heldOutMax<.15 && std::abs(r.plane[3]+44.78)<1,"split plane known");
+    auto rejects=[&](std::optional<cv::Vec4d> other){try{splitplane::solve(list,other);}catch(const std::exception&){return true;}return false;};
+    require(rejects(r.plane),"same laser as other");
+    list.back()=list.front();
+    require(rejects({}),"duplicate group");
+    list.pop_back();
+    require(rejects({}),"few groups");
+    QTextStream(stdout)<<"Split plane: dual exposure, blur, saturation, duplicate, insufficient, absent and two stripes OK"<<Qt::endl;
+}
+
 static void testPlane()
 {
     // A known board and one projected stripe from the plane X + 0.1 Z = 45 mm.
@@ -571,6 +621,7 @@ int main(int argc, char **argv)
     testTiltedStripe();
     log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
     testIntrinsics();
+    testSplitPlane();
     testPlane();
     try{testVertical();}catch(const std::exception &e){
         log << "Vertical test failed " << e.what() << Qt::endl;return 1;

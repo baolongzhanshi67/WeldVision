@@ -6,6 +6,7 @@
 #include "replay_data.h"
 #include "plane_fit.h"
 #include "dual_dialog.h"
+#include "split_dialog.h"
 #include "board_fields.h"
 #include "intrinsic_dialog.h"
 #include "eye_dialog.h"
@@ -646,13 +647,18 @@ void LivePanel::setupCalibration()
     auto *load = new QPushButton("导入标定文件");
     auto *save = new QPushButton("导出标定 JSON");
     auto *clear = new QPushButton("清除标定");
-    auto *solve = new QPushButton("单线配对图求解");
-    auto *dual = new QPushButton("双激光自动标定");
+    auto *solve = new QPushButton("旧版单线同曝光");
+    auto *dual = new QPushButton("旧版双线三张");
+    auto *split = new QPushButton("光平面标定（分开拍）");
+    split->setObjectName("splitWizard");
     dual->setObjectName("dualWizard");
     dual->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
     intrinsics->setStyleSheet(dual->styleSheet());
     actions->addWidget(intrinsics);
-    actions->addWidget(dual);
+    split->setStyleSheet(dual->styleSheet());
+    dual->setStyleSheet({});
+    actions->addWidget(split);
+    files->addWidget(dual);
     auto *hand=new QPushButton("机械臂手眼标定");
     hand->setObjectName("eyeWizard");
     hand->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
@@ -760,6 +766,16 @@ void LivePanel::setupCalibration()
         cfg.manualExposure=manualExposure.isChecked();cfg.exposureUs=exposure.value();cfg.gainDb=gain.value();
         cfg.outputRoot=outputFolder.text();
         if(runHandEye(this,robotPanel,*calibration,laserPlanes,cfg,log))updateSummary();
+    });
+    connect(split,&QPushButton::clicked,this,[this,updateSummary] {
+        if(!calibration){QMessageBox::information(this,"光平面标定","请先标定或导入相机内参。");return;}
+        ExperimentSettings cfg;
+        cfg.serial=camera.currentData().toString();
+        cfg.fps=fps.value();cfg.manualExposure=true;
+        cfg.outputRoot=outputFolder.text();
+        if(calibrateSeparate(this,*calibration,cfg,log,laserPlanes)){
+            updateSummary();updateReadiness();
+        }
     });
     connect(dual,&QPushButton::clicked,this,[this,updateSummary] {
         if(!calibration){QMessageBox::information(this,"双激光自动标定","请先标定或导入相机内参。");return;}

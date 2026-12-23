@@ -28,6 +28,8 @@ struct DualPose {
 };
 using DualResult = std::array<PlaneResult,2>;
 BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch);
+BoardPose boardFromCorners(const std::vector<cv::Point2f>& pts,const CameraCalibration &cam,cv::Size corners,double pitch);
+PlaneResult solveSinglePlane(const std::vector<std::vector<cv::Vec3d>>& clouds,double reprojection);
 StripeSample measureStripe(const cv::Mat &off,const cv::Mat &on,const CameraCalibration &cam,const BoardPose &board);
 void checkDistinctLasers(const DualPose &pose);
 DualResult solveDualPlanes(const std::vector<DualPose> &poses);

@@ -40,6 +40,15 @@ BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size
         throw std::runtime_error("未识别完整棋盘。检查照明、白边、内角点数量，或换更小的棋盘。");
     for(auto &v:pts)v*=float(1./scale);
     cv::cornerSubPix(off,pts,{5,5},{-1,-1},{cv::TermCriteria::COUNT|cv::TermCriteria::EPS,40,.01});
+    auto result=boardFromCorners(pts,cam,corners,pitch);
+    if(result.rms>1.) throw std::runtime_error("棋盘重投影误差超过 1 px。");
+    return result;
+}
+
+BoardPose boardFromCorners(const std::vector<cv::Point2f>& pts,const CameraCalibration &cam,cv::Size corners,double pitch)
+{
+    if(int(pts.size())!=corners.area()||pts.size()<9||!std::isfinite(pitch)||pitch<=0)
+        throw std::runtime_error("棋盘参数或内角点数量错误。");
     std::vector<cv::Point3d> board;
     for(int y=0;y<corners.height;y++) for(int x=0;x<corners.width;x++)
         board.emplace_back(x*pitch,y*pitch,0);
@@ -54,7 +63,7 @@ BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size
         ss+=e.dot(e);
     }
     const double err=std::sqrt(ss/pts.size());
-    if(!std::isfinite(err)||err>1.) throw std::runtime_error("棋盘重投影误差超过 1 px。");
+    if(!std::isfinite(err))throw std::runtime_error("棋盘位姿不稳定。");
     cv::Matx33d R;cv::Rodrigues(rv,R);
     cv::Vec3d normal(R(0,2),R(1,2),R(2,2));
     // Use the board center as origin. This leaves the hand-eye transform unchanged.
@@ -221,6 +230,13 @@ static PlaneResult solveClouds(const std::vector<Cloud> &clouds,double reproj)
             .arg(1+int(worst-out.omittedRms.begin())).arg(out.heldOutMax,0,'f',3).toStdString());
     }
     return out;
+}
+
+PlaneResult solveSinglePlane(const std::vector<std::vector<cv::Vec3d>>& clouds,double reprojection)
+{
+    if(clouds.size()<4)throw std::runtime_error("至少需要 4 组不同位置的有效照片。");
+    for(const auto& points:clouds)if(points.size()<40)throw std::runtime_error("有效光条点不足。");
+    return solveClouds(clouds,reprojection);
 }
 
 PlaneResult fitLightPlane(const QString &directory,const CameraCalibration &camera,cv::Size corners,double pitch)
