@@ -528,7 +528,10 @@ void LivePanel::editFitSettings(int line)
     if (!editLaserRegion(this,image,choice[line],line,false)) return;
     fit = choice;
     std::array<QRect,2> bounds{};
-    bounds[line]=fitRegion(fit[line]);
+    for(int i=0;i<2;++i){
+        auto r=fitRegion(fit[i]);
+        if(!r.isEmpty()&&image.rect().contains(r))bounds[i]=r;
+    }
     regionCameraSerial = imageCameraSerial;
     regionImageSize = image.size();
     scheduleSave();
@@ -546,7 +549,7 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
     dialog.setWindowTitle((replay?QString("回放 · "):QString("设备调试 · "))+role+"选区");
     dialog.resize(820,670);
     QVBoxLayout layout(&dialog);
-    auto *help=new QLabel("只需确认"+role+"。可切换候选或直接拖框，保留折点上下两段条纹。运行时选区自动跟随。");
+    auto *help=new QLabel("本次只选"+role+"。每框只放一条光纹，折点上下留足长度。可手动拖框试识别，或点「自动找线」切换候选。");
     help->setWordWrap(true);
     layout.addWidget(help);
     auto *tools=new QHBoxLayout;
@@ -569,32 +572,71 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
     auto *summary=new QLabel;
     summary->setObjectName("laserSummary");
     summary->setWordWrap(true);
+    summary->setMinimumHeight(summary->fontMetrics().lineSpacing()*2+10);
     layout.addWidget(summary);
     QRect box=fitRegion(fit);
     if(!image.rect().contains(box))box={};
     std::vector<weld::LaserCandidate> choices;
     int index=0;
+    const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+    const cv::Mat input(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
+    const auto scan=[&]{
+        choices.clear();
+        try {choices=weld::laserCandidates(input,peak.value());}
+        catch(const std::exception &){return false;}
+        index=0;
+        return true;
+    };
+    const auto settings=[&]{
+        return weld::FitOptions{box.top(),box.bottom()+1,0,peak.value(),box.left(),box.right()+1};
+    };
     auto draw=[&](const QString &note){
         std::array<QRect,2> boxes{};
         boxes[line]=box;
         editor->showRegions(boxes);
         editor->showImage(image);
         next->setEnabled(choices.size()>1);
-        summary->setText(note);
+        const auto feedback=[&](const QString& text,bool success=false){
+            summary->setStyleSheet(success?"color:#11584c;background:#e2f4ee;padding:5px":"color:#843f0f;background:#fff0e1;padding:5px");
+            summary->setText(note+"　"+text);
+        };
+        if(box.isEmpty()){feedback("未选择光条。");return;}
+        int inside=0;
+        const weld::LaserCandidate *hint=nullptr;
+        for(const auto& c:choices)if(box.contains(qRound(c.joint.u),qRound(c.joint.v))){
+            ++inside;hint=&c;
+        }
+        if(inside>1){
+            feedback("框内有多个候选，请点「自动找线」后逐条选择。两路要分别保存。");
+            return;
+        }
+        try {
+            // Use the same first-frame search as acquisition, with no retained tracking history.
+            auto frame=weld::LaserTracker{}.push(input,settings(),false,0,line==0);
+            const auto &joint=frame.primary.fit;
+            if(joint.point){
+                const auto p=*joint.point;
+                editor->showImage(image,{p.u,p.v},true);
+                editor->showFit(joint);
+                feedback(QString("单帧折点 (%1, %2) px · 转角 %3°　请确认对应%4。")
+                         .arg(p.u,0,'f',1).arg(p.v,0,'f',1).arg(joint.angleDeg,0,'f',1).arg(role),true);
+                return;
+            }
+            QString why=fitLabel(QString::fromLatin1(joint.reason));
+            if(hint)why="框内未检出，建议点「自动找线」扩大到上下两段。";
+            else if(!choices.empty())why="框内未检出，框外有候选，请点「自动找线」。";
+            else why+="。请检查条纹是否过宽、反光或断开，或把折点上下两段都框入。";
+            feedback(why+"　"+stripeQuality(gray,box,peak.value()));
+        } catch(const std::exception&){feedback("本帧分析失败，请重新选区或换一帧。");}
     };
     auto select=[&]{
         const auto &c=choices[index];
         box=fitRegion(c.box);
-        draw(QString("候选 %1 / %2　请确认框内是%3。").arg(index+1).arg(choices.size()).arg(role));
-        editor->showImage(image,{c.joint.u,c.joint.v},true);
+        draw(QString("候选 %1 / %2").arg(index+1).arg(choices.size()));
     };
     auto locate=[&]{
-        const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
-        const cv::Mat input(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
-        choices.clear();
-        try {choices=weld::laserCandidates(input,peak.value());}
-        catch(const std::exception &){draw("图像分析失败，请手动拖框。");return;}
-        if(choices.empty()){draw("未找到可确认的折点，保留原选区。可手动拖框或换一帧。");return;}
+        if(!scan()){draw("全图分析失败，请手动拖框。");return;}
+        if(choices.empty()){draw("未找到自动候选。可手动拖框或换一帧。");return;}
         index=line?int(choices.size())-1:0;
         if(!box.isEmpty()){
             const auto dist=[&](const auto &c){return std::hypot(c.joint.u-box.center().x(),c.joint.v-box.center().y());};
@@ -603,9 +645,12 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
         select();
     };
     editor->onRegionSelected([&](const QRect &r){
-        if(r.width()<=24 || r.height()<150){summary->setText("选区过小，请把折点上下两段框进去。");return;}
+        if(r.width()<=24 || r.height()<150){
+            draw("新框过小，未采用。请把上下两段框进去。"+QString(box.isEmpty()?"":"下方为原框结果。"));
+            return;
+        }
         box=r;
-        draw("已调整"+role+"选区。");
+        draw("手动选区");
     });
     QObject::connect(find,&QPushButton::clicked,&dialog,locate);
     QObject::connect(next,&QPushButton::clicked,&dialog,[&]{
@@ -613,7 +658,12 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
         index=(index+1)%int(choices.size());
         select();
     });
-    if(box.isEmpty())locate();else draw("已载入"+role+"原选区，可重新找线或手动调整。");
+    peak.setKeyboardTracking(false);
+    QObject::connect(&peak,&QDoubleSpinBox::valueChanged,&dialog,[&]{
+        if(box.isEmpty())locate();
+        else {scan();draw("已更新最低峰值");}
+    });
+    if(box.isEmpty())locate();else {scan();draw("已载入"+role+"原选区");}
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
     buttons.button(QDialogButtonBox::Ok)->setText(replay?"确认并分析":"保存并复用");
     buttons.button(QDialogButtonBox::Cancel)->setText("取消");
@@ -624,7 +674,7 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
     });
     QObject::connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted)return false;
-    fit={box.top(),box.bottom()+1,0,peak.value(),box.left(),box.right()+1};
+    fit=settings();
     return true;
 }
 
