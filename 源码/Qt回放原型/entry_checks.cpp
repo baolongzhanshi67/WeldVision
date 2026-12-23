@@ -1,5 +1,6 @@
 #include "replay_data.h"
 #include "plane_fit.h"
+#include "intrinsic_fit.h"
 #include "hand_eye.h"
 #include "base_sync.h"
 #include "seam_end.h"
@@ -348,6 +349,31 @@ static void testHandEye()
     QTextStream(stdout)<<"Eye in hand: transform, fixed point, holdout, bad matrix, motion, controller/tool, coverage checks OK"<<Qt::endl;
 }
 
+static void testIntrinsics()
+{
+    const cv::Matx33d k(1200,0,640,0,1200,480,0,0,1);
+    std::vector<cv::Point3f> grid;
+    for(int y=0;y<8;++y)for(int x=0;x<11;++x)
+        grid.emplace_back(5.f*x-25,5.f*y-17.5f,0);
+    std::vector<intrinsics::Corners> views(16);
+    for(int i=0;i<16;++i){
+        cv::projectPoints(grid,cv::Vec3d(.17*(i%5-2),.14*((i*3)%7-3),.1*(i%3-1)),
+                          cv::Vec3d(60*(i%4-1.5),43*(i/4-1.5),310+25*(i%4)),
+                          k,cv::Vec<double,5>(-.1,.04,.001,-.002,0),views[i]);
+    }
+    auto fit=[&]{return intrinsics::solve(views,{11,8},5.,{1280,960},"test");};
+    const auto r=fit();
+    require(r.rms<.001 && r.errors.size()==views.size() && cv::norm(r.camera.intrinsic-k)<1.,
+            "intrinsic recovery on 5 mm board");
+    require(!r.camera.eye && !r.camera.plane && r.camera.distortion.size()==5,"fresh intrinsics");
+    auto rejected=[&]{try{fit();}catch(const std::runtime_error&){return true;}return false;};
+    views.push_back(views.front());
+    std::reverse(views.back().begin(),views.back().end());
+    require(rejected(),"duplicate board pose");
+    views.resize(9);
+    require(rejected(),"insufficient board poses");
+}
+
 static void testPlane()
 {
     // A known board and one projected stripe from the plane X + 0.1 Z = 45 mm.
@@ -544,6 +570,7 @@ int main(int argc, char **argv)
     using namespace weld;
     testTiltedStripe();
     log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
+    testIntrinsics();
     testPlane();
     try{testVertical();}catch(const std::exception &e){
         log << "Vertical test failed " << e.what() << Qt::endl;return 1;

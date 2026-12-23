@@ -180,7 +180,7 @@ public:
             }
         });
         idle->start(300);
-        note("先确认方格实际边长。使用配套小棋盘时为 8 mm，原大棋盘为 20 mm。");
+        note("当前板每格 5 mm，换板请核对格长。组间移动棋盘，保持对焦环锁紧。");
         sync();
     }
     ~DualDialog()override{

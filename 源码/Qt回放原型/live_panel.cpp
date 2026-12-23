@@ -6,6 +6,8 @@
 #include "replay_data.h"
 #include "plane_fit.h"
 #include "dual_dialog.h"
+#include "board_fields.h"
+#include "intrinsic_dialog.h"
 #include "eye_dialog.h"
 #include "tracking_report.h"
 
@@ -630,7 +632,7 @@ void LivePanel::setupCalibration()
     auto *layout = new QVBoxLayout(calibrationPage);
     layout->setContentsMargins(22,18,22,18);
     layout->setSpacing(18);
-    auto *description = new QLabel("先导入内参，再进入双激光自动标定。每组拍三张，程序分别求解起点线和跟踪线，并保存到采集目录。");
+    auto *description = new QLabel("首次使用或重新对焦后，先做相机内参标定。已有匹配的标定文件可直接导入。");
     description->setWordWrap(true);
     layout->addWidget(description);
     auto *summary = &calibrationState;
@@ -638,6 +640,9 @@ void LivePanel::setupCalibration()
     summary->setWordWrap(true);
     layout->addWidget(summary);
     auto *actions = new QHBoxLayout;
+    auto *files = new QHBoxLayout;
+    auto *intrinsics = new QPushButton("相机内参标定");
+    intrinsics->setObjectName("intrinsicWizard");
     auto *load = new QPushButton("导入标定文件");
     auto *save = new QPushButton("导出标定 JSON");
     auto *clear = new QPushButton("清除标定");
@@ -645,19 +650,22 @@ void LivePanel::setupCalibration()
     auto *dual = new QPushButton("双激光自动标定");
     dual->setObjectName("dualWizard");
     dual->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
-    actions->addWidget(load);
+    intrinsics->setStyleSheet(dual->styleSheet());
+    actions->addWidget(intrinsics);
     actions->addWidget(dual);
     auto *hand=new QPushButton("机械臂手眼标定");
     hand->setObjectName("eyeWizard");
     hand->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
     actions->addWidget(hand);
-    actions->addWidget(solve);
-    actions->addWidget(save);
-    actions->addWidget(clear);
+    files->addWidget(load);
+    files->addWidget(save);
+    files->addWidget(solve);
+    files->addWidget(clear);
     layout->addLayout(actions);
+    layout->addLayout(files);
     refreshCalibration = [this,summary,save,clear] {
         const auto description = QString("相机内参 %1　·　起点光平面 %2　·　跟踪光平面 %3")
-            .arg(calibration ? calibration->serial : QString("待导入"),
+            .arg(calibration ? calibration->serial : QString("待标定或导入"),
                  laserPlanes[0] ? "已导入" : "待导入", laserPlanes[1] ? "已导入" : "待导入");
         QStringList details;
         if (calibration) {
@@ -682,6 +690,28 @@ void LivePanel::setupCalibration()
     };
     const auto updateSummary = [this]{refreshCalibration(); scheduleSave();};
     refreshCalibration();
+
+    connect(intrinsics,&QPushButton::clicked,this,[this,updateSummary] {
+        ExperimentSettings cfg;
+        cfg.serial=camera.currentData().toString();
+        cfg.fps=fps.value(); cfg.manualExposure=manualExposure.isChecked();
+        cfg.exposureUs=exposure.value(); cfg.gainDb=gain.value();
+        cfg.outputRoot=outputFolder.text();
+        QJsonObject previous;
+        if(calibration){
+            previous=calibrationOutputFields(*calibration);
+            for(int j=0;j<2;++j) if(laserPlanes[j]){
+                const auto &p=*laserPlanes[j];
+                previous[j?"tracking_laser_plane":"start_laser_plane"]=QJsonArray{p[0],p[1],p[2],p[3]};
+            }
+        }
+        if(auto result=calibrateIntrinsics(this,cfg,previous,log)){
+            calibration=*result;
+            laserPlanes={};
+            updateSummary();
+            updateReadiness();
+        }
+    });
 
     connect(load, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
         const auto path = QFileDialog::getOpenFileName(calibrationPage, "打开相机标定文件", {}, "相机标定 (*.yml *.yaml *.json)");
@@ -732,7 +762,7 @@ void LivePanel::setupCalibration()
         if(runHandEye(this,robotPanel,*calibration,laserPlanes,cfg,log))updateSummary();
     });
     connect(dual,&QPushButton::clicked,this,[this,updateSummary] {
-        if(!calibration){QMessageBox::information(this,"双激光自动标定","请先导入相机内参。");return;}
+        if(!calibration){QMessageBox::information(this,"双激光自动标定","请先标定或导入相机内参。");return;}
         ExperimentSettings cfg;
         cfg.serial=camera.currentData().toString();
         cfg.fps=fps.value();cfg.manualExposure=manualExposure.isChecked();
@@ -751,7 +781,7 @@ void LivePanel::setupCalibration()
         for(auto *x : {&nx,&ny}) x->setRange(3,40);
         nx.setValue(11); ny.setValue(8);
         QDoubleSpinBox pitch;
-        pitch.setRange(.01,500);pitch.setValue(20);
+        pitch.setDecimals(3);pitch.setRange(.01,500);pitch.setValue(defaultSquareMm);
         form.addRow("目标", &line);
         form.addRow("内角点列数",&nx);
         form.addRow("内角点行数",&ny);
