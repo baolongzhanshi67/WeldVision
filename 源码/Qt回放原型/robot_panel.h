@@ -34,6 +34,9 @@ private:
     QPointer<QLabel> header;
     QLineEdit address;
     QSpinBox port,tool,period;
+    QComboBox display;
+    QSpinBox userIndex;
+    QLabel displayNote;
     QPushButton connectButton,disconnectButton,checkButton;
     QLabel info,mode,flags,raw,received,timing,count,fileInfo,toolLabel;
     std::array<QLabel,6> values;

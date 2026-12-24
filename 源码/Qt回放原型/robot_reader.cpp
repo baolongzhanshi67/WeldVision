@@ -84,6 +84,8 @@ struct Session {
     int (*close)(int)=nullptr;
     int (*status)(unsigned &,int)=nullptr;
     int (*pose)(Rpy*,float*,int,int,int,int)=nullptr;
+    int (*currentPose)(Rpy*,float*,int)=nullptr;
+    int (*userCoord)(unsigned char,Rpy*,int)=nullptr;
     int (*noap)(float*,float*,float*,float*,float*,int&,int,int,int,int)=nullptr;
     bool initialized=false;
     int id=0;
@@ -102,6 +104,8 @@ struct Session {
            !bind(status,"ReadStatus") || !bind(pose,"ReadPOSE_RPY2"))
             return "新松接口版本不匹配。"+library.errorString();
         bind(noap,"ReadPOSE2"); // Optional for static hand-eye sessions only.
+        bind(currentPose,"ReadPOSE_RPY");
+        bind(userCoord,"ReadUserCoord_RPY");
         return {};
     }
     QString finish(){
@@ -160,8 +164,18 @@ int runReader()
         reply({{"kind","ready"}});
         char command[32];
         while(std::fgets(command,sizeof command,stdin)){
-            const bool matrix=QByteArray(command).trimmed()=="matrix";
-            if(!matrix&&QByteArray(command).trimmed()!="read")break;
+            const auto fields=QByteArray(command).trimmed().split(' ');
+            const bool matrix=fields.first()=="matrix";
+            if(!matrix&&fields.first()!="read")break;
+            const auto display=fields.size()>1?fields.at(1):QByteArray("base");
+            const bool userFrame=display=="frame";
+            const bool userTcp=display=="user";
+            int userIndex=-1;
+            if(userFrame||userTcp){
+                bool ok=false;
+                if(fields.size()==3)userIndex=fields.at(2).toInt(&ok);
+                if(!ok||userIndex<0||userIndex>128)return fail("用户坐标系号应为 0 至 128。");
+            }else if(fields.size()>2||(display!="base"&&display!="current"))return fail("未知的显示选项。");
             QElapsedTimer clock;
             clock.start();
             unsigned status=0;
@@ -204,6 +218,34 @@ int runReader()
                     rows.append(QJsonArray{0,0,0,1});
                     result["base_from_tool"]=rows;
                 }
+            }
+            // Display-only queries. Keep base TCP, matrix and their timestamps paired.
+            if(display!="base"){
+                Rpy view{};
+                view.px=view.py=view.pz=view.rx=view.ry=view.rz=std::numeric_limits<float>::quiet_NaN();
+                float external[6]{};
+                const QString api=userFrame?"ReadUserCoord_RPY":userTcp?"ReadPOSE_RPY2":"ReadPOSE_RPY";
+                int code=-15;
+                if(userFrame){
+                    // SX322009 §4.3.51 returns the frame definition, not a TCP sample.
+                    if(sdk.userCoord)code=sdk.userCoord(static_cast<unsigned char>(userIndex),&view,sdk.id);
+                }else if(userTcp){
+                    // §4.3.16: coordinate 2 uses the controller's current tool.
+                    code=sdk.pose(&view,external,2,tool,userIndex,sdk.id);
+                }else if(sdk.currentPose){
+                    code=sdk.currentPose(&view,external,sdk.id);
+                }
+                result["display"]=QString::fromLatin1(display);
+                if(userIndex>=0)result["userIndex"]=userIndex;
+                result["displayTime"]=utc();
+                QJsonArray params;
+                for(float v:{view.px,view.py,view.pz,view.rx,view.ry,view.rz})
+                    if(std::isfinite(v))params.append(double(v));
+                if(code)result["displayError"]=QString("%1 返回 %2，%3").arg(api).arg(code)
+                    .arg(code==-3&&userIndex>=0?QString("请核对用户坐标系号"):sdkProblem(code));
+                else if(params.size()!=6)result["displayError"]=api+" 返回无效数据";
+                else result["displayValues"]=params;
+                result["totalUs"]=clock.nsecsElapsed()/1000;
             }
             reply(result);
         }

@@ -67,7 +67,7 @@ RobotPanel::RobotPanel(RunLog *logger,QLabel *indicator):log(logger),header(indi
     };
     field(0,"控制器 IP", &address);
     field(1,"UDP 端口",&port);
-    field(2,"查询工具号",&tool);
+    field(2,"基座系工具号",&tool);
     field(3,"读取间隔（ms）",&period);
     settings->setColumnStretch(0,3);
     for(int i=1;i<4;++i)settings->setColumnStretch(i,1);
@@ -94,9 +94,25 @@ RobotPanel::RobotPanel(RunLog *logger,QLabel *indicator):log(logger),header(indi
     }
     auto *pose=new QGridLayout(position);
     pose->setContentsMargins(16,14,16,14);
-    pose->addWidget(heading("工具末端位姿"),0,0,1,2);
-    toolLabel.setAlignment(Qt::AlignRight|Qt::AlignVCenter);
-    pose->addWidget(&toolLabel,0,2);
+    display.setObjectName("robotDisplay");
+    display.addItem("工具末端 · 世界系待核对","current");
+    display.addItem("工具末端 · 基座系","base");
+    display.addItem("工具末端 · 用户系","user");
+    display.addItem("用户坐标系参数","frame");
+    userIndex.setObjectName("robotUserIndex");
+    userIndex.setRange(0,128);
+    userIndex.setValue(1);
+    userIndex.setMinimumWidth(105);
+    userIndex.setToolTip("按现场用户坐标系号查询，不切换控制器坐标系");
+    auto *selector=new QHBoxLayout;
+    selector->addWidget(&display);
+    selector->addStretch();
+    selector->addWidget(&toolLabel);
+    selector->addWidget(&userIndex);
+    pose->addLayout(selector,0,0,1,3);
+    displayNote.setObjectName("robotDisplayNote");
+    displayNote.setWordWrap(true);
+    pose->addWidget(&displayNote,5,0,1,3);
     const QStringList names{"X   mm","Y   mm","Z   mm","Rx   °","Ry   °","Rz   °"};
     for(int i=0;i<6;++i){
         const int row=1+(i/3)*2,col=i%3;
@@ -136,15 +152,27 @@ RobotPanel::RobotPanel(RunLog *logger,QLabel *indicator):log(logger),header(indi
     fileInfo.setTextInteractionFlags(Qt::TextSelectableByMouse);
     fileInfo.setText("连接后自动按会话保存 CSV，时间取自本机。");
     page->addWidget(&fileInfo);
-    auto *hint=new QLabel("核对端口与工具号后再连接。仅查询基座坐标系下的位姿与状态，基座输出请到实时定位页选择时间匹配方式。仅查询，不发送运动指令。");
+    auto *hint=new QLabel("下拉框切换只读显示。手眼标定和定位仍使用基座系工具位姿。CSV 主列记录基座位姿，附加列记录所选显示值。");
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#526e81;");
     page->addWidget(hint);
     clearReadings();
     count.setText("有效记录  0");
-    auto updateTool=[this]{toolLabel.setText(QString("基座系 · 工具 %1").arg(tool.value()));};
-    updateTool();
-    connect(&tool,&QSpinBox::valueChanged,this,updateTool);
+    const auto updateView=[this]{
+        const auto source=display.currentData().toString();
+        const bool indexed=source=="frame"||source=="user";
+        userIndex.setVisible(indexed);
+        toolLabel.setText(indexed?"用户系号":source=="base"?QString("工具 %1").arg(tool.value()):QString("当前工具"));
+        for(auto &v:values)v.setText("—");
+        displayNote.setText(source=="frame"?"ReadUserCoord_RPY · 坐标系定义，不表示焊枪位置":
+                            source=="user"?"ReadPOSE_RPY2 · 示教器当前工具在指定用户系下的位姿":
+                            source=="base"?"ReadPOSE_RPY2 · 使用上方基座系工具号":
+                            "ReadPOSE_RPY · 请与示教器「世界位置 Rpy」核对");
+    };
+    updateView();
+    connect(&tool,&QSpinBox::valueChanged,this,updateView);
+    connect(&display,&QComboBox::currentIndexChanged,this,updateView);
+    connect(&userIndex,&QSpinBox::valueChanged,this,updateView);
     const auto missing=robot::missingRuntime();
     showState("未连接",missing.isEmpty()?"可先检查本机 SDK。端口 9999 为示例值，请按现场设置填写。":"程序目录缺少 "+missing,!missing.isEmpty());
 
@@ -234,7 +262,7 @@ void RobotPanel::begin(bool check)
     fileInfo.setToolTip({});
     for(QWidget *w:std::array<QWidget*,6>{&address,&port,&tool,&period,&connectButton,&checkButton})w->setEnabled(false);
     disconnectButton.setEnabled(!check);
-    endpoint=QString("%1:%2 · 工具 %3 · 间隔 %4 ms").arg(ip).arg(port.value()).arg(tool.value()).arg(period.value());
+    endpoint=QString("%1:%2 · 基座系工具 %3 · 间隔 %4 ms").arg(ip).arg(port.value()).arg(tool.value()).arg(period.value());
     const auto msg=check?QString("正在检查本机 SDK，未连接控制器。"):"正在连接 "+endpoint;
     log->add("机器人通信",msg);
     showState(check?"检查中":"连接中",msg);
@@ -252,7 +280,11 @@ void RobotPanel::request()
     waiting=true;
     watchdog.start(6000);
     stale.start(1500);
-    const QByteArray command=wantMatrix?"matrix\n":"read\n";
+    QByteArray command=wantMatrix?"matrix":"read";
+    const auto source=display.currentData().toByteArray();
+    if(source!="base")command+=' '+source;
+    if(source=="frame"||source=="user")command+=' '+QByteArray::number(userIndex.value());
+    command+='\n';
     if(reader.write(command)!=command.size())fail("无法向只读进程提交查询。");
 }
 
@@ -302,12 +334,24 @@ void RobotPanel::receive(const QJsonObject &r)
     ++samples;
     if(wantMatrix&&r.contains("matrixEnd")){
         matrixSample=r;
+        for(auto key:{"display","displayValues","displayError","displayTime","userIndex"})matrixSample.remove(key);
         matrixSample["tool"]=tool.value();
         matrixSample["controller"]=controller();
         matrixSample["seq"]=samples;
         if(onMatrix)onMatrix(matrixSample);
     }
-    for(int i=0;i<6;++i)values[i].setText(QString::number(p[i].toDouble(),'f',3));
+    // A response can belong to the selection from before the operator switched views.
+    const auto source=r["display"].toString("base");
+    const bool matching=source==display.currentData().toString() &&
+        (!(source=="user"||source=="frame")||r["userIndex"].toInt(-1)==userIndex.value());
+    QString warning;
+    if(matching){
+        const auto data=source=="base"?p:r["displayValues"].toArray();
+        warning=r["displayError"].toString();
+        if(warning.isEmpty()&&data.size()!=6)warning="所选显示数据不完整";
+        for(int i=0;i<6;++i)
+            values[i].setText(warning.isEmpty()?QString::number(data[i].toDouble(),'f',3):QString("—"));
+    }
     mode.setText(modeName(bits));
     flags.setText(QString("%1　%2　%3\n%4　%5")
         .arg(bits&1?"已上电":"未上电",bits&2?"暂停":"未暂停",bits&4?"急停触发":"急停未置位",
@@ -317,11 +361,13 @@ void RobotPanel::receive(const QJsonObject &r)
         log->add("机器人通信",QString("状态 %1  %2").arg(bits).arg(robot::statusText(bits)),bits&4?Severity::Warning:Severity::Info);
         previous=bits;
     }
-    const auto t=QDateTime::fromString(r["poseTime"].toString(),Qt::ISODateWithMs).toLocalTime();
+    const auto t=QDateTime::fromString(r["displayTime"].toString(r["poseTime"].toString()),Qt::ISODateWithMs).toLocalTime();
     received.setText("主机接收  "+t.toString("HH:mm:ss.zzz"));
     timing.setText(QString("本轮耗时  %1 ms").arg(r["totalUs"].toDouble()/1000,0,'f',1));
     count.setText(QString("有效读取  %1").arg(samples));
-    showState("已连接",bits&4?"控制器报告急停，当前仅监测。":"只读连接正常   ·   "+endpoint,bits&4);
+    QString message=bits&4?"控制器报告急停，当前仅监测。":"只读连接正常   ·   "+endpoint;
+    if(!warning.isEmpty())message=(bits&4?QString("控制器报告急停。"):QString())+"所选显示不可用，"+warning;
+    showState("已连接",message,(bits&4)||!warning.isEmpty());
     if(csv.isOpen())writeRecord(r);
 }
 
@@ -383,7 +429,7 @@ void RobotPanel::openRecord()
     const auto filename=QDateTime::currentDateTime().toString("'pose_'yyyyMMdd_HHmmss_zzz_")+
         QUuid::createUuid().toString(QUuid::WithoutBraces).left(8)+".csv";
     csv.setFileName(folder+'/'+filename);
-    const QByteArray head="seq,controller_ip,udp_port,tool,frame,interval_ms,host_request_utc,host_status_utc,host_pose_request_utc,host_pose_utc,status_us,total_us,status_bits,power,paused,estop,job_running,moving,teach,play,remote,x_mm,y_mm,z_mm,rx_deg,ry_deg,rz_deg,mword\n";
+    const QByteArray head="seq,controller_ip,udp_port,tool,frame,interval_ms,host_request_utc,host_status_utc,host_pose_request_utc,host_pose_utc,status_us,total_us,status_bits,power,paused,estop,job_running,moving,teach,play,remote,x_mm,y_mm,z_mm,rx_deg,ry_deg,rz_deg,mword,display_source,user_index,display_time_utc,display_x_mm,display_y_mm,display_z_mm,display_rx_deg,display_ry_deg,display_rz_deg\n";
     if(!QDir().mkpath(folder)||!csv.open(QIODevice::WriteOnly|QIODevice::NewOnly)||csv.write(head)!=head.size()||!csv.flush()){
         recordError();
         return;
@@ -402,6 +448,11 @@ void RobotPanel::writeRecord(const QJsonObject &r)
     for(int i=0;i<8;++i)fields<<QString::number((r["bits"].toInteger()>>i)&1);
     for(const auto &value:r["pose"].toArray())fields<<QString::number(value.toDouble(),'g',9);
     fields<<QString::number(r["mword"].toInt());
+    const auto source=r["display"].toString("base");
+    fields<<source<<(r.contains("userIndex")?QString::number(r["userIndex"].toInt()):QString())
+          <<r["displayTime"].toString(r["poseTime"].toString());
+    const auto shown=source=="base"?r["pose"].toArray():r["displayValues"].toArray();
+    for(int i=0;i<6;++i)fields<<(shown.size()==6?QString::number(shown[i].toDouble(),'g',9):QString());
     const auto bytes=(fields.join(',')+'\n').toUtf8();
     if(csv.write(bytes)!=bytes.size() || !csv.flush())recordError();
 }
