@@ -1,4 +1,5 @@
 #include "live_panel.h"
+#include "plan_panel.h"
 #include "robot_panel.h"
 #include "transfer_panel.h"
 #include "cloud_panel.h"
@@ -154,6 +155,8 @@ void LivePanel::pollBase()
         QString text=alignment::explanation(o.status);
         const auto &xyz=o.point();
         if(xyz){
+            if(mode==ExperimentMode::Track)
+                planner->append({*xyz,f.index,f.deviceId,f.time.target});
             if(o.base)transfer->sendPoint(o);
             const double span=double(o.right.at-o.left.at)/alignment::ms;
             const double lag=double(o.emitted-f.time.target)/alignment::ms;

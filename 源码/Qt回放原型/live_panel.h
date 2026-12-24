@@ -17,6 +17,7 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
 
 class TransferPanel;
 class CloudPanel;
+class PlanPanel;
 class RobotPanel;
 class LivePanel : public QWidget
 {
@@ -81,6 +82,7 @@ private:
     RobotPanel *robotPanel;
     TransferPanel *transfer;
     CloudPanel *cloud;
+    PlanPanel *planner;
     QTabWidget *tabs;
     QWidget *taskInputs, *calibrationPage;
     QLabel deviceState, counts, regionState, deviceLatest;

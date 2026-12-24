@@ -844,6 +844,7 @@ static void testUprightArm()
     }
 }
 
+void checkPlanning();
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -871,6 +872,8 @@ int main(int argc, char **argv)
     testWeldingPath();
     testSeamEnd();
     log << "Welding path, user frame and end checks passed" << Qt::endl;
+    checkPlanning();
+    log << "Trajectory preview checks passed" << Qt::endl;
     testTrajectoryLink();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));

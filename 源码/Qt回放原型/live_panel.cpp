@@ -1,4 +1,5 @@
 #include "live_panel.h"
+#include "plan_panel.h"
 #include "robot_panel.h"
 #include "transfer_panel.h"
 #include "cloud_panel.h"
@@ -167,6 +168,13 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     tabs->addTab(transfer,"轨迹发送");
     cloud=new CloudPanel([this]{start(ExperimentMode::Cloud);},[this]{return experimentRoot();});
     tabs->addTab(cloud,"立焊点云");
+    planner=new PlanPanel([this]{
+        if(usingPath)return paths.at(seamChoice.currentIndex()-1).toObject();
+        QJsonArray a,b;
+        for(int i=0;i<3;++i){a.append(rough[i].value());b.append(roughEnd[i].value());}
+        return QJsonObject{{"start_point",a},{"end_point",b},{"manual",true}};
+    });
+    tabs->addTab(planner,"轨迹规划");
     auto *stack = new QSplitter(Qt::Vertical);
     stack->setChildrenCollapsible(false);
     stack->addWidget(tabs);
@@ -334,7 +342,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     activity->setLayout(footer);
     root->insertWidget(1,activity);
     connect(tabs,&QTabWidget::currentChanged,this,[this,activity](int index){
-        activity->setVisible(index != 3 || stop.isEnabled());
+        activity->setVisible((index != 3 && index != 7) || stop.isEnabled());
     });
     setupCalibration();
 
@@ -364,7 +372,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
         QWidget {font: 14px "Microsoft YaHei UI"; color:#1b3749;}
         LivePanel, QTabWidget::pane {background:#f3f7fa;}
         QTabWidget::pane {border:1px solid #ccd9e1;}
-        QTabBar::tab {padding:8px 26px; background:#dde8ef; border-right:2px solid #f3f7fa;}
+        QTabBar::tab {padding:8px 19px; background:#dde8ef; border-right:2px solid #f3f7fa;}
         QTabBar::tab:selected {background:#173e55; color:white;}
         QLabel#brand {font-size:21px;font-weight:bold;color:#143f56;}
         QLabel#section {font-size:16px;font-weight:bold;}
@@ -426,6 +434,7 @@ void LivePanel::finishExperiment()
 {
         auto result = worker.result();
         endBase(result);
+        if(mode==ExperimentMode::Track)planner->finish();
         if (!result.folder.isEmpty())
             lastFolder = result.folder;
         if (mode == ExperimentMode::Preview || mode == ExperimentMode::Capture)
@@ -1046,6 +1055,9 @@ void LivePanel::start(ExperimentMode requested)
         return;
     }
     if(analyze&&!beginBase(settings))return;
+    if(requested==ExperimentMode::Track)
+        planner->begin(baseSession?settings.outputUser:-2,settings.importedSeam["seam_id"].toInt(),
+                      baseSession?robotPanel->toolNumber():-1);
     stopRequested = false;
     markEndRequested = false;
     shownDirections = {};
