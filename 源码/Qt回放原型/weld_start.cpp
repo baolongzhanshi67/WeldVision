@@ -168,12 +168,12 @@ double meanAt(const unsigned char *row, int x)
 // Demand a continuous single ridge through the joint. A fork can otherwise
 // look like a perfectly fitted pair when the brightest pixel picks one arm.
 bool clearTiltedJoint(const cv::Mat &image, const FitOptions &box,
-                      const Line &upper, const Line &lower, double v)
+                      const Line &upper, const Line &lower, double v, int glare=0)
 {
     int near[2]{}, supported[2]{}, competing[2]{};
     for (int side : {0,1}) {
         const Line &line = side ? lower : upper;
-        for (int d=1; d<=64; ++d) {
+        for (int d=1; d<=64+glare; ++d) {
             const int y=cvRound(v)+(side ? d : -d);
             if (y<box.firstRow || y>=box.endRow) continue;
             const int x=cvRound(line.slope*y+line.intercept);
@@ -189,12 +189,115 @@ bool clearTiltedJoint(const cv::Mat &image, const FitOptions &box,
                 width=row[i]>=cut ? width+1 : 0;
                 if (width==3) ++runs;
             }
-            if (runs>1) ++competing[side];
+            if (d>glare && runs>1) ++competing[side];
         }
-        if (near[side]<12 || supported[side]<55 || competing[side]>=12) return false;
+        if (near[side]<12 || supported[side]<55+glare || competing[side]>=12) return false;
     }
     return true;
 }
+
+// Veto an upper edge only when a continuous ridge visibly departs from
+// the fitted lower ray. Look beyond the ROI for this veto, never to report
+// a point outside it. A dark end alone is not evidence of another turn.
+bool secondTurn(const cv::Mat &gray, PixelPoint p, double slope, double minPeak)
+{
+    const int length=std::clamp(gray.rows/3,200,800);
+    int off=0,on=0;
+    for(int d=32;d<=length;d+=3){
+        const int y=cvRound(p.v)+d,x=cvRound(p.u+d*slope);
+        const int radius=6+d/60;
+        if(y>=gray.rows || x<radius || x+radius>=gray.cols)break;
+        const auto row=gray.ptr<uchar>(y);
+        if(*std::max_element(row+x-radius,row+x+radius+1)>=minPeak){
+            ++on;off=0;
+        }else if(on>=15){
+            const int side=radius+32;
+            if(*std::max_element(row+std::max(0,x-side),row+std::min(gray.cols,x+side+1))>=minPeak){
+                if(++off>=9)return true;
+            }else break;
+        }
+    }
+    return false;
+}
+
+// A stripe may bend at the top edge of a plate and then again at the
+// fillet. Estimate each arm locally, excluding the glare at the vertex.
+// Keep the old global/boxed thresholds for weak, broken and vertical stripes.
+JointFit inclinedCorner(const cv::Mat &gray, const cv::Mat &image, const FitOptions &box,
+                        const std::vector<PixelPoint> &points)
+{
+    JointFit best;
+    if(!box.endColumn || points.size()<130)return best;
+    auto at=[&](double y){
+        return std::lower_bound(points.begin(),points.end(),y,
+               [](const PixelPoint &p,double row){return p.v<row;});
+    };
+    double bestScore=-1.;
+    // Longer windows help on the original sensor image. Shorter windows keep
+    // the top edge out of the fit on a resized preview.
+    for(int span:{92,156,236}){
+        const int skip=span/5;
+        if(box.endRow-box.firstRow<2*span-24)break;
+        for(int y=box.firstRow+span-12;y<box.endRow-span+12;y+=6){
+            const auto first=at(y-span),last=at(y+span+1);
+            const auto upEnd=at(y-skip),loBegin=at(y+skip+1);
+            const int need=(span-skip)*4/5;
+            if(upEnd-first<need || last-loBegin<need)continue;
+            // Reject straight lines cheaply before the robust fits.
+            const auto slope=[](PointIterator a,PointIterator b){
+                const auto &p=a[4],&q=b[-5];
+                return (q.u-p.u)/(q.v-p.v);
+            };
+            const auto a=slope(first,upEnd),b=slope(loBegin,last);
+            if(a*b<=0 || std::abs(a-b)<.085 || std::min(std::abs(a),std::abs(b))<.19)continue;
+            const auto top=fitLine(first,upEnd),bottom=fitLine(loBegin,last);
+            if(!top || !bottom || std::min(top->coverage,bottom->coverage)<.83)continue;
+            const auto m=top->slope,n=bottom->slope;
+            if(m*n<=0 || std::min(std::abs(m),std::abs(n))<.25 ||
+               std::max(std::abs(m),std::abs(n))>1.5 || box.lowerSlopeSign*n<0)continue;
+            const double angle=std::abs(std::atan(m)-std::atan(n))*180/CV_PI;
+            if(angle<6 || angle>24)continue;
+            const double error=std::max(top->rmse,bottom->rmse);
+            if(error>std::min(1.35,span*.009) || std::abs(m-n)*span<12*error)continue;
+            const double v=(bottom->intercept-top->intercept)/(m-n),u=m*v+top->intercept;
+            if(std::abs(v-y)>skip*.8 || u<12 || u>=image.cols-12)continue;
+            const int above=localSupport(points,*top,v-64,v-13);
+            const int below=localSupport(points,*bottom,v+13,v+64);
+            // On high-resolution frames glare can spread well past the
+            // vertex. Still require a continuous ridge through it, and
+            // check both arms for branching over 64 rows outside it.
+            const int margin=std::min(cvRound(v)-box.firstRow,box.endRow-1-cvRound(v));
+            const int glare=std::clamp(gray.rows/22,0,std::max(0,margin-64));
+            if(std::min(above,below)<25 || !clearTiltedJoint(image,box,*top,*bottom,v,glare))continue;
+            if(secondTurn(gray,{u+box.firstColumn,v},n,box.minPeak))continue;
+            // The arm on the base should continue beyond the fitting window.
+            // An upper-edge fit usually runs into a second bend below it.
+            int count=0,hits=0;
+            for(auto it=at(v+65);it!=points.end() && it->v<=v+3*span;++it){
+                if(it->v>=box.endRow)break;
+                const double x=n*it->v+bottom->intercept;
+                if(x<4 || x>=image.cols-4)break;
+                ++count;
+                if(std::abs(bottom->residual(*it))<3+.012*(it->v-v))++hits;
+            }
+            if(count>=35 && hits<.84*count)continue;
+            const double score=hits*.015+span*.004+top->coverage+bottom->coverage
+                              -top->rmse-bottom->rmse-.015*std::abs(y-v);
+            if(score<=bestScore)continue;
+            bestScore=score;
+            best.point=PixelPoint{roundPixels(u+box.firstColumn),roundPixels(v)};
+            best.reason="";
+            best.stripeRows=int(points.size());
+            best.structuralCandidates=1;
+            best.upperSlope=m;best.lowerSlope=n;
+            best.upperSupport=above;best.lowerSupport=below;
+            best.angleDeg=roundPixels(angle);
+            best.maxFitRmse=roundPixels(error);
+        }
+    }
+    return best;
+}
+
 
 JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFit result)
 {
@@ -372,7 +475,10 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
     const auto tryBoxedFit = [&](JointFit rejected) {
         if (options.endColumn == 0)
             return rejected;
-        return detectBoxedJoint(stripeImage.rowRange(options.firstRow, options.endRow), options, rejected);
+        auto fit=detectBoxedJoint(stripeImage.rowRange(options.firstRow,options.endRow),options,rejected);
+        if(fit.point && fit.upperSlope*fit.lowerSlope>0 && fit.angleDeg<=24 &&
+           secondTurn(gray,*fit.point,fit.lowerSlope,options.minPeak))return rejected;
+        return fit;
     };
     if (points.size() < 110)
         return tryBoxedFit(result);
@@ -440,6 +546,13 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             result.upperSlope = upper->slope;
             result.lowerSlope = lower->slope;
         }
+    }
+    if(result.point && options.endColumn && result.upperSlope*result.lowerSlope>0 &&
+       result.angleDeg<=24 && secondTurn(gray,*result.point,result.lowerSlope,options.minPeak))
+        result.point.reset();
+    if (!result.point && options.endColumn) {
+        auto local=inclinedCorner(gray,stripeImage,options,points);
+        if(local.point)result=std::move(local);
     }
     if (result.point) {
         // The brightest-per-row profile can hide a second, fainter diagonal.

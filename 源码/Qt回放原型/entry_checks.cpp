@@ -633,6 +633,42 @@ static void testMovingRegions(const cv::Mat &image,const std::vector<weld::Laser
 }
 
 void testVertical();
+// A plate-edge bend precedes a smaller fillet bend. The latter must be
+// recovered in a manual ROI and by independent automatic proposals.
+static void testDoubleBend()
+{
+    using namespace weld;
+    for(int scale:{1,2,3}){
+        cv::Mat im(660*scale,800*scale,CV_8UC1,cv::Scalar(8));
+        auto line=[&](cv::Point a,cv::Point b){
+            cv::line(im,a*scale,b*scale,cv::Scalar(230),3*scale,cv::LINE_AA);
+        };
+        line({318,4},{275,96}); line({275,96},{178,216}); line({178,216},{4,584});
+        line({413,4},{457,80}); line({457,80},{503,193}); line({503,193},{659,459});
+        const auto candidates=laserCandidates(im);
+        require(candidates.size()==2,"double bend auto count");
+        for(int i:{0,1}){
+            const int x=scale*(i?503:178),y=scale*(i?193:216);
+            const auto correct=[&](PixelPoint p){return std::hypot(p.u-x,p.v-y)<4;};
+            require(correct(candidates[i].joint),"automatic selection chose the plate edge");
+            FitOptions box{0,450*scale,0,24,(i?395:0)*scale,(i?750:380)*scale};
+            for(auto roi:{box,candidates[i].box}){
+                LaserTracker tracker;
+                for(int j=0;j<5;++j){
+                    const auto r=tracker.push(im,roi,j>0,j*.1,i==0);
+                    require(r.primary.fit.point && correct(*r.primary.fit.point) &&
+                            r.primary.stable==(j>=2),"double bend unstable or wrong branch");
+                }
+            }
+        }
+        if(scale>1){
+            const FitOptions edge{0,165*scale,0,24,158*scale,355*scale};
+            require(!detectJoint(im,edge).point,"upper edge accepted despite visible second turn");
+        }
+    }
+}
+
+
 static void testTiltedStripe()
 {
     using namespace weld;
@@ -676,6 +712,8 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     QTextStream log(stdout);
     using namespace weld;
+    testDoubleBend();
+    log << "Double bend: plate edge, two directions, three scales, manual and auto OK" << Qt::endl;
     testTiltedStripe();
     log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
     testCalibrationParts();

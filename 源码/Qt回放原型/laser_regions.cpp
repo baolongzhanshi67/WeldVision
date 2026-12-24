@@ -33,7 +33,33 @@ std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *
         // Both branches can form one long contour. Its end may be hundreds
         // of rows past the joint. Use bends only as seeds for the two fits.
         if (bends) {
+            // Specular glare can turn a single vertex into several tiny
+            // contour edges. Also seed the search along the stripe midline.
+            std::vector<cv::Point> mid;
+            std::vector<int> low(r.height,r.br().x),high(r.height,-1);
+            for(size_t k=0;k<c.size();++k){
+                auto a=c[k],b=c[(k+1)%c.size()];
+                if(a.y>b.y)std::swap(a,b);
+                for(int y=a.y;y<=b.y;++y){
+                    const int x=a.x+(y-a.y)*(b.x-a.x)/std::max(1,b.y-a.y);
+                    low[y-r.y]=std::min(low[y-r.y],x);
+                    high[y-r.y]=std::max(high[y-r.y],x);
+                }
+            }
+            for(int i=0;i<r.height;++i)
+                if(high[i]>=low[i] && high[i]-low[i]<50)
+                    mid.emplace_back((low[i]+high[i])/2,i+r.y);
             std::vector<cv::Point> poly;
+            if(mid.size()>150){
+                cv::approxPolyDP(mid,poly,6,false);
+                for(size_t k=1;k+1<poly.size();++k){
+                    const auto p=poly[k];
+                    if(p.y-r.y<72 || r.br().y-p.y<72)continue;
+                    if(std::none_of(bends->begin(),bends->end(),[p](cv::Point q){
+                        return std::abs(p.x-q.x)<48 && std::abs(p.y-q.y)<48;
+                    }))bends->push_back(p);
+                }
+            }
             cv::approxPolyDP(c,poly,10,true);
             for (size_t i=0;i<poly.size();++i) {
                 const auto p=poly[i];
@@ -96,13 +122,13 @@ std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPe
     if(gray.empty() || gray.type()!=CV_8UC1)return candidates;
     std::vector<cv::Point> bends;
     const auto stripes=brightStripes(gray,&bends);
-    const auto propose=[&](int x,int y,bool bend){
-        const int radius=bend?200:360;
-        FitOptions b{std::max(0,y-(bend?200:540)),std::min(gray.rows,y+radius),0,minimumPeak,
-                     std::max(0,x-320),std::min(gray.cols,x+320)};
+    const auto propose=[&](int x,int y,bool bend,int halfWidth=320){
+        const int radius=bend?std::clamp(gray.rows/6,200,320):360;
+        FitOptions b{std::max(0,y-(bend?radius:540)),std::min(gray.rows,y+radius),0,minimumPeak,
+                     std::max(0,x-halfWidth),std::min(gray.cols,x+halfWidth)};
         const auto fit=detectJoint(gray,b);
-        if(!fit.point || std::abs(fit.point->u-x)>(bend?48:190) ||
-           std::abs(fit.point->v-y)>(bend?48:360))return;
+        if(!fit.point || std::abs(fit.point->u-x)>(bend?radius/4:190) ||
+           std::abs(fit.point->v-y)>(bend?radius/4:360))return;
         b=centered(gray,b,*fit.point);
         b.firstRow=std::max(0,cvRound(fit.point->v)-368);
         b.endRow=std::min(gray.rows,cvRound(fit.point->v)+368);
@@ -114,7 +140,13 @@ std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPe
         })) candidates.push_back({b,*check.point});
     };
     for(const auto &s:stripes) propose(s.baseX,s.bounds.br().y,false);
-    for(const auto &p:bends) propose(p.x,p.y,true);
+    for(const auto &p:bends){
+        propose(p.x,p.y,true);
+        // A broad window can pick the other laser near the top of a small frame.
+        if(std::none_of(candidates.begin(),candidates.end(),[&](const auto &c){
+            return std::abs(c.joint.u-p.x)<48 && std::abs(c.joint.v-p.y)<48;
+        }))propose(p.x,p.y,true,180);
+    }
     std::sort(candidates.begin(),candidates.end(),[](const auto &a,const auto &b){return a.joint.u<b.joint.u;});
     return candidates;
 }
