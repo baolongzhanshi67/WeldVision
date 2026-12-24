@@ -1,4 +1,5 @@
 #include "eye_dialog.h"
+#include "calibration_parts.h"
 #include "board_fields.h"
 #include "hand_eye.h"
 #include "plane_fit.h"
@@ -78,7 +79,7 @@ Shot process(Shot shot,QImage im,CameraCalibration cam,Session s)
         ensure(!im.isNull()&&im.size()==QSize(cam.width,cam.height),"缺图或图像尺寸与内参不一致。");
         im=im.convertToFormat(QImage::Format_Grayscale8);
         cv::Mat off(im.height(),im.width(),CV_8UC1,im.bits(),im.bytesPerLine());
-        shot.board=findBoardPose(off,cam,s.corners,s.pitch);
+        shot.board=findEyeBoard(off,cam,s.corners,s.pitch);
         shot.pair.cameraFromBoard=shot.board.cameraFromBoard;
     }catch(const std::exception &e){shot.error=QString::fromUtf8(e.what());}
     return shot;
@@ -221,7 +222,7 @@ public:
         connect(&timer,&QTimer::timeout,this,[this]{poll();});
         timer.start(40);
         caption.setText("停下预览后点击记录，复核角点和位姿。");
-        note("至少 8 组，建议 12–16 组。应包含绕不同轴的转动，避免单纯平移。此页不发送运动指令。");
+        note("试算至少 3 组，建议 12–16 组。应包含绕不同轴的转动，避免单纯平移。此页不发送运动指令。");
         sync();
     }
     ~EyeDialog()override{
@@ -273,8 +274,8 @@ private:
         snap.setEnabled(streaming&&fresh&&!busy&&!stop&&phase==Idle&&shots.size()<80);
         table.setEnabled(free);
         int n=0;for(int i=0;i<table.rowCount();i++)n+=chosen(i);
-        count.setText(QString("已选 %1 / %2 组    ·    停止预览后复核并求解").arg(n).arg(shots.size()));
-        solve.setEnabled(free&&n>=eye::minimum);
+        count.setText(QString("已选 %1 / %2 组    ·    停止预览后自动筛选，至少 3 组").arg(n).arg(shots.size()));
+        solve.setEnabled(free&&n>=eye::trialMinimum);
         const auto target=session.tool?QString("%1  ·  工具 %2").arg(session.controller).arg(session.tool):QString("等待采集");
         identity.setText(QString("相机 %1   /   %2").arg(cam.serial,target));
         if(!streaming)state.setText(offline?"离线复核  ·  不读取机械臂":robot->online()?"已连接 · 开始预览后检查工具位姿":"请先在「机器人通信」连接，或打开已采集的手眼目录。");
@@ -411,7 +412,26 @@ private:
             std::vector<eye::Pair> pairs;
             std::vector<int> indices;
             for(int i=0;i<table.rowCount();i++)if(chosen(i)){pairs.push_back(shots[i].pair);indices.push_back(i);}
-            auto r=eye::solve(pairs);
+            CalibrationReview review;
+            auto r=eye::solveReviewed(pairs,review);
+            QJsonObject report;
+            const auto selected=indices;
+            auto notes=review.report(selected,report);
+            {
+                QSignalBlocker block(&table);
+                for(auto it=review.skipped.cbegin();it!=review.skipped.cend();++it){
+                    int row=selected.at(it.key());
+                    table.item(row,0)->setCheckState(Qt::Unchecked);
+                    table.item(row,4)->setText("排除");
+                    table.item(row,4)->setToolTip(it.value());
+                }
+            }
+            indices.clear();pairs.clear();
+            for(int i:review.kept){
+                int row=selected.at(i);indices.push_back(row);pairs.push_back(shots[row].pair);
+                if(shots[row].board.rms>1.)notes+=QString("\n第 %1 组棋盘误差超过 1 px。").arg(row+1);
+            }
+            sync();
             const HandEye eyeValue{r.toolFromCamera,session.tool,session.controller};
             QJsonArray validation;
             QString details;
@@ -420,6 +440,13 @@ private:
                 for(int i=0;i<int(indices.size());++i){
                     const int row=indices[i];const auto &p=pairs[i].cameraFromBoard;
                     auto q=eye::toReference(eyeValue,pairs[i].referenceFromTool,session.tool,session.controller,{p(0,3),p(1,3),p(2,3)});
+                    if(r.heldMm[i]<0){
+                        table.item(row,4)->setText("未复核");
+                        table.item(row,4)->setToolTip("剩余姿态不足以独立求解");
+                        validation.append(QJsonObject{{"id",shots[row].id},{"held_center_mm",QJsonValue::Null},
+                            {"held_angle_deg",QJsonValue::Null}});
+                        continue;
+                    }
                     table.item(row,4)->setText(num(r.heldMm[i]));
                     table.item(row,4)->setToolTip("留出方向差 "+num(r.heldDeg[i])+"°");
                     validation.append(QJsonObject{{"id",shots[row].id},{"held_center_mm",r.heldMm[i]},
@@ -431,17 +458,20 @@ private:
             auto text=session.frame()+" · "+QString("采用 %1 组    工具 %2\n留出中心 RMS %3 mm，最大 %4 mm（组 %5）\n最大方向差 %6°（组 %7）")
                 .arg(indices.size()).arg(session.tool).arg(num(r.rms),num(r.heldMm[r.worst]),shots[indices[r.worst]].id,
                     num(r.maxAngle),shots[indices[maxRot]].id);
-            if(r.heldMm[r.worst]>3.||r.maxAngle>1.){
-                note(text+"\n超过试验筛查线 3 mm 或 1°，未保存。请检查棋盘、位姿配对和角点方向。",true);
-                return;
-            }
+            if(r.rms<0)text=session.frame()+QString(" · 采用 %1 组，无法独立复核。").arg(indices.size());
+            text+=notes;
             auto p=r.toolFromCamera;
             text+="\n相机原点在工具系的 XYZ (mm)\n"+xyz({p(0,3),p(1,3),p(2,3)});
-            text+="\n\n仅表示静态一致性，不能代替实测精度。保存后请换新姿态复核。\n是否保存并替换当前手眼参数？";
-            QMessageBox box(QMessageBox::Question,"核对手眼标定",text,QMessageBox::Yes|QMessageBox::No,this);
-            box.setDetailedText(details);box.setDefaultButton(QMessageBox::No);
-            box.button(QMessageBox::Yes)->setText("保存并应用");box.button(QMessageBox::No)->setText("返回检查");
-            if(box.exec()!=QMessageBox::Yes)return;
+            text+="\n仅表示静态一致性，绝对坐标须另行复核。仅保存不会替换当前参数。";
+            QMessageBox box(notes.isEmpty()?QMessageBox::Question:QMessageBox::Warning,
+                            "核对手眼标定",text,QMessageBox::NoButton,this);
+            box.setDetailedText(details);
+            auto *apply=box.addButton("保存并应用",QMessageBox::AcceptRole);
+            auto *save=box.addButton("仅保存",QMessageBox::ActionRole);
+            auto *back=box.addButton("返回检查",QMessageBox::RejectRole);
+            box.setDefaultButton(back);box.exec();
+            const bool use=box.clickedButton()==apply;
+            if(!use&&box.clickedButton()!=save)return;
             auto full=cam;full.eye=eyeValue;
             full.intrinsicRefs.remove("hand_eye");
             auto fields=calibrationOutputFields(full);
@@ -450,14 +480,26 @@ private:
                 const auto &v=*lasers[i];
                 fields[i?"tracking_laser_plane":"start_laser_plane"]=QJsonArray{v[0],v[1],v[2],v[3]};
             }
+            auto previous=fields;
+            previous.remove("hand_eye");
+            if(cam.eye)previous["hand_eye"]=eye::encode(*cam.eye);
+            previous["intrinsic_refs"]=cam.intrinsicRefs;
+            auto updated=CalibrationParts{}.merged(fields,CalibrationParts::All,cam.serial);
+            updated.solved(CalibrationParts::Eye);
+            fields=updated.fields();
+            fields["hand_eye_review"]=report;
             fields["hand_eye_checks"]=validation;
             fields["hand_eye_reference"]=session.user<0?"base":"user";
             if(session.user>=0)fields["hand_eye_user_index"]=session.user;
-            fields["hand_eye_rms_mm"]=r.rms;
+            fields["hand_eye_rms_mm"]=r.rms<0?QJsonValue(QJsonValue::Null):QJsonValue(r.rms);
             fields["columns"]=session.corners.width;fields["rows"]=session.corners.height;fields["square_mm"]=session.pitch;
             auto file=QDir(session.path).filePath("hand_eye_"+stamp()+".json");
+            if(use)saveJson(QDir(session.path).filePath("before_"+stamp()+".json"),previous);
             saveJson(file,fields);
-            log->add("系统标定","手眼已保存并应用  "+file+" · 留出中心 RMS "+num(r.rms)+" mm");
+            auto saved=CalibrationParts{}.merged(readCameraCalibrationFile(file),CalibrationParts::Eye,cam.serial);
+            ensure(saved.has(CalibrationParts::Eye),"手眼文件回读失败。");
+            if(!use){note("已保存手眼，工作台未更改。文件 "+file);log->add("系统标定","仅保存手眼 "+file);return;}
+            log->add("系统标定","手眼已保存并应用  "+file+(r.rms<0?QString(" · 未复核"):" · 留出中心 RMS "+num(r.rms)+" mm"));
             result=eyeValue;
             accept();
         }catch(const std::exception &e){note(QString::fromUtf8(e.what()),true);}

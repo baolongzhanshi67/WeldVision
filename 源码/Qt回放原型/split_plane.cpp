@@ -81,6 +81,82 @@ void checkMotion(const cv::Mat& low,Sample& out){
     out.warnings<<"暗图角点不足，请人工确认组内未动";
 }
 
+// Estimate the board pose at the laser exposure using local checker texture.
+// Mask the bright stripe and reject inconsistent shifts rather than subtracting
+// images taken with different exposure/gain.
+void registerBoard(const cv::Mat &high,const cv::Mat &low,const CameraCalibration &cam,
+                   cv::Size grid,double pitch,Sample &s){
+    auto &board=s.board;
+    const auto &B=board.cameraFromBoard;
+    cv::Vec3d rv,t(B(0,3),B(1,3),B(2,3));
+    cv::Rodrigues(B.get_minor<3,3>(0,0),rv);
+    std::vector<cv::Point3d> model;
+    for(int y=0;y<grid.height;++y)for(int x=0;x<grid.width;++x)
+        model.emplace_back((x-.5*(grid.width-1))*pitch,(y-.5*(grid.height-1))*pitch,0);
+    std::vector<cv::Point2d> uv;
+    cv::projectPoints(model,rv,t,cam.intrinsic,cam.distortion,uv);
+    const double step=cv::norm(uv[1]-uv[0]);
+    const int radius=std::clamp(cvRound(.37*step),6,21);
+    const int margin=std::clamp(cvRound(.22*step),3,12),box=radius+margin;
+    auto smooth=[](cv::Mat patch){
+        cv::Mat v;patch.convertTo(v,CV_32F);cv::GaussianBlur(v,v,{5,5},1.1);return v;
+    };
+    std::vector<double> dx,dy;
+    std::vector<int> found;
+    auto sub=[](double a,double b,double c){
+        const double den=a-2*b+c;
+        return den< -1.e-8?(a-c)/(2*den):0.;
+    };
+    for(int i=0;i<int(uv.size());++i){
+        const int x=cvRound(uv[i].x),y=cvRound(uv[i].y);
+        if(x<box||y<box||x+box>=high.cols||y+box>=high.rows)continue;
+        const auto patch=low(cv::Rect(x-box,y-box,2*box+1,2*box+1));
+        double peak;cv::minMaxLoc(patch,nullptr,&peak);
+        if(peak>55)continue;
+        cv::Mat corr;cv::Point loc;
+        cv::matchTemplate(smooth(patch),smooth(high(cv::Rect(x-radius,y-radius,2*radius+1,2*radius+1))),
+                          corr,cv::TM_CCOEFF_NORMED);
+        cv::minMaxLoc(corr,nullptr,&peak,nullptr,&loc);
+        int u=loc.x,v=loc.y;
+        if(peak<.75||u<=0||v<=0||u>=2*margin||v>=2*margin)continue;
+        dx.push_back(u-margin+sub(corr.at<float>(v,u-1),peak,corr.at<float>(v,u+1)));
+        dy.push_back(v-margin+sub(corr.at<float>(v-1,u),peak,corr.at<float>(v+1,u)));
+        found.push_back(i);
+    }
+    if(found.size()<10){checkMotion(low,s);return;}
+    const double mx=CalibrationReview::median(dx),my=CalibrationReview::median(dy);
+    std::vector<cv::Point2d> image;
+    std::vector<cv::Point3d> object;
+    for(int j=0;j<int(found.size());++j){
+        if(std::hypot(dx[j]-mx,dy[j]-my)>1.6)continue;
+        image.push_back(uv[found[j]]+cv::Point2d(dx[j],dy[j]));
+        object.push_back(model[found[j]]);
+    }
+    s.shiftPx=std::hypot(mx,my);
+    demand(image.size()>=10&&image.size()*3>=found.size()*2,"明暗图错位不一致，无法可靠配对。");
+    if(image.size()*3<uv.size()){
+        checkMotion(low,s);return;
+    }
+    demand(cv::solvePnP(object,image,cam.intrinsic,cam.distortion,rv,t)&&t[2]>0,"开光图棋盘姿态无效。");
+    std::vector<cv::Point2d> predicted;
+    cv::projectPoints(object,rv,t,cam.intrinsic,cam.distortion,predicted);
+    demand(cv::norm(predicted,image)/std::sqrt(double(image.size()))<1.5,"开光图匹配不一致。");
+    cv::Matx33d R;cv::Rodrigues(rv,R);
+    const cv::Vec3d n(R(0,2),R(1,2),R(2,2));
+    demand(n.dot(board.normal)>.99&&std::abs(t[2]-board.centerZ)<std::max(5.,.01*board.centerZ),
+           "两图棋盘姿态差异过大，不能确认同一组。");
+    s.registeredCorners=int(image.size());
+    if(s.shiftPx>=1.)s.warnings<<QString("已用 %1 个角点校正错位 %2 px").arg(image.size()).arg(s.shiftPx,0,'f',2);
+    const double offset=n.dot(t);
+    for(auto &p:s.stripe.points){
+        const double scale=offset/n.dot(p);
+        demand(std::isfinite(scale)&&scale>0,"校正后光条深度无效。");
+        p*=scale;
+    }
+    s.span=cv::norm(s.stripe.points.back()-s.stripe.points.front());
+    // Keep original corners for duplicate detection and preview of the unlit image.
+}
+
 void extract(const cv::Mat& im,const CameraCalibration& cam,Sample& s){
     std::vector<cv::Point> pts,hull;
     for(auto p:s.board.corners)pts.emplace_back(cvRound(p.x),cvRound(p.y));
@@ -157,7 +233,7 @@ Sample analyze(Photos files,const CameraCalibration &cam,cv::Size grid,double pi
         auto pts=intrinsics::detect(high,grid);
         s.board=boardFromCorners(pts,cam,grid,pitch);
         if(s.board.rms>.5)s.warnings<<"棋盘角点误差较大，建议复查";
-        demand(s.board.rms<=1.5,"棋盘误差超过 1.5 px，检查清晰度、格长和内参。");
+        if(s.board.rms>1.5)s.warnings<<"棋盘误差超过 1.5 px，仅供试算";
         auto low=load(files.on,cam);
         demand(files.off!=files.on,"请选择两张不同的原图。");
         extract(low,cam,s);
@@ -169,7 +245,7 @@ Sample analyze(Photos files,const CameraCalibration &cam,cv::Size grid,double pi
                 if(high.at<uchar>(cvRound(p.y),cvRound(p.x))>=240)++bright;
             demand(bright<.35*s.stripe.pixels.size(),"棋盘图同一位置仍有强亮纹，请确认第一张关掉两只激光。");
         }
-        checkMotion(low,s);
+        registerBoard(high,low,cam,grid,pitch,s);
     }catch(const std::exception& e){s.error=QString::fromUtf8(e.what());}
     return s;
 }
@@ -233,6 +309,97 @@ Import discover(const QString &dir,const CameraCalibration &cam,int role,cv::Siz
     std::sort(out.pairs.begin(),out.pairs.end(),[](auto& a,auto& b){return a.off<b.off;});
     out.summary=QString("检查 %1 个采集目录，建议配对 %2 组。仅按相邻时间和曝光推测，请复核两图及角色。").arg(scanned).arg(out.pairs.size());
     return out;
+}
+
+PlaneResult solveReviewed(const std::vector<const Sample*>& samples,
+                          const std::optional<cv::Vec4d>& other,CalibrationReview &review){
+    review={};
+    std::vector<std::vector<cv::Vec3d>> clouds;
+    for(int i=0;i<int(samples.size());++i){
+        auto s=samples[i];
+        if(!s||!s->usable()){review.skipped[i]="无有效配对光条";continue;}
+        bool duplicate=false;
+        for(int j:review.kept){
+            auto q=samples[j];
+            if(q->files.off==s->files.off||q->files.on==s->files.on||
+               intrinsics::similar(q->board.corners,s->board.corners)){duplicate=true;break;}
+        }
+        if(duplicate){review.skipped[i]="重复图片或棋盘姿态";continue;}
+        review.kept.push_back(i);clouds.push_back(s->stripe.points);
+    }
+    // A clearly isolated stripe direction should not invalidate a coherent
+    // majority. If two plausible groups remain, do not guess their identities.
+    const auto agrees=[&](int i,int j){
+        return std::abs(std::remainder(samples[i]->angle-samples[j]->angle,180.))<35.;
+    };
+    std::vector<int> isolated;
+    for(int i=0;i<int(review.kept.size());++i){
+        int matches=0;
+        for(int j:review.kept)if(agrees(review.kept[i],j))++matches;
+        if(matches==1)isolated.push_back(i);
+    }
+    if(isolated.size()*2<review.kept.size()){
+        for(auto it=isolated.rbegin();it!=isolated.rend();++it){
+            review.drop(*it,"光条方向与其余组明显不同");
+            clouds.erase(clouds.begin()+*it);
+        }
+    }
+    for(int i:review.kept)for(int j:review.kept)if(j<i&&!agrees(i,j))
+        throw std::runtime_error("勾选组中存在不同方向的光条，无法区分激光，请核对开关身份。");
+    // Prefer a coherent set of at least four views. Keep recovered exposures
+    // when they agree with the other poses or provide indispensable coverage.
+    while(clouds.size()>4){
+        QStringList ignored;
+        const auto fit=trialPlane(clouds,0,ignored);
+        std::vector<double> residual;
+        for(const auto &cloud:clouds){
+            double sum=0;
+            for(auto p:cloud)sum+=std::pow(fit.plane.dot(cv::Vec4d(p[0],p[1],p[2],1)),2);
+            residual.push_back(std::sqrt(sum/cloud.size()));
+        }
+        const auto median=CalibrationReview::median(residual);
+        int worst=-1;
+        QString reason;
+        const auto quality=[](const PlaneResult &r){
+            const double maxDepth=*std::max_element(r.depthRms.begin(),r.depthRms.end());
+            return r.rms+r.heldOutMax+.1*std::max(0.,maxDepth);
+        };
+        double best=quality(fit);
+        const auto missing=std::count(fit.depthRms.begin(),fit.depthRms.end(),-1.);
+        for(int i=0;i<int(clouds.size());++i){
+            const auto &s=*samples[review.kept[i]];
+            const bool offset=residual[i]>std::max(.15,1.9*median);
+            if(!offset&&s.shiftPx<=4.&&s.board.rms<=1.5)continue;
+            auto subset=clouds;subset.erase(subset.begin()+i);
+            try{
+                QStringList check;
+                const auto candidate=trialPlane(subset,0,check);
+                if(candidate.rms>fit.rms*1.05||candidate.heldOutMax>std::max(1.,fit.heldOutMax))continue;
+                if(std::count(candidate.depthRms.begin(),candidate.depthRms.end(),-1.)>missing)continue;
+                // Large motion alone is not a failure after registration.
+                // Compare both point-to-plane and independent depth errors.
+                const double score=quality(candidate);
+                if(score<best){
+                    best=score;worst=i;
+                    reason=offset?"光条偏离其余组":s.shiftPx>4.?"明暗图位移较大，剔除后复核改善":"棋盘误差偏大";
+                }
+            }catch(const std::exception&){continue;}
+        }
+        if(worst<0)break;
+        review.drop(worst,reason);clouds.erase(clouds.begin()+worst);
+    }
+    double reproj=0;
+    for(int i:review.kept){
+        auto s=samples[i];reproj=std::max(reproj,s->board.rms);
+    }
+    auto r=trialPlane(clouds,reproj,review.warnings);
+    if(other){
+        double sum=0;
+        for(const auto &cloud:clouds)for(auto p:cloud)
+            sum+=std::pow(other->dot(cv::Vec4d(p[0],p[1],p[2],1)),2);
+        if(std::sqrt(sum/r.points)<=.2)review.warnings<<"与另一路已存平面近乎重合。请先核对开关和旧参数。";
+    }
+    return r;
 }
 
 PlaneResult solve(const std::vector<const Sample*>& chosen,const std::optional<cv::Vec4d>& other){

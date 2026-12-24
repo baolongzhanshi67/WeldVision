@@ -1,4 +1,5 @@
 #pragma once
+#include "calibration_review.h"
 #include "camera_calibration.h"
 #include <QJsonArray>
 #include <vector>
@@ -14,7 +15,7 @@ struct Result {
     double rms=0, maxAngle=0;
     int worst=0;
 };
-constexpr int minimum=8;
+constexpr int minimum=8,trialMinimum=3;
 void check(const Pose &p);
 Pose matrix(const QJsonValue &rows);
 QJsonArray rows(const Pose &p);
@@ -28,4 +29,5 @@ inline cv::Vec3d toBase(const HandEye &eye,const Pose &baseFromTool,int tool,con
     return toReference(eye,baseFromTool,tool,controller,point);
 }
 Result solve(const std::vector<Pair> &pairs);
+Result solveReviewed(const std::vector<Pair>& samples,CalibrationReview &review);
 }

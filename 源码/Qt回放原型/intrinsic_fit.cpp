@@ -50,8 +50,8 @@ bool similar(const Corners &a,const Corners &b){
     return std::min(same,flip)/a.size()<3.;
 }
 
-Result solve(const std::vector<Corners>& views,cv::Size board,double pitch,
-             cv::Size size,const QString& serial){
+static Result fitViews(const std::vector<Corners>& views,cv::Size board,double pitch,
+             cv::Size size,const QString& serial,bool trial){
     checkBoard(board);
     if(!std::isfinite(pitch)||pitch<.01||pitch>500||size.width<=0||size.height<=0||serial.trimmed().isEmpty())
         throw std::runtime_error("请核对格长、分辨率和相机序列号。");
@@ -69,7 +69,8 @@ Result solve(const std::vector<Corners>& views,cv::Size board,double pitch,
             unique.push_back(i);
         all.insert(all.end(),v.begin(),v.end());
     }
-    if(unique.size()<minViews)throw std::runtime_error("需要至少 10 张不同视角的棋盘图，请改变位置和倾角。");
+    if(unique.size()<trialViews)throw std::runtime_error("至少需要 3 张不同视角的完整棋盘图。");
+    if(!trial&&unique.size()<minViews)throw std::runtime_error("需要至少 10 张不同视角的棋盘图，请改变位置和倾角。");
     if(unique.size()!=views.size())throw std::runtime_error("存在几乎相同的画面，请取消重复图片的勾选。");
     Result out;
     cv::Mat k,dist;
@@ -80,10 +81,13 @@ Result solve(const std::vector<Corners>& views,cv::Size board,double pitch,
     auto &cam=out.camera;
     cam.width=size.width;cam.height=size.height;cam.serial=serial.trimmed();
     cam.intrinsic=k;cam.distortion.assign(dist.ptr<double>(),dist.ptr<double>()+dist.total());
-    if(!std::isfinite(out.rms)||!cv::checkRange(k)||!cv::checkRange(dist)||
-       k.at<double>(0,2)<0||k.at<double>(0,2)>=size.width||
+    QStringList warnings;
+    if(unique.size()<minViews)warnings<<"照片少于 10 张，内参仅供试算。";
+    if(!std::isfinite(out.rms)||!cv::checkRange(k)||!cv::checkRange(dist)||k.at<double>(0,0)<=0||k.at<double>(1,1)<=0)
+        throw std::runtime_error("无法得到有效焦距，请增加不同倾角的清晰照片。");
+    if(k.at<double>(0,2)<0||k.at<double>(0,2)>=size.width||
        k.at<double>(1,2)<0||k.at<double>(1,2)>=size.height)
-        throw std::runtime_error("解算不稳定。请增加向不同方向倾斜的清晰照片。");
+        warnings<<"主点落在画面外，解算不稳定，请增加不同倾角的照片。";
     Corners hull;
     cv::convexHull(all,hull);
     out.coverage=cv::contourArea(hull)/size.area();
@@ -99,14 +103,45 @@ Result solve(const std::vector<Corners>& views,cv::Size board,double pitch,
         for(auto q:normals)spread=std::max(spread,cv::norm(n.cross(q)));
         normals.push_back(n);
     }
-    if(spread<std::sin(5*CV_PI/180))
-        throw std::runtime_error("棋盘倾角变化太小。请向左、右、上、下倾斜，避免仅在桌面上平移或旋转。");
-    QStringList warnings;
+    if(spread<1.e-5)throw std::runtime_error("无法区分棋盘倾角，请补拍不同方向倾斜的照片。");
+    if(spread<std::sin(5*CV_PI/180))warnings<<"棋盘倾角变化小，建议增加左右和上下倾斜的照片。";
     if(out.rms>.30)warnings<<"整体误差超过 0.30 px，检查误差较大的照片。";
     if(out.coverage<.45)warnings<<"角点覆盖偏小，请补拍靠近画面边缘的照片。";
     if(std::abs(k.at<double>(0,0)/k.at<double>(1,1)-1)>.02)
         warnings<<"两方向焦距差异较大，请核对格形及拍摄角度。";
     out.warning=warnings.join("\n");
     return out;
+}
+
+Result solve(const std::vector<Corners>& views,cv::Size board,double pitch,
+             cv::Size size,const QString& serial,CalibrationReview *review){
+    if(!review)return fitViews(views,board,pitch,size,serial,false);
+    *review={};
+    std::vector<Corners> kept;
+    for(int i=0;i<int(views.size());++i){
+        const auto &v=views[i];
+        if(int(v.size())!=board.area()||std::any_of(v.begin(),v.end(),[&](auto p){
+            return !(p.x>=0&&p.y>=0&&p.x<size.width&&p.y<size.height);
+        }))review->skipped[i]="棋盘不完整或角点越界";
+        else if(std::any_of(kept.begin(),kept.end(),[&](const auto &q){return similar(v,q);}))
+            review->skipped[i]="重复视角";
+        else {review->kept.push_back(i);kept.push_back(v);}
+    }
+    auto r=fitViews(kept,board,pitch,size,serial,true);
+    while(kept.size()>trialViews){
+        auto worst=std::max_element(r.errors.begin(),r.errors.end());
+        if(*worst<=std::max(.5,3*CalibrationReview::median(r.errors)))break;
+        int i=int(worst-r.errors.begin());
+        auto subset=kept;subset.erase(subset.begin()+i);
+        try{
+            auto candidate=fitViews(subset,board,pitch,size,serial,true);
+            if(candidate.rms>=r.rms)break;
+            review->drop(i,QString("角点误差异常 %1 px").arg(*worst,0,'f',3));
+            r=std::move(candidate);kept.swap(subset);
+        }catch(const std::exception&){break;}
+    }
+    if(!r.warning.isEmpty())review->warnings<<r.warning;
+    if(r.rms>1.)review->warnings<<"整体误差超过 1 px，建议仅保存试用。";
+    return r;
 }
 }

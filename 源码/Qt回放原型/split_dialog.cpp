@@ -1,3 +1,4 @@
+#include "calibration_parts.h"
 #include "split_dialog.h"
 #include "split_plane.h"
 #include "board_fields.h"
@@ -148,7 +149,7 @@ struct SplitDialog final:QDialog {
             auto a=file("① 选择双灯关的棋盘原图",config.outputRoot);
             if(a.isEmpty())return;
             auto b=file("② 选择同位置、只开"+role.currentText()+"的低曝光图",QFileInfo(a).absolutePath());
-            if(!b.isEmpty())analyzeBatch({{a,b,true}},{});
+            if(!b.isEmpty())analyzeBatch({{a,b,false}},{});
         });
         connect(&reset,&QPushButton::clicked,this,[this]{
             if(QMessageBox::question(this,"清空当前列表","仅清空"+role.currentText()+"列表，磁盘原图和标定结果会保留。",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes){
@@ -200,8 +201,8 @@ struct SplitDialog final:QDialog {
               .arg(mode?"激光":"棋盘").arg(exp[mode].value()).arg(gain[mode].value()).arg(ready<3?"等待稳定":"预览中")
               .arg(mode?"只开"+role.currentText()+"，保持不动。":"关两只激光，棋盘完整入镜，放稳后拍。"));
         int n=0;for(auto& row:current())n+=row.selected;
-        total.setText(QString("%1 · 已选 %2 / %3 组　至少 4 组，建议 6–10 组").arg(role.currentText()).arg(n).arg(current().size()));
-        table.setEnabled(idle);solveButton.setEnabled(idle&&n>=4);
+        total.setText(QString("%1 · 已选 %2 / %3 组　试算至少 2 组，建议 6–10 组").arg(role.currentText()).arg(n).arg(current().size()));
+        table.setEnabled(idle);solveButton.setEnabled(idle&&n>=2);
         reset.setEnabled(idle&&(!current().empty()||!folders[side()].isEmpty()));
         showOn.setEnabled(idle&&!current().empty());showOff.setEnabled(showOn.isEnabled());
     }
@@ -376,15 +377,27 @@ struct SplitDialog final:QDialog {
                 for(auto& alt:other)if(alt.selected&&alt.s.files.on==row.s.files.on)
                     throw std::runtime_error("同一张激光图被两路勾选，请核对两路列表。");
                 chosen.push_back(&row.s);
-                if(!row.s.warnings.empty())++warnings;
             }
-            auto r=splitplane::solve(chosen,planes[1-side()]);
+            CalibrationReview review;
+            auto r=splitplane::solveReviewed(chosen,planes[1-side()],review);
+            std::vector<int> source;
+            for(int i=0;i<int(current().size());++i)if(current()[i].selected)source.push_back(i);
+            QJsonObject audit;
+            const auto notes=review.report(source,audit);
+            for(auto it=review.skipped.cbegin();it!=review.skipped.cend();++it){
+                auto &row=current()[source.at(it.key())];
+                row.selected=false;row.depth="排除";
+                row.s.warnings.append(it.value());
+                row.s.warnings.removeDuplicates();
+            }
+            warnings=0;
             QJsonArray samples;
             int worst=-1,k=0;double maxDepth=-1;
             for(int i=0;i<int(current().size());++i){
                 auto &row=current()[i];if(!row.selected)continue;
                 auto& s=row.s;
-                row.depth=num(r.depthRms[k],3);
+                if(!s.warnings.isEmpty())++warnings;
+                row.depth=r.depthRms[k]<0?QString("未复核"):num(r.depthRms[k],3);
                 if(r.depthRms[k]>maxDepth){maxDepth=r.depthRms[k];worst=i;}
                 auto reference=[](const QString& file){
                     QFileInfo f(file);return f.dir().dirName()+"/"+f.fileName();
@@ -392,40 +405,60 @@ struct SplitDialog final:QDialog {
                 samples.append(QJsonObject{{"index",i+1},{"board",reference(s.files.off)},
                     {"laser",reference(s.files.on)},{"center_z_mm",s.board.centerZ},
                     {"board_rms_px",s.board.rms},{"stripe_points",int(s.stripe.points.size())},
-                    {"span_mm",s.span},{"clipped_fraction",s.clipped},{"depth_rms_mm",r.depthRms[k]},
-                    {"plane_rms_mm",r.omittedRms[k]}});
+                    {"span_mm",s.span},{"clipped_fraction",s.clipped},{"matched_corners",s.registeredCorners},
+                    {"shift_px",s.registeredCorners?QJsonValue(s.shiftPx):QJsonValue(QJsonValue::Null)},
+                    {"warnings",QJsonArray::fromStringList(s.warnings)},
+                    {"depth_rms_mm",r.depthRms[k]<0?QJsonValue(QJsonValue::Null):QJsonValue(r.depthRms[k])},
+                    {"plane_rms_mm",r.omittedRms[k]<0?QJsonValue(QJsonValue::Null):QJsonValue(r.omittedRms[k])}});
                 ++k;
             }
-            rebuild();table.selectRow(worst);
+            rebuild();if(worst>=0)table.selectRow(worst);
             auto summary=QString("%1 · %2 组，%3 组有提示。平面残差 %4 mm。\n逐组留出复核，最大深度 RMS %5 mm（第 %6 组）。请核对角色，复核值不代表焊缝精度。")
                 .arg(role.currentText()).arg(k).arg(warnings).arg(num(r.rms,3)).arg(num(maxDepth,3)).arg(worst+1);
-            if(maxDepth>1.)summary+="\n留出深度偏差超过 1 mm，建议返回检查或补拍。";
-            auto question=summary+"\n将备份当前标定，只更新"+role.currentText()+"平面，保留手眼及另一路已有参数。";
-            if(planes[1-side()])question+="\n请确认另一路仍对应当前安装关系。";
-            QMessageBox confirm(maxDepth>1.||warnings?QMessageBox::Warning:QMessageBox::Question,
-                                "保存并应用本路标定",question,QMessageBox::Yes|QMessageBox::No,this);
-            confirm.setDefaultButton(QMessageBox::No);
-            confirm.button(QMessageBox::No)->setText("返回检查");
-            confirm.button(QMessageBox::Yes)->setText("确认保存并应用");
-            if(confirm.exec()!=QMessageBox::Yes){
-                note(summary,maxDepth>1.);return;
+            if(worst<0)summary=QString("%1 · 采用 %2 组，平面残差 %3 mm。无独立深度复核。").arg(role.currentText()).arg(k).arg(num(r.rms,3));
+            summary+=notes;
+            QStringList details;
+            for(auto value:samples){
+                const auto entry=value.toObject();
+                QStringList warnings;
+                for(auto w:entry["warnings"].toArray())warnings<<w.toString();
+                if(!warnings.empty())details<<QString("第 %1 组 · ").arg(entry["index"].toInt())+warnings.join("，");
             }
+            auto question=summary+"\n仅保存不替换当前参数。应用时只更新本路光平面。";
+            if(planes[1-side()])question+="\n请确认另一路仍对应当前安装关系。";
+            QMessageBox confirm(!notes.isEmpty()||warnings?QMessageBox::Warning:QMessageBox::Question,
+                                "核对光平面标定",question,QMessageBox::NoButton,this);
+            if(!details.empty())confirm.setDetailedText(details.join("\n"));
+            auto *apply=confirm.addButton("保存并应用",QMessageBox::AcceptRole);
+            auto *save=confirm.addButton("仅保存",QMessageBox::ActionRole);
+            auto *back=confirm.addButton("返回检查",QMessageBox::RejectRole);
+            confirm.setDefaultButton(back);confirm.exec();
+            const bool use=confirm.clickedButton()==apply;
+            if(!use&&confirm.clickedButton()!=save){note(summary,!notes.isEmpty());return;}
             auto dir=ensureFolder();sync();
             auto updated=planes;updated[side()]=r.plane;
             auto o=fields(updated);
             auto refs=cam.intrinsicRefs;
             refs.remove(side()?"tracking_laser_plane":"start_laser_plane");
             o["intrinsic_refs"]=refs;
+            auto merged=CalibrationParts{}.merged(o,CalibrationParts::All,cam.serial);
+            merged.solved(side()?CalibrationParts::Tracking:CalibrationParts::Start);
+            o=merged.fields();refs=o["intrinsic_refs"].toObject();
+            o["plane_review"]=audit;
             o["columns"]=nx.value();o["rows"]=ny.value();o["square_mm"]=pitch.value();
-            o["max_depth_rms_mm"]=maxDepth;
+            o["max_depth_rms_mm"]=maxDepth<0?QJsonValue(QJsonValue::Null):QJsonValue(maxDepth);
             o["solved_role"]=side();o["checked_pairs"]=samples;o["plane_rms_mm"]=r.rms;
             auto token=stamp();
             auto dest=dir+"/plane_"+token+".json";
-            writeFile(dir+"/before_"+token+".json",fields(planes));
+            if(use)writeFile(dir+"/before_"+token+".json",fields(planes));
             writeFile(dest,o);
             auto read=readCameraCalibrationFile(dest);parseCameraCalibration(read);
             if(!parseLaserPlane(read[side()?"tracking_laser_plane":"start_laser_plane"]))
                 throw std::runtime_error("未能复核标定文件。");
+            if(!use){
+                log->add("系统标定","仅保存 "+summary+" "+dest);
+                note("已保存，工作台未更改。文件 "+dest);return;
+            }
             cam.intrinsicRefs=refs;
             planes=updated;changed=true;
             log->add("系统标定",summary+" "+dest);

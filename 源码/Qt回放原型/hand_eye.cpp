@@ -75,7 +75,7 @@ cv::Vec3d toReference(const HandEye &e,const Pose &p,int tool,const QString &con
 }
 
 namespace {
-Pose estimate(const std::vector<Pair> &pairs,int omit)
+Pose estimate(const std::vector<Pair> &pairs,int omit,bool *weak=nullptr)
 {
     std::vector<cv::Mat> gr,gt,br,bt;
     cv::Matx33d spread=cv::Matx33d::zeros();
@@ -93,7 +93,10 @@ Pose estimate(const std::vector<Pair> &pairs,int omit)
         br.emplace_back(rotation(s.cameraFromBoard));bt.emplace_back(translation(s.cameraFromBoard));
     }
     cv::Mat vals;
-    require(cv::eigen(spread,vals)&&std::sqrt(vals.at<double>(1)/gr.size())>4*CV_PI/180.,
+    require(cv::eigen(spread,vals),"无法检查手眼姿态。");
+    const double second=std::sqrt(std::max(0.,vals.at<double>(1))/gr.size());
+    if(weak)*weak=second<=4*CV_PI/180.;
+    require(second>(weak?1.e-4:4*CV_PI/180.),
             "第二个方向的转动不足。请补拍向不同方向倾斜的姿态，不能只平移或只绕一个轴旋转。");
     cv::Mat R,t;
     cv::calibrateHandEye(gr,gt,br,bt,R,t,cv::CALIB_HAND_EYE_PARK);
@@ -144,5 +147,126 @@ Result solve(const std::vector<Pair> &pairs)
     }
     r.rms=std::sqrt(r.rms/n);
     return r;
+}
+
+namespace {
+// A stationary board should map to a single pose in the selected reference
+// frame. Fit its center and all three axes with a 100 mm angular lever arm.
+cv::Mat deviations(const std::vector<Pair>& data,const Pose& x){
+    cv::Mat values(int(data.size()),12,CV_64F);
+    for(int i=0;i<values.rows;++i){
+        const Pose board=data[i].referenceFromTool*x*data[i].cameraFromBoard;
+        for(int j=0;j<12;++j)
+            values.at<double>(i,j)=board(j/4,j%4)*(j%4==3?1.:100./std::sqrt(2.));
+    }
+    cv::Mat mean;cv::reduce(values,mean,0,cv::REDUCE_AVG);
+    values-=cv::repeat(mean,values.rows,1);
+    return values.reshape(1,int(data.size())*12);
+}
+Pose moved(Pose x,const cv::Mat& delta){
+    cv::Matx33d r;
+    cv::Rodrigues(cv::Vec3d(delta.at<double>(0),delta.at<double>(1),delta.at<double>(2)),r);
+    const auto a=r*rotation(x);
+    for(int j=0;j<3;++j){
+        for(int k=0;k<3;++k)x(j,k)=a(j,k);
+        x(j,3)+=delta.at<double>(j+3);
+    }
+    return x;
+}
+Pose improve(const std::vector<Pair>& data,Pose x){
+    for(int iteration=0;iteration<15;++iteration){
+        auto f=deviations(data,x);
+        cv::Mat jac(f.rows,6,CV_64F);
+        for(int j=0;j<6;++j){
+            const double h=j<3?1.e-6:1.e-3;
+            cv::Mat step=cv::Mat::zeros(6,1,CV_64F);step.at<double>(j)=h;
+            cv::Mat gradient=(deviations(data,moved(x,step))-deviations(data,moved(x,-step)))/(2*h);
+            gradient.copyTo(jac.col(j));
+        }
+        cv::Mat delta;
+        if(!cv::solve(jac,-f,delta,cv::DECOMP_SVD)||!cv::checkRange(delta))break;
+        auto next=moved(x,delta);
+        if(cv::norm(deviations(data,next))>=cv::norm(f))break;
+        x=next;
+        if(cv::norm(delta)<1.e-6)break;
+    }
+    check(x);return x;
+}
+Result validate(const std::vector<Pair>& data,bool refine,CalibrationReview &review){
+    bool weak=false;
+    auto x=estimate(data,-1,&weak);
+    if(weak)review.warnings<<"第二方向转动偏小，建议增加另一转轴的倾斜姿态。";
+    Result r;
+    r.toolFromCamera=refine?improve(data,x):x;
+    if(refine&&distance(x,r.toolFromCamera)>3.)
+        review.warnings<<QString("优化前后相机原点相差 %1 mm，绝对坐标需用已知点复核。").arg(distance(x,r.toolFromCamera),0,'f',1);
+    int valid=0;
+    for(int i=0;i<int(data.size());++i){
+        double mm=-1,deg=-1;
+        if(data.size()>trialMinimum){
+            auto subset=data;subset.erase(subset.begin()+i);
+            try{
+                bool low=false;
+                auto q=estimate(subset,-1,&low);
+                if(refine)q=improve(subset,q);
+                auto held=data[i].referenceFromTool*q*data[i].cameraFromBoard;
+                cv::Vec3d center(0,0,0);
+                double sum=0;
+                for(auto &p:subset){
+                    auto other=p.referenceFromTool*q*p.cameraFromBoard;
+                    center+=translation(other);sum+=std::pow(angle(other,held),2.);
+                }
+                mm=cv::norm(translation(held)-center*(1./subset.size()));
+                deg=std::sqrt(sum/subset.size());
+                if(!std::isfinite(mm)||!std::isfinite(deg))mm=deg=-1;
+            }catch(const std::exception&){ /* omitted pose was necessary for the fit */ }
+        }
+        if(mm>=0){
+            if(!valid||mm>r.heldMm[r.worst])r.worst=i;
+            r.rms+=mm*mm;++valid;r.maxAngle=std::max(r.maxAngle,deg);
+        }
+        r.heldMm.push_back(mm);r.heldDeg.push_back(deg);
+    }
+    if(valid<int(data.size()))review.warnings<<QString("%1 组无法留出复核，未计入误差。").arg(data.size()-valid);
+    r.rms=valid?std::sqrt(r.rms/valid):-1.;
+    if(!valid)r.maxAngle=-1;
+    return r;
+}
+}
+Result solveReviewed(const std::vector<Pair>& samples,CalibrationReview &review){
+    review={};
+    std::vector<Pair> data;
+    for(int i=0;i<int(samples.size());++i){
+        const auto &p=samples[i];
+        check(p.cameraFromBoard);check(p.referenceFromTool);
+        require(p.cameraFromBoard(2,3)>0,"棋盘深度无效。");
+        if(std::any_of(data.begin(),data.end(),[&](const Pair &v){
+            return distance(v.referenceFromTool,p.referenceFromTool)<1.&&angle(v.referenceFromTool,p.referenceFromTool)<.5;
+        })){review.skipped[i]="重复工具姿态";continue;}
+        data.push_back(p);review.kept.push_back(i);
+    }
+    require(data.size()>=trialMinimum&&data.size()<=80,"手眼至少需要 3 组不同姿态，需绕两个方向转动。");
+    // Screen gross mismatches before nonlinear refinement. Never discard a
+    // required independent rotation or leave fewer than eight for screening.
+    while(data.size()>minimum){
+        CalibrationReview scratch;
+        auto r=validate(data,false,scratch);
+        std::vector<double> good;
+        for(auto mm:r.heldMm)if(mm>=0)good.push_back(mm);
+        if(good.size()!=data.size())break;
+        int worst=r.worst;
+        if(r.heldMm[worst]<=std::max(3.,1.8*CalibrationReview::median(good)))break;
+        auto subset=data;subset.erase(subset.begin()+worst);
+        try{
+            auto next=validate(subset,false,scratch);
+            if(next.rms<0||next.rms>=r.rms||*std::min_element(next.heldMm.begin(),next.heldMm.end())<0)break;
+        }catch(const std::exception&){break;}
+        review.drop(worst,QString("初步留出偏差 %1 mm").arg(r.heldMm[worst],0,'f',2));data.swap(subset);
+    }
+    if(data.size()<minimum)review.warnings<<"少于 8 组，仅供流程试算。";
+    auto result=validate(data,true,review);
+    if(result.heldMm[result.worst]>3.||result.maxAngle>1.)
+        review.warnings<<"超过试验筛查线 3 mm 或 1°，建议仅保存试用。";
+    return result;
 }
 }

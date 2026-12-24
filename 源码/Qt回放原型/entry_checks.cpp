@@ -468,6 +468,16 @@ static void testHandEye()
     bad=data;bad[4].cameraFromBoard(0,3)+=15;
     auto shifted=solve(bad);
     require(shifted.heldMm[shifted.worst]>10,"mismatched image");
+    CalibrationReview screen;
+    auto refined=solveReviewed(bad,screen);
+    require(screen.skipped.contains(4)&&distance(refined.toolFromCamera,x)<1.e-5,"reject displaced board before refinement");
+    auto repeated=data;repeated.push_back(data.front());
+    refined=solveReviewed(repeated,screen);
+    require(screen.skipped.contains(12)&&refined.rms<1.e-5,"automatic hand-eye duplicate filtering");
+    require(fails([&]{solveReviewed(axis,screen);})&&fails([&]{solveReviewed(flat,screen);}),"degenerate trial motion");
+    auto three=data;three.resize(3);
+    auto trial=solveReviewed(three,screen);
+    require(trial.rms<0&&!screen.warnings.empty()&&distance(trial.toolFromCamera,x)<.001,"three pose unverified trial");
     data.resize(6);require(fails([&]{solve(data);}),"insufficient samples");
     QTextStream(stdout)<<"Eye in hand: transform, fixed point, holdout, bad matrix, motion, controller/tool, coverage checks OK"<<Qt::endl;
 }
@@ -493,8 +503,14 @@ static void testIntrinsics()
     views.push_back(views.front());
     std::reverse(views.back().begin(),views.back().end());
     require(rejected(),"duplicate board pose");
+    CalibrationReview screen;
+    auto reviewed=intrinsics::solve(views,{11,8},5.,{1280,960},"test",&screen);
+    require(screen.skipped.contains(16)&&screen.kept.size()==16,"automatic intrinsic duplicate screening");
     views.resize(9);
     require(rejected(),"insufficient board poses");
+    views[3][10].x+=40.f;
+    reviewed=intrinsics::solve(views,{11,8},5.,{1280,960},"test",&screen);
+    require(screen.skipped.contains(3)&&!screen.warnings.empty()&&reviewed.errors.size()==8,"intrinsic trial outlier and warning");
 }
 
 static void testSplitPlane()
@@ -535,12 +551,25 @@ static void testSplitPlane()
     require(splitplane::discover(temp.path(),cam,0,{11,8},5).pairs.size()==4,"pair import");
     std::vector<const splitplane::Sample*> list;
     for(auto& s:samples)list.push_back(&s);
+    auto rotated=samples.back();
+    rotated.angle+=85;
+    CalibrationReview directionCheck;
+    auto screen=splitplane::solveReviewed({list[0],list[1],list[2],&rotated},{},directionCheck);
+    require(screen.poses==3&&directionCheck.skipped.contains(3),"screen isolated stripe direction");
     auto r=splitplane::solve(list,{});
     require(r.heldOutMax<.15 && std::abs(r.plane[3]+44.78)<1,"split plane known");
     auto rejects=[&](std::optional<cv::Vec4d> other){try{splitplane::solve(list,other);}catch(const std::exception&){return true;}return false;};
     require(rejects(r.plane),"same laser as other");
     list.back()=list.front();
     require(rejects({}),"duplicate group");
+    CalibrationReview review;
+    auto trial=splitplane::solveReviewed(list,{},review);
+    require(review.skipped.contains(3)&&trial.poses==3&&!review.warnings.empty(),"three plane pairs, duplicate excluded");
+    auto two=splitplane::solveReviewed({list[0],list[1]}, {},review);
+    require(two.depthRms[0]<0&&two.depthRms[1]<0&&!review.warnings.empty(),"two plane pairs cannot self-validate");
+    bool refused=false;
+    try{splitplane::solveReviewed({list[0],list[0]}, {},review);}catch(const std::exception&){refused=true;}
+    require(refused,"single stripe cannot define a plane");
     list.pop_back();
     require(rejects({}),"few groups");
     QTextStream(stdout)<<"Split plane: dual exposure, blur, saturation, duplicate, insufficient, absent and two stripes OK"<<Qt::endl;
@@ -830,6 +859,7 @@ int main(int argc, char **argv)
     log << "Calibration parts: selective updates, reverse order, identity checks and round trips OK" << Qt::endl;
     testIntrinsics();
     testSplitPlane();
+    log<<"Calibration screening and trial checks passed"<<Qt::endl;
     testPlane();
     try{testVertical();}catch(const std::exception &e){
         log << "Vertical test failed " << e.what() << Qt::endl;return 1;

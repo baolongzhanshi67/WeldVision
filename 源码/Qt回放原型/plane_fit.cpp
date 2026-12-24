@@ -25,7 +25,7 @@ cv::Mat readImage(const QString &path, const CameraCalibration &cam)
 
 }
 
-BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch)
+static BoardPose detectBoard(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch,bool refine)
 {
     if(off.empty() || off.type()!=CV_8UC1 || off.size()!=cv::Size(cam.width,cam.height))
         throw std::runtime_error("关光图尺寸与内参不符。");
@@ -41,10 +41,24 @@ BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size
     for(auto &v:pts)v*=float(1./scale);
     cv::cornerSubPix(off,pts,{5,5},{-1,-1},{cv::TermCriteria::COUNT|cv::TermCriteria::EPS,40,.01});
     auto result=boardFromCorners(pts,cam,corners,pitch);
+    if(refine){
+        const double step=std::min(cv::norm(pts[1]-pts[0]),cv::norm(pts[corners.width]-pts[0]));
+        int r=std::clamp(cvRound(step*.36),5,15);
+        cv::cornerSubPix(off,pts,{r,r},{-1,-1},{3,60,.0001});
+        auto improved=boardFromCorners(pts,cam,corners,pitch);
+        if(improved.rms<result.rms)return improved;
+        return result;
+    }
     if(result.rms>1.) throw std::runtime_error("棋盘重投影误差超过 1 px。");
     return result;
 }
 
+BoardPose findEyeBoard(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch){
+    return detectBoard(off,cam,corners,pitch,true);
+}
+BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch){
+    return detectBoard(off,cam,corners,pitch,false);
+}
 BoardPose boardFromCorners(const std::vector<cv::Point2f>& pts,const CameraCalibration &cam,cv::Size corners,double pitch)
 {
     if(int(pts.size())!=corners.area()||pts.size()<9||!std::isfinite(pitch)||pitch<=0)
@@ -165,7 +179,7 @@ void checkDistinctLasers(const DualPose &pose)
 }
 
 namespace {
-cv::Vec4d fit(const std::vector<Cloud> &clouds,int omit)
+cv::Vec4d fit(const std::vector<Cloud> &clouds,int omit,bool *weak=nullptr)
 {
     cv::Vec3d mean{};
     int n=0;
@@ -179,7 +193,9 @@ cv::Vec4d fit(const std::vector<Cloud> &clouds,int omit)
             for(int a=0;a<3;++a)for(int b=0;b<3;++b)cov(a,b)+=d[a]*d[b]/n;
         }
     cv::Mat eig,axes;
-    if(!cv::eigen(cov,eig,axes) || eig.at<double>(1)<4)
+    if(!cv::eigen(cov,eig,axes)||!cv::checkRange(eig))throw std::runtime_error("无法求出光平面。");
+    if(weak)*weak=eig.at<double>(1)<4;
+    if(weak ? (eig.at<double>(1)<1.e-6||eig.at<double>(1)<=1.01*eig.at<double>(2)) : eig.at<double>(1)<4)
         throw std::runtime_error("采样近似共线，请改变棋盘距离和倾角。");
     cv::Vec3d normal(axes.at<double>(2,0),axes.at<double>(2,1),axes.at<double>(2,2));
     const double d=-normal.dot(mean);
@@ -229,6 +245,59 @@ static PlaneResult solveClouds(const std::vector<Cloud> &clouds,double reproj)
         throw std::runtime_error(QString("已选第 %1 组留出平面偏差 %2 mm，超出试验上限 1 mm。请复核配对、角色和条纹。")
             .arg(1+int(worst-out.omittedRms.begin())).arg(out.heldOutMax,0,'f',3).toStdString());
     }
+    return out;
+}
+
+PlaneResult trialPlane(const std::vector<Cloud>& clouds,double reprojection,QStringList &warnings)
+{
+    if(clouds.size()<2)throw std::runtime_error("需要至少 2 组不同位置的有效光条，请补拍一组不同距离的棋盘。");
+    PlaneResult out;
+    out.reprojectionMax=reprojection;out.poses=int(clouds.size());
+    for(const auto &c:clouds){
+        if(c.empty())throw std::runtime_error("缺少有效光条。");
+        out.points+=int(c.size());
+    }
+    bool weak=false;
+    out.plane=fit(clouds,-1,&weak);
+    if(weak)warnings<<"采样分布窄，建议拉开棋盘前后距离。";
+    if(out.poses<4)warnings<<"少于 4 组，仅供流程试算。";
+    double sum=0;
+    int unavailable=0;
+    bool narrow=false;
+    for(int i=0;i<out.poses;++i){
+        const auto &c=clouds[i];
+        sum+=errorSum(c,out.plane);
+        for(auto p:c){
+            const double scale=-out.plane[3]/(out.plane[0]*p[0]+out.plane[1]*p[1]+out.plane[2]*p[2]);
+            if(!std::isfinite(scale)||scale<=0)throw std::runtime_error("光平面无法与采样光线正向相交，请核对激光和配对。");
+        }
+        // Two stripes can define a plane, but one remaining stripe cannot validate it.
+        double residual=-1,depth=-1;
+        if(out.poses>=3){
+            try{
+                auto test=fit(clouds,i,&weak);narrow|=weak;
+                double error=0;
+                for(auto p:c){
+                    double scale=-test[3]/(test[0]*p[0]+test[1]*p[1]+test[2]*p[2]);
+                    if(!std::isfinite(scale)||scale<=0){error=-1;break;}
+                    error+=std::pow(p[2]*(scale-1),2);
+                }
+                if(std::isfinite(error)&&error>=0){
+                    depth=std::sqrt(error/c.size());
+                    residual=std::sqrt(errorSum(c,test)/c.size());
+                    out.heldOutMax=std::max(residual,out.heldOutMax);
+                }
+            }catch(const std::runtime_error&){ /* remaining poses cannot define a plane */ }
+        }
+        if(depth<0)++unavailable;
+        out.omittedRms.push_back(residual);out.depthRms.push_back(depth);
+    }
+    out.rms=std::sqrt(sum/out.points);
+    if(!std::isfinite(out.rms))throw std::runtime_error("无有效平面残差。");
+    if(unavailable)warnings<<QString("%1 组无法独立复核深度，表中显示为未复核。").arg(unavailable);
+    if(narrow)warnings<<"留出部分照片后采样接近共线，结果对拍摄位置敏感。";
+    if(out.heldOutMax>1.||out.rms>1.)warnings<<"平面偏差超过 1 mm，请检查配对和反光。";
+    if(*std::max_element(out.depthRms.begin(),out.depthRms.end())>1.)warnings<<"留出深度偏差超过 1 mm，建议补拍。";
     return out;
 }
 

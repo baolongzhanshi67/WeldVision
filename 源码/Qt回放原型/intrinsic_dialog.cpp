@@ -24,6 +24,7 @@ struct Shot {
     intrinsics::Corners points;
 };
 struct Outcome {
+    CalibrationReview review;
     intrinsics::Result result;
     QString error;
 };
@@ -169,8 +170,8 @@ private:
         browse.setEnabled(!folder.isEmpty());browse.setToolTip(folder);
         list.setEnabled(idle);load.setEnabled(idle);reset.setEnabled(idle&&!shots.empty());
         int n=0;for(int i=0;i<list.rowCount();++i)n+=chosen(i);
-        count.setText(QString("已选 %1 / %2 张   ·   至少 %3 张不同视角").arg(n).arg(list.rowCount()).arg(intrinsics::minViews));
-        compute.setEnabled(idle&&n>=intrinsics::minViews);
+        count.setText(QString("已选 %1 / %2 张   ·   试算至少 %3 张，建议 10 张以上").arg(n).arg(list.rowCount()).arg(intrinsics::trialViews));
+        compute.setEnabled(idle&&n>=intrinsics::trialViews);
     }
     void clearErrors(){
         QSignalBlocker block(list);
@@ -307,7 +308,7 @@ private:
         if(!ok)message(QString("第 %1 张  ").arg(row+1)+shots.back().reason,true);
         else if(running)message(QString("第 %1 张已保存并识别。请移动或倾斜棋盘，再拍下一张。").arg(row+1));
         else message(compute.isEnabled()?"已完成识别。请检查勾选的照片，再点「计算内参」。":
-                     "可用图不足 10 张，请补拍或继续导入不同视角的照片。");
+                     "可用图不足 3 张，请补拍或继续导入不同视角的照片。");
     }
     void review(int i){
         if(i<0||i>=int(shots.size())||running)return;
@@ -328,7 +329,7 @@ private:
         busy=true;sync();clearErrors();message("正在计算内参、镜头畸变与每张图的误差…");
         solver.setFuture(QtConcurrent::run([views=std::move(views),b=board(),mm=pitch.value(),sz=size,id=serial.text()]{
             Outcome out;
-            try{out.result=intrinsics::solve(views,b,mm,{sz.width(),sz.height()},id);}
+            try{out.result=intrinsics::solve(views,b,mm,{sz.width(),sz.height()},id,&out.review);}
             catch(const std::exception &e){out.error=QString::fromUtf8(e.what());}
             return out;
         }));
@@ -339,6 +340,9 @@ private:
         if(!out.error.isEmpty()){message(out.error,true);return;}
         const auto &r=out.result;
         auto fields=calibrationOutputFields(r.camera);
+        std::vector<int> selected;
+        for(int i=0;i<list.rowCount();++i)if(chosen(i))selected.push_back(i);
+        const auto notes=out.review.report(selected,fields);
         fields["columns"]=nx.value();fields["rows"]=ny.value();fields["square_mm"]=pitch.value();
         fields["rms_px"]=r.rms;fields["coverage_fraction"]=r.coverage;
         fields["warning"]=r.warning;
@@ -346,6 +350,12 @@ private:
         QJsonArray rows;
         {
             QSignalBlocker block(list);
+            for(auto it=out.review.skipped.cbegin();it!=out.review.skipped.cend();++it){
+                int i=selected.at(it.key());
+                list.item(i,0)->setCheckState(Qt::Unchecked);
+                list.item(i,3)->setText("排除");
+                list.item(i,3)->setToolTip(it.value());
+            }
             double maxError=-1;
             for(int i=0;i<list.rowCount();++i)if(chosen(i)){
                 double err=r.errors[rows.size()];
@@ -358,9 +368,9 @@ private:
         const auto &k=r.camera.intrinsic;
         auto summary=QString("采用 %1 张，方格 %2 mm，角点覆盖 %3%。\n整体重投影 RMS %4 px，误差最大为第 %5 张（%6 px）。")
             .arg(rows.size()).arg(pitch.value()).arg(qRound(r.coverage*100)).arg(number(r.rms)).arg(worst+1).arg(list.item(worst,3)->text());
-        if(!r.warning.isEmpty())summary+="\n"+r.warning;
+        sync();summary+=notes;
         message(summary,!r.warning.isEmpty());
-        if(r.rms>1.){list.selectRow(worst);message(summary+"\n整体误差超过 1 px，暂不保存。请复查或补拍。",true);return;}
+        if(r.rms>1.)list.selectRow(worst);
         QString info=summary+QString("\n焦距 fx %1   fy %2 px\n主点 cx %3   cy %4 px\n请核实相机 %5 及全部照片的对焦状态。像素误差不代表三维精度。")
             .arg(number(k(0,0)),number(k(1,1)),number(k(0,2)),number(k(1,2)),r.camera.serial);
         if(!previous.isEmpty())info+="\n应用前会备份当前标定。两路光平面和手眼均保留，内参有变化时请复核。";
