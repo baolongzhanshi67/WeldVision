@@ -1,5 +1,6 @@
 #include "base_sync.h"
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <opencv2/calib3d.hpp>
 #include <algorithm>
@@ -67,6 +68,7 @@ QString explanation(const QString &s){
     if(s=="clock_expired")return "相机时钟校准过期";
     if(s.startsWith("clock_"))return "相机时间异常";
     if(s=="disconnected")return "机器人断线，需重启本次任务";
+    if(s=="frame_identity")return "用户系号或示教器当前工具不符";
     if(s=="identity")return "控制器或工具号不符";
     if(s=="state")return "暂停或急停";
     if(s=="no_matrix")return "位姿读取失败";
@@ -89,8 +91,10 @@ void Session::open(const QString &dir){
         if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||(!header.isEmpty()&&!append(f,header)))
             ioError="无法写入 "+name;
     };
-    init(matches,"time_match.csv","index,frame_id,event,status,camera_ticks,camera_hz,host_receive_ns,anchor_tick,anchor_begin_ns,anchor_end_ns,target_ns,left_seq,left_ns,left_rtt_ns,right_seq,right_ns,right_rtt_ns,span_ms,alpha,output_ns,latency_ms,camera_x_mm,camera_y_mm,camera_z_mm,base_x_mm,base_y_mm,base_z_mm\n");
-    init(points,"base_points.csv","order,index,frame_id,event,target_ns,x_mm,y_mm,z_mm,coordinate_frame,output_ns,span_ms,latency_ms\n");
+    QByteArray header="index,frame_id,event,status,camera_ticks,camera_hz,host_receive_ns,anchor_tick,anchor_begin_ns,anchor_end_ns,target_ns,left_seq,left_ns,left_rtt_ns,right_seq,right_ns,right_rtt_ns,span_ms,alpha,output_ns,latency_ms,camera_x_mm,camera_y_mm,camera_z_mm,base_x_mm,base_y_mm,base_z_mm\n";
+    if(userIndex>=0)header.replace("base_","user_");
+    init(matches,"time_match.csv",header);
+    init(points,userIndex<0?"base_points.csv":"user_points.csv","order,index,frame_id,event,target_ns,x_mm,y_mm,z_mm,coordinate_frame,output_ns,span_ms,latency_ms\n");
     init(poses,"robot_sync.jsonl",{});
     opened=true;
     for(const auto &bytes:preRoll)if(!append(poses,bytes))ioError="无法写入 robot_sync.jsonl";
@@ -116,6 +120,10 @@ void Session::ingest(const QJsonObject &o,qint64 now){
     if(o["tool"].toInt()!=hand.tool||o["controller"].toString()!=hand.controller){
         disconnect("identity");return;
     }
+    if(o["matrix_user"].toInt(-1)!=userIndex||
+       (userIndex>=0&&(o["active_tool"].toInt(-1)!=hand.tool||o.contains("matrixError")))){
+        disconnect("frame_identity");return;
+    }
     if(begin<=0||end<begin||end>now+ms||(!history.empty()&&begin<=history.back().at)){
         history.clear();p.at=now;p.error="late_pose";
     }else{
@@ -123,7 +131,7 @@ void Session::ingest(const QJsonObject &o,qint64 now){
         if(bits<0||bits&6)p.error="state";
         else if(p.rtt>maxRoundTrip||now-end>150*ms||o["totalUs"].toInteger()>150000)p.error="late_pose";
         else{
-            try{p.matrix=eye::matrix(o["base_from_tool"]);}
+            try{p.matrix=eye::matrix(o[userIndex<0?"base_from_tool":"user_from_tool"]);}
             catch(const std::exception&){p.error="no_matrix";}
         }
     }
@@ -151,17 +159,17 @@ void Session::write(const Output &o){
         id(a.seq),id(a.at),id(a.rtt),id(b.seq),id(b.at),id(b.rtt),span,o.pose?n(o.ratio):QString(),
         id(o.emitted),lag};
     for(double c:{v.camera.x,v.camera.y,v.camera.z})row<<(v.probe?QString():n(c));
-    for(int i=0;i<3;++i)row<< (o.base?n((*o.base)[i]):QString());
+    for(int i=0;i<3;++i)row<< (o.point()?n((*o.point())[i]):QString());
     if(!append(matches,(row.join(',')+'\n').toUtf8())){ioError="无法写入 time_match.csv";return;}
-    if(o.base){
+    if(o.point()){
         QStringList xyz{QString::number(accepted+1),row[0],row[1],v.event,id(t.target),row[24],row[25],row[26],
-            "base",id(o.emitted),span,lag};
-        if(!append(points,(xyz.join(',')+'\n').toUtf8()))ioError="无法写入 base_points.csv";
+            userIndex<0?QString("base"):QString("user_%1").arg(userIndex),id(o.emitted),span,lag};
+        if(!append(points,(xyz.join(',')+'\n').toUtf8()))ioError="无法写入 "+QFileInfo(points).fileName();
     }
 }
 void Session::poll(qint64 now,const std::function<void(const Output&)> &receive){
     while(!queue.empty()){
-        Output r;r.input=queue.front();r.emitted=now;
+        Output r;r.userIndex=userIndex;r.input=queue.front();r.emitted=now;
         const auto &t=r.input.time;
         if(!ioError.isEmpty())r.status="write";
         else if(!ended.isEmpty())r.status=ended;
@@ -184,15 +192,18 @@ void Session::poll(qint64 now,const std::function<void(const Output&)> &receive)
                     const auto &v=r.input.camera;
                     try{
                         auto p=interpolate(a.matrix,b.matrix,r.ratio);
-                        if(!r.input.probe)r.base=eye::toBase(hand,p,hand.tool,hand.controller,{v.x,v.y,v.z});
+                        if(!r.input.probe){
+                            auto &xyz=userIndex<0?r.base:r.user;
+                            xyz=eye::toReference(hand,p,hand.tool,hand.controller,{v.x,v.y,v.z});
+                        }
                         r.pose=p;r.status="ok";
                     }catch(const std::exception &){r.status="no_matrix";}
                 }
             }
         }
         write(r);
-        if(!ioError.isEmpty()){r.status="write";r.base.reset();}
-        if(!r.input.probe){if(r.base)++accepted;else ++skipped;}
+        if(!ioError.isEmpty()){r.status="write";r.base.reset();r.user.reset();}
+        if(!r.input.probe){if(r.point())++accepted;else ++skipped;}
         queue.pop_front();
         receive(r);
     }

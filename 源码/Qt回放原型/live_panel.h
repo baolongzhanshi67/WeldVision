@@ -31,6 +31,17 @@ private:
     void selectOutputFolder();
     void editFitSettings(int line);
     void setupCalibration();
+    void setupPath(QGridLayout *grid);
+    QString importPath(const QString &file);
+    void selectPath(int index);
+    void applyRough(ExperimentSettings &settings) const;
+    QJsonArray paths;
+    QComboBox seamChoice;
+    QPushButton previousSeam,nextSeam,seamInfo;
+    QSpinBox pathUser;
+    std::array<double,6> manualDraft{};
+    int manualOutput=0;
+    bool usingPath=false,manualAutoEnd=false;
     void setupSync(QGridLayout *grid);
     bool beginBase(ExperimentSettings &settings);
     void submitBase(const ExperimentFrame &frame,bool candidate,int row);

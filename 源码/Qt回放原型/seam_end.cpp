@@ -20,10 +20,12 @@ bool EndConfig::valid() const {
     return std::isfinite(length)&&radius>=1&&radius<=100&&length>radius;
 }
 QJsonObject EndConfig::json() const {
-    return {{"coordinate_frame","base"},{"radius_mm",radius},{"missing_frames",lossFrames},
+    QJsonObject obj{{"coordinate_frame",userIndex<0?"base":"user"},{"radius_mm",radius},{"missing_frames",lossFrames},
             {"min_approach_mm",minApproach},{"min_scan_advance_mm",minAdvance},
             {"rough_start_mm",QJsonArray{start.x,start.y,start.z}},
             {"rough_end_mm",QJsonArray{end.x,end.y,end.z}}};
+    if(userIndex>=0)obj["user_index"]=userIndex;
+    return obj;
 }
 EndDetector::EndDetector(EndConfig settings):config(settings),goal(vec(settings.end)){
     direction=goal-vec(settings.start);
@@ -53,11 +55,12 @@ bool EndDetector::matched(const alignment::Output &s){
     if(confirmed()||!config.valid()||v.index<=ignoreThrough)return false;
     auto reject=[&](const QString &why){cancel(v.index,why);return false;};
     if(s.status!="ok"||!s.pose)return reject("位姿无效 · "+alignment::explanation(s.status));
+    if(s.userIndex!=config.userIndex)return reject("粗终点与测量点坐标系不一致");
     const bool continuous=previous.index&&adjacent(previous,v);
     previous=v;
     if(!v.probe){
-        if(!s.base||v.event!="track_stable")return reject("缺少稳定基座点");
-        const auto p=*s.base;
+        if(!s.point()||v.event!="track_stable")return reject("缺少稳定点");
+        const auto p=*s.point();
         if(!continuous||missing||(!path.empty()&&(p-path.back()).dot(direction)<-.5))path.clear();
         missing=0;
         path.push_back(p);
@@ -75,7 +78,7 @@ bool EndDetector::matched(const alignment::Output &s){
     if(path.size()<3||travel<minApproach)return reject("向粗终点前进的证据不足");
     // Test continued scan motion using the same tool-relative reference.
     // It is never recorded as a measured weld point.
-    const auto &p=*point->base;
+    const auto &p=*point->point();
     const auto reference=point->pose->inv(cv::DECOMP_SVD)*cv::Vec4d(p[0],p[1],p[2],1.);
     const auto moved=(*s.pose)*reference;
     const double advance=(cv::Vec3d(moved[0],moved[1],moved[2])-p).dot(direction);
@@ -85,8 +88,9 @@ bool EndDetector::matched(const alignment::Output &s){
     if(missing<lossFrames)return false;
     if(advance<minAdvance)return reject("折点消失后未继续向前扫描");
     const auto &last=point->input;
-    note=QString("自动确认终点 · 第 %1 帧末点，第 %2 帧确认 · 基座 XYZ (%3, %4, %5) mm · 距粗终点 %6 mm")
-        .arg(last.index).arg(v.index).arg(p[0],0,'f',3).arg(p[1],0,'f',3).arg(p[2],0,'f',3).arg(distance,0,'f',2);
+    note=QString("自动确认终点 · 第 %1 帧末点，第 %2 帧确认 · %7 XYZ (%3, %4, %5) mm · 距粗终点 %6 mm")
+        .arg(last.index).arg(v.index).arg(p[0],0,'f',3).arg(p[1],0,'f',3).arg(p[2],0,'f',3).arg(distance,0,'f',2)
+        .arg(config.userIndex<0?QString("基座"):QString("用户系 %1").arg(config.userIndex));
     result={{"event","auto_end"},{"index",last.index},{"frame_id",qint64(last.deviceId)},
             {"target_ns",last.time.target},{"confirmation_index",v.index},{"confirmation_frame_id",qint64(v.deviceId)},
             {"confirmation_target_ns",v.time.target},{"output_ns",s.emitted},{"distance_mm",distance},
@@ -97,7 +101,8 @@ bool EndDetector::matched(const alignment::Output &s){
 QJsonObject EndDetector::record() const {
     auto obj=result;
     obj["confirmed"]=confirmed();obj["summary"]=note;
-    obj["settings"]=config.json();obj["coordinate_frame"]="base";
+    obj["settings"]=config.json();obj["coordinate_frame"]=config.userIndex<0?"base":"user";
+    if(config.userIndex>=0)obj["user_index"]=config.userIndex;
     obj["motion_control"]=false;
     if(!confirmed())obj["event"]="unconfirmed";
     return obj;

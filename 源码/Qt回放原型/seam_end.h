@@ -7,6 +7,7 @@ constexpr double minApproach=1., minAdvance=.5;
 struct EndConfig {
     ScanPosition start{},end{};
     double radius=10.;
+    int userIndex=-1;
     bool valid() const;
     QJsonObject json() const;
 };
@@ -30,7 +31,7 @@ private:
     std::deque<cv::Vec3d> path;
     std::optional<alignment::Output> point;
     alignment::Observation previous{};
-    QString note="等待连续稳定基座点";
+    QString note="等待连续稳定点";
     QJsonObject result;
     double distance=0.,travel=0.;
 };

@@ -8,6 +8,7 @@ void LivePanel::setupSync(QGridLayout *grid)
     auto *bar=new QHBoxLayout;
     outputMode.setObjectName("baseMode");
     outputMode.addItems({"相机坐标 / 像素","基座坐标 · 相机时钟","基座坐标 · 收帧估算"});
+    advance.setMinimumWidth(135);
     advance.setObjectName("baseAdvance");
     advance.setRange(-250,250);advance.setDecimals(1);advance.setSuffix(" ms");
     advance.setToolTip("匹配时刻 = 图像时刻 − 补偿。正数向前找位姿。仅按实测调整。");
@@ -15,13 +16,22 @@ void LivePanel::setupSync(QGridLayout *grid)
     baseHint.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     baseHint.setStyleSheet("color:#12687a;font-weight:600;");
     bar->addWidget(new QLabel("输出"));bar->addWidget(&outputMode);
+    pathUser.setRange(0,128);
+    pathUser.setMinimumWidth(155);
+    pathUser.setPrefix("用户系号 ");
+    pathUser.setToolTip("核对现场全局坐标系编号，与粗定位和手眼标定保持一致。只读查询。");
+    bar->addWidget(&pathUser);
     bar->addWidget(new QLabel("时间补偿"));bar->addWidget(&advance);
     bar->addWidget(&baseHint,1);
     grid->addLayout(bar,2,0,1,8);
     auto refresh=[this]{
-        advance.setEnabled(outputMode.currentIndex()!=0);
-        baseHint.setText(QStringList{"不需要连接机械臂","优先使用 · 需相机支持时间戳锁存","仅台架估算 · 含传输延迟"}[outputMode.currentIndex()]);
-        baseHint.setToolTip("默认只在本机记录。可在轨迹发送页单次启用。机器人时刻用位姿查询中点估计。");
+        const int index=outputMode.currentIndex();
+        pathUser.setVisible(index>=3);
+        advance.setEnabled(index!=0);
+        baseHint.setText(QStringList{"不需要连接机械臂","优先使用 · 需相机支持时间戳锁存","仅台架估算 · 含传输延迟","用户系 · 仅本机记录，请核对用户系号","用户系估算 · 仅本机记录，请核对用户系号"}[index]);
+        if(usingPath&&index<3)baseHint.setText("粗点为用户系 · 自动终点需选用户系输出");
+        baseHint.setToolTip(index>=3?"核对用户系编号与粗定位一致。用户系点只记录到本机 user_points.csv。":
+            "默认只在本机记录。可在轨迹发送页单次启用基座坐标发送。机器人时刻用位姿查询中点估计。");
     };
     connect(&outputMode,&QComboBox::currentIndexChanged,this,refresh);
     refresh();
@@ -34,20 +44,23 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
     if(!profile&&outputMode.currentIndex()==0)return true;
     auto fail=[&](QString txt){notify(txt,Severity::Warning);baseHint.setText("未启动 · 查看提示");return false;};
     if(!cfg.calibration||!cfg.calibration->plane||!cfg.calibration->eye||cfg.calibration->serial!=cfg.serial)
-        return fail("基座输出需要匹配当前相机的内参、本侧光平面和手眼标定。");
+        return fail("机器人坐标输出需要匹配当前相机的内参、本侧光平面和手眼标定。");
     if(!robotPanel->online())return fail("请先到「机器人通信」连接并读取新松位姿。");
     const auto &eye=*cfg.calibration->eye;
     if(eye.tool!=robotPanel->toolNumber()||eye.controller!=robotPanel->controller())
-        return fail("控制器或工具号与手眼标定不符，未启动基座输出。");
+        return fail("控制器或工具号与手眼标定不符，未启动机器人坐标输出。");
     if(robotPanel->interval()>350)return fail("读取间隔过长，请断开后设置 200–350 ms 再连接。");
-    cfg.timeSource=profile?alignment::Source::CameraClock:alignment::Source(outputMode.currentIndex());
+    const int index=outputMode.currentIndex();
+    if(!profile&&((index>=3)!=(cfg.outputUser>=0)))
+        return fail("请重新选择输出坐标系。");
+    cfg.timeSource=(profile||index==1||index==3)?alignment::Source::CameraClock:alignment::Source::Arrival;
     cfg.advanceNs=profile?0:qRound64(advance.value()*alignment::ms);
-    baseSession=std::make_unique<alignment::Session>(eye);
-    if(!profile)transfer->begin(cfg);
+    baseSession=std::make_unique<alignment::Session>(eye,cfg.outputUser);
+    if(!profile&&cfg.outputUser<0)transfer->begin(cfg);
     receivedIndex=0;
     if(cfg.automaticEnd){
         endDetector=std::make_unique<seam::EndDetector>(*cfg.automaticEnd);
-        log->add("终点确认",QString("自动终点 · 基座系，半径 %1 mm，连续 %2 帧复核").arg(cfg.automaticEnd->radius).arg(seam::lossFrames));
+        log->add("终点确认",QString("自动终点 · %1，半径 %2 mm，连续 %3 帧复核").arg(baseSession->frameName()).arg(cfg.automaticEnd->radius).arg(seam::lossFrames));
     }
     lastSyncState.clear();
     robotPanel->onMatrix=[this](const QJsonObject &o){
@@ -68,7 +81,8 @@ bool LivePanel::beginBase(ExperimentSettings &cfg)
         syncStatus("disconnected");
         pollBase();
     };
-    robotPanel->requestMatrices(true);
+    if(cfg.outputUser>=0)robotPanel->requestEyeMatrices(cfg.outputUser);
+    else robotPanel->requestMatrices(true);
     syncTimer.start();
     baseHint.setText("等待前后位姿 · 只读");
     log->add("时间匹配",QString("%1  ·  工具 %2  ·  补偿 %3 ms  ·  位姿查询中点估计")
@@ -81,14 +95,14 @@ void LivePanel::syncStatus(const QString &code)
     lastSyncState=code;
     const auto reason=alignment::explanation(code);
     if(code!="ok")baseHint.setText("暂停出点 · "+reason);
-    log->add("时间匹配",code=="ok"?"已匹配前后位姿，输出基座坐标":reason,
+    log->add("时间匹配",code=="ok"?"已匹配前后位姿，输出"+baseSession->frameName()+"坐标":reason,
              code=="ok"?Severity::Info:Severity::Warning);
 }
 void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
 {
     if(!baseSession)return;
     baseSession->open(f.resultFolder);
-    transfer->openLog(f.resultFolder);
+    if(baseSession->userIndex<0)transfer->openLog(f.resultFolder);
     if(!f.time.error.isEmpty())syncStatus(f.time.error);
     if(endDetector&&!markEndRequested&&!stopRequested){
         receivedIndex=f.index;
@@ -131,35 +145,36 @@ void LivePanel::pollBase()
                 const int last=endDetector->record()["index"].toInt();
                 for(int i=trajectory.rowCount()-1;i>=0;--i)
                     if(trajectory.item(i,0)->data(Qt::UserRole).toInt()==last){
-                        trajectory.item(i,6)->setText("自动终点 · 基座");
+                        trajectory.item(i,6)->setText("自动终点 · "+baseSession->frameName());
                         break;
                     }
             }else if(f.probe&&f.index==receivedIndex)log->add("终点确认",endDetector->state());
         }
         if(f.probe)return;
         QString text=alignment::explanation(o.status);
-        if(o.base){
-            transfer->sendPoint(o);
+        const auto &xyz=o.point();
+        if(xyz){
+            if(o.base)transfer->sendPoint(o);
             const double span=double(o.right.at-o.left.at)/alignment::ms;
             const double lag=double(o.emitted-f.time.target)/alignment::ms;
             text=QString("%1 · %2").arg(f.event=="start"?"起点":f.event=="manual_end"?"标记终点":"跟踪",
-                outputMode.currentIndex()==1?"基座":"基座估算");
-            baseHint.setText(QString("基座 %1 点  ·  跳过 %2  ·  位姿间隔 %3 ms  ·  延迟 %4 ms")
-                .arg(baseSession->accepted).arg(baseSession->skipped).arg(span,0,'f',0).arg(lag,0,'f',0));
+                baseSession->frameName()+((outputMode.currentIndex()==2||outputMode.currentIndex()==4)?"估算":""));
+            baseHint.setText(QString("%5 %1 点  ·  跳过 %2  ·  位姿间隔 %3 ms  ·  延迟 %4 ms")
+                .arg(baseSession->accepted).arg(baseSession->skipped).arg(span,0,'f',0).arg(lag,0,'f',0).arg(baseSession->frameName()));
             if(f.event=="start")
-                log->add("时间匹配",QString("起点帧 %1 · 基座 XYZ (mm)  %2  %3  %4")
-                    .arg(f.deviceId).arg((*o.base)[0],0,'f',3).arg((*o.base)[1],0,'f',3).arg((*o.base)[2],0,'f',3));
+                log->add("时间匹配",QString("起点帧 %1 · %5 XYZ (mm)  %2  %3  %4")
+                    .arg(f.deviceId).arg((*xyz)[0],0,'f',3).arg((*xyz)[1],0,'f',3).arg((*xyz)[2],0,'f',3).arg(baseSession->frameName()));
         }
         for(int i=trajectory.rowCount()-1;i>=0;--i){
             if(trajectory.item(i,0)->data(Qt::UserRole).toInt()!=f.index)continue;
             trajectory.item(i,6)->setText(text);
-            if(o.base)for(int k=0;k<3;++k)trajectory.item(i,k+3)->setText(QString::number((*o.base)[k],'f',3));
+            if(xyz)for(int k=0;k<3;++k)trajectory.item(i,k+3)->setText(QString::number((*xyz)[k],'f',3));
             break;
         }
     });
     if(!baseSession->ioError.isEmpty()){
         if(mode==ExperimentMode::Cloud)stopRequested=true;
-        else transfer->fail("基座记录写入失败");
+        else transfer->fail("坐标记录写入失败");
         syncStatus("write");
     }
     if(finishing&&!baseSession->pending()){
@@ -181,7 +196,7 @@ void LivePanel::endBase(ExperimentSummary &result)
         baseHint.setText("立焊采集已结束 · 查看立焊点云页");
         return;
     }
-    const auto summary=QString("基座输出 %1 点，未匹配 %2 点").arg(s.accepted).arg(s.skipped);
+    const auto summary=QString("%3输出 %1 点，未匹配 %2 点").arg(s.accepted).arg(s.skipped).arg(s.frameName());
     baseHint.setText(summary);
     result.message+="  "+summary+"。";
     if(s.skipped||!s.accepted){
@@ -210,6 +225,6 @@ void LivePanel::endBase(ExperimentSummary &result)
         if(endDetector->confirmed())endEvent=endDetector->record();
         endDetector.reset();
     }
-    transfer->finish(result,endEvent,markEndRequested,stopRequested);
+    if(s.userIndex<0)transfer->finish(result,endEvent,markEndRequested,stopRequested);
     baseSession.reset();
 }

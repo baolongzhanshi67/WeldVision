@@ -24,6 +24,7 @@ add_executable(WeldReplay WIN32
     trajectory_link.cpp
     live_experiment.cpp
     live_panel.cpp
+    path_panel.cpp
     cloud_panel.cpp
     vertical_cloud.cpp
     profiles.cpp

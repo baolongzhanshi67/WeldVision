@@ -6,6 +6,7 @@
 #include "calibration_parts.h"
 #include "base_sync.h"
 #include "seam_end.h"
+#include "welding_path.h"
 #include "trajectory_link.h"
 #include <QNetworkProxy>
 #include <QJsonDocument>
@@ -233,6 +234,27 @@ static void testTrajectoryLink()
 }
 
 
+static void testWeldingPath()
+{
+    QJsonObject a{{"seam_id",8},{"start_point",QJsonArray{1.123456789,2,3}},{"end_point",QJsonArray{100,2,3}},
+                  {"direction",QJsonArray{1,0,0}},{"weld_position",QJsonArray{0}},{"angle_deg",QJsonArray{-354.6}},
+                  {"start_angle",QJsonArray{0}},{"end_angle",QJsonArray{1}}};
+    auto b=a;b["seam_id"]=3;b["weld_position"]=QJsonArray{2};
+    auto bytes=[](QJsonArray paths){return QJsonDocument(QJsonObject{{"path",paths}}).toJson();};
+    QJsonArray rows;
+    const QJsonArray expected{a,b};
+    require(welding::parsePath("\xef\xbb\xbf"+bytes(expected),rows).isEmpty()&&rows==expected,"path order and precision");
+    for(const auto &data:{QByteArray("{"),bytes({}),bytes({a,a}),bytes({a,0})})
+        require(!welding::parsePath(data,rows).isEmpty()&&rows==expected,"bad path must not replace list");
+    const QJsonObject bad{{"seam_id",2.5},{"start_point",QJsonArray{1,2}},{"end_point",QJsonArray{1,2,-100001}},
+        {"direction",QJsonArray{0,0,0}},{"weld_position",QJsonArray{3}},{"angle_deg",QJsonArray{"0"}},
+        {"start_angle",QJsonArray{0,1}},{"end_angle",QJsonArray{.3}}};
+    for(auto it=bad.begin();it!=bad.end();++it){
+        auto invalid=b;invalid[it.key()]=it.value();
+        require(welding::parsePath(bytes({a,invalid}),rows).contains(it.key())&&rows==expected,"path field validation");
+    }
+}
+
 static void testSeamEnd()
 {
     using namespace alignment;
@@ -282,6 +304,18 @@ static void testSeamEnd()
     require(!d.matched(frame(11,true,15)),"end only once");
     QTemporaryDir temp;
     require(d.save(temp.path())&&seam::recordedEnd(temp.path()).contains("第 5 帧末点"),"saved seam end");
+    auto global=config;global.userIndex=17;
+    for(int mismatch:{0,4,9}){
+        seam::EndDetector user(global);
+        for(int i=1;i<=10;++i){
+            auto o=frame(i,i>5,i+4);
+            if(i!=mismatch){o.userIndex=17;o.user=o.base;o.base.reset();}
+            user.observe(i,i<=5,i>5);
+            user.matched(o);
+        }
+        require(user.confirmed()==(mismatch==0)&&user.record()["user_index"]==17&&
+                user.record()["coordinate_frame"]=="user","end requires matching reference even for probes");
+    }
     seam::EndDetector late(config);
     for(int i=1;i<=10;++i)late.observe(i,i<=5,i>5);
     late.observe(11,false,false);
@@ -335,6 +369,30 @@ static void testBaseSync()
     s.ingest(second,t+202*ms);s.poll(t+202*ms,receiver);
     require(events.size()==2&&events[0].base&&events[1].base&&events[0].ratio==.5&&events[1].ratio==.75&&
             cv::norm(*events[0].base-cv::Vec3d(5,0,400))<.00001,"ordered interpolation across +/-180 and TCP offset");
+    {
+        QTemporaryDir dest;
+        Session u(hand,17);
+        u.open(dest.path());
+        auto inUser=[](QJsonObject o){
+            o["matrix_user"]=17;o["active_tool"]=7;
+            o["user_from_tool"]=o.take("base_from_tool");
+            return o;
+        };
+        u.ingest(inUser(first),t+ms);u.ingest(inUser(second),t+202*ms);
+        u.submit(observation(1,100));
+        Output value;
+        u.poll(t+202*ms,[&](auto &o){value=o;});
+        require(value.userIndex==17&&!value.base&&value.user&&cv::norm(*value.user-cv::Vec3d(5,0,400))<.00001,"user interpolation");
+        QFile file(dest.filePath("user_points.csv"));
+        require(!QFile::exists(dest.filePath("base_points.csv"))&&file.open(QIODevice::ReadOnly)&&file.readAll().contains(",user_17,"),"separate user output");
+        for(QString key:{"active_tool","matrix_user"}){
+            Session bad(hand,17);
+            auto m=inUser(first);m[key]=18;bad.ingest(m,t+ms);
+            require(bad.lastFault=="frame_identity","reject different user or active tool");
+        }
+        Session base(hand);base.ingest(inUser(first),t+ms);
+        require(base.lastFault=="frame_identity","no user matrix for base");
+    }
     auto probe=observation(3,180);probe.probe=true;probe.event="end_probe";
     s.submit(probe);s.poll(t+203*ms,receiver);
     require(events.back().pose&&!events.back().base&&s.accepted==2&&s.skipped==0,"probe has pose only");
@@ -780,7 +838,9 @@ int main(int argc, char **argv)
     testDualPlanes();
     testHandEye();
     testBaseSync();
+    testWeldingPath();
     testSeamEnd();
+    log << "Welding path, user frame and end checks passed" << Qt::endl;
     testTrajectoryLink();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");
     cv::Mat bars(720,1280,CV_8U,cv::Scalar(0));

@@ -140,6 +140,11 @@ public:
             {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
             {"rough_start_used_for_control", false}
         };
+        if(!settings.importedSeam.isEmpty()){
+            details["rough_coordinate_frame"]="user";
+            details["seam_id"]=settings.importedSeam["seam_id"];
+            details["rough_seam"]=settings.importedSeam;
+        }else if(tracking||settings.mode==ExperimentMode::FindStart)details["rough_coordinate_frame"]="base";
         if(settings.mode==ExperimentMode::Cloud)details["mode"]="vertical_tracking_laser";
         if(settings.automaticEnd)details["automatic_end"]=settings.automaticEnd->json();
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
@@ -147,12 +152,14 @@ public:
             details["region_policy"]="independent";
         if(settings.timeSource!=alignment::Source::CameraOnly){
             auto fields=calibrationOutputFields(*settings.calibration);
-            details["base_output"]=QJsonObject{
+            QJsonObject output{
                 {"calibration",fields},{"frame_clock",settings.timeSource==alignment::Source::CameraClock?"timestamp_latch":"host_arrival_estimate"},
                 {"advance_ns",settings.advanceNs},{"pose_clock","ReadPOSE2_host_midpoint"},
                 {"host_clock","steady_ns"},{"max_pose_interval_ns",alignment::maxSpan},
                 {"max_matrix_rtt_ns",alignment::maxRoundTrip},{"max_age_ns",alignment::maxAge},
                 {"motion_control",false},{"hardware_synced",false}};
+            if(settings.outputUser>=0)output["user_index"]=settings.outputUser;
+            details[settings.outputUser<0?"base_output":"user_output"]=output;
         }
         QSaveFile setup(QDir(folder).filePath("experiment.json"));
         const auto bytes = QJsonDocument(details).toJson();
@@ -292,7 +299,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             throw std::runtime_error("标定文件的相机序列号与所选设备不一致。");
         if(settings.timeSource!=alignment::Source::CameraOnly&&
            ((!analyze&&!cloud)||!settings.calibration||!settings.calibration->eye||!settings.calibration->plane))
-            throw std::runtime_error("输出基座点需要本侧光平面和手眼标定。");
+            throw std::runtime_error("输出机器人坐标需要本侧光平面和手眼标定。");
         loadGalaxyRuntime();
         GalaxySession session;
         // Refresh the SDK device list in the session that will open the camera.
@@ -326,7 +333,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
             return frameClock.sample(best,tickHz);
         };
         if(settings.timeSource==alignment::Source::CameraClock&&(!tickHz||!latch(3)))
-            throw std::runtime_error("相机时钟无法锁存，未启用基座输出。检查设备支持与网络，台架可手动选收帧估算。");
+            throw std::runtime_error("相机时钟无法锁存，未启用机器人坐标输出。检查设备支持与网络，台架可手动选收帧估算。");
         if (!findStart) {
             operation = "创建实验记录";
             files.open(settings, tickHz);

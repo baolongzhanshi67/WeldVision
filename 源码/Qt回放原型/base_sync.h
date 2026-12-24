@@ -50,6 +50,9 @@ struct Output {
     Pose left,right;
     double ratio=0;
     qint64 emitted=0;
+    int userIndex=-1;
+    std::optional<cv::Vec3d> user;
+    const std::optional<cv::Vec3d> &point() const {return userIndex<0?base:user;}
 };
 QString explanation(const QString &status);
 eye::Pose interpolate(const eye::Pose &a,const eye::Pose &b,double alpha);
@@ -65,7 +68,9 @@ class Session {
     void write(const Output &out);
     void record(QJsonObject o);
 public:
-    explicit Session(const HandEye &v):hand(v){}
+    const int userIndex;
+    QString frameName() const {return userIndex<0?QString("基座"):QString("用户系 %1").arg(userIndex);}
+    explicit Session(const HandEye &v,int user=-1):hand(v),userIndex(user){}
     void open(const QString &dir);
     void ingest(const QJsonObject &raw,qint64 now);
     void disconnect(QString why="disconnected");

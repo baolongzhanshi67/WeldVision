@@ -228,14 +228,11 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     heading(6,"图像与记录");
     imageCount.setRange(1, 5000);
     imageCount.setValue(30);
-    trackingLimit.setRange(0, 100000);
-    trackingLimit.setSpecialValueText("手动停止");
     trackingImages.setText("保存识别原图");
     trackingImages.setToolTip("勾选后保存每一帧原图，包括漏检帧，供回放核对。");
     addField(devices, 7, 0, "存图张数", imageCount);
-    addField(devices, 7, 2, "跟踪帧数", trackingLimit);
     imageCount.setToolTip("仅用于「采集图像」，与跟踪帧数独立。");
-    devices->addWidget(&trackingImages, 8, 0, 1, 4);
+    devices->addWidget(&trackingImages, 7, 2, 1, 2);
 
 
     outputFolder.setText(QDir::toNativeSeparators(defaultExperimentFolder()));
@@ -291,14 +288,16 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     grid->addWidget(&entryState,0,7);
     auto *endBar=new QHBoxLayout;
     autoEnd.setText("自动终点");
-    autoEnd.setToolTip("仅实时跟踪使用。填写基座系粗起终点，选基座输出。进入半径且向前扫描，条纹可见但连续 5 帧无折点，确认后结束采集。");
+    autoEnd.setToolTip("仅实时跟踪使用。手动输入用基座输出，导入直线焊道用用户系输出。进入半径且向前扫描，条纹可见但连续 5 帧无折点，确认后结束采集。");
     endRadius.setRange(1,100);endRadius.setDecimals(1);endRadius.setValue(10);endRadius.setSuffix(" mm");
-    endRadius.setToolTip("最后稳定基座点与粗终点的三维距离上限。按粗定位误差设置。");
+    endRadius.setToolTip("最后稳定点与粗终点的三维距离上限。按粗定位误差设置。");
+    endRadius.setMinimumWidth(130);
     endRadius.setEnabled(false);
     connect(&autoEnd,&QCheckBox::toggled,&endRadius,&QDoubleSpinBox::setEnabled);
     endBar->addWidget(&autoEnd);endBar->addWidget(new QLabel("半径"));endBar->addWidget(&endRadius);
     grid->addLayout(endBar,1,7);
     setupSync(grid);
+    setupPath(grid);
     run->addWidget(taskInputs);
     auto *actions = new QHBoxLayout;
     seek.setText("起点精定位（5 秒）");
@@ -1007,8 +1006,7 @@ void LivePanel::start(ExperimentMode requested)
         if (settings.calibration)
             settings.calibration->plane = parts.planes[line];
     }
-    settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
-    settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
+    if(analyze)applyRough(settings);
     if(requested==ExperimentMode::Cloud){
         if(!transfer->canRun(0)){
             notify("立焊点云只记录数据，请先在轨迹发送页断开发送。",Severity::Warning);
@@ -1021,15 +1019,27 @@ void LivePanel::start(ExperimentMode requested)
         cloud->started();
     }
     if(requested==ExperimentMode::Track&&autoEnd.isChecked()){
-        settings.automaticEnd=seam::EndConfig{settings.rough,settings.roughEnd,endRadius.value()};
+        if(usingPath&&settings.importedSeam["weld_position"].toArray().first().toInt()==2){
+            notify("圆弧焊不能按起终点直线判断方向。请取消自动终点，按需手动标记。",Severity::Warning);
+            return;
+        }
+        if(usingPath&&settings.outputUser<0){
+            notify("导入的粗终点在用户系。请选择用户系输出，核对用户系号，或取消自动终点。",Severity::Warning);
+            return;
+        }
+        settings.automaticEnd=seam::EndConfig{settings.rough,settings.roughEnd,endRadius.value(),settings.outputUser};
         if(!settings.automaticEnd->valid()){
-            notify("请填写同一基座系的粗起点和粗终点，两点距离应大于终点半径。",Severity::Warning);
+            notify("请填写同一坐标系的粗起点和粗终点，两点距离应大于终点半径。",Severity::Warning);
             return;
         }
         if(!outputMode.currentIndex()){
             notify("自动终点需要基座坐标输出。仅调试图像时请取消勾选。",Severity::Warning);
             return;
         }
+    }
+    if(analyze&&settings.outputUser>=0&&!transfer->canRun(0)){
+        notify("用户系结果只在本机记录，请先到「轨迹发送」断开发送。",Severity::Warning);
+        return;
     }
     if(analyze&&!transfer->canRun(outputMode.currentIndex())){
         notify("请先等待发送就绪并选择基座坐标输出。仅做视觉试验可到「轨迹发送」断开。",Severity::Warning);
@@ -1172,7 +1182,7 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     if (!frame.review.isEmpty()) {
         const auto note=QString("帧 %1 · ").arg(frame.index)+reviewLabel(frame.review);
         if(endDetector&&frame.review=="end_review")
-            log->add("终点确认","视觉连续 5 帧未检出折点，结合基座位置和运动复核。");
+            log->add("终点确认","视觉连续 5 帧未检出折点，结合机器人位姿和运动复核。");
         else log->add(module(),note,frame.review=="reacquired"?Severity::Info:Severity::Warning);
         if(!endDetector&&(frame.review=="end_review" || frame.review=="reacquired"))status.setText(note);
     }

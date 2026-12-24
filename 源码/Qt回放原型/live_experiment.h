@@ -35,6 +35,8 @@ struct ExperimentSettings
     std::optional<CameraCalibration> calibration;
     ScanPosition rough{0, 0, 0};
     ScanPosition roughEnd{0, 0, 0};
+    QJsonObject importedSeam;
+    int outputUser=-1;
     std::optional<seam::EndConfig> automaticEnd;
 };
 

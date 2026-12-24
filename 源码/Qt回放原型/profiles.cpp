@@ -52,14 +52,17 @@ QJsonObject LivePanel::snapshot() const
     QJsonArray lines,origin,end;
     for(const auto &f:fit)
         lines.append(QJsonArray{f.firstColumn,f.firstRow,f.endColumn,f.endRow,0,f.minPeak});
-    for(int i=0;i<3;++i){origin.append(rough[i].value());end.append(roughEnd[i].value());}
+    for(int i=0;i<3;++i){
+        origin.append(usingPath?manualDraft[i]:rough[i].value());
+        end.append(usingPath?manualDraft[i+3]:roughEnd[i].value());
+    }
     QJsonObject data{{"format","WeldVision/1"},{"camera",preferredCamera},{"fps",fps.value()},
         {"manual",manualExposure.isChecked()},{"exposure",exposure.value()},{"gain",gain.value()},
         {"saveImages",trackingImages.isChecked()},{"imageCount",imageCount.value()},{"limit",trackingLimit.value()},
         {"rough",origin},{"end",end},{"lines",lines},{"roiSerial",regionCameraSerial},
         {"width",regionImageSize.width()},{"height",regionImageSize.height()},{"calibration",QJsonValue::Null}};
-    data["autoEnd"]=autoEnd.isChecked();data["endRadiusMm"]=endRadius.value();
-    data["outputMode"]=outputMode.currentIndex();
+    data["autoEnd"]=usingPath?manualAutoEnd:autoEnd.isChecked();data["endRadiusMm"]=endRadius.value();
+    data["outputMode"]=usingPath?manualOutput:outputMode.currentIndex();
     data["timeAdvanceMs"]=advance.value();
     if(parts.has(CalibrationParts::All))data["calibration"]=parts.fields();
     return data;
@@ -150,6 +153,7 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
             log->add("参数","已忽略旧版固定基座和手动模式设置，起点将自动判断。");
         preferredCamera=selected.isEmpty()?d["camera"].toString():selected;
         parts=std::move(loaded);fit=options;
+        seamChoice.setCurrentIndex(0);
         autoEnd.setChecked(d["autoEnd"].toBool());endRadius.setValue(d["endRadiusMm"].toDouble(10));
         outputMode.setCurrentIndex(d["outputMode"].toInt());
         advance.setValue(d["timeAdvanceMs"].toDouble());
