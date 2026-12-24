@@ -222,7 +222,8 @@ bool secondTurn(const cv::Mat &gray, PixelPoint p, double slope, double minPeak)
 
 // A stripe may bend at the top edge of a plate and then again at the
 // fillet. Estimate each arm locally, excluding the glare at the vertex.
-// Keep the old global/boxed thresholds for weak, broken and vertical stripes.
+// Near a vertical lower arm the sign of dx/dy is not a useful constraint.
+// Verify the inclined upper arm in both the profile and the intensity data.
 JointFit inclinedCorner(const cv::Mat &gray, const cv::Mat &image, const FitOptions &box,
                         const std::vector<PixelPoint> &points)
 {
@@ -249,14 +250,15 @@ JointFit inclinedCorner(const cv::Mat &gray, const cv::Mat &image, const FitOpti
                 return (q.u-p.u)/(q.v-p.v);
             };
             const auto a=slope(first,upEnd),b=slope(loBegin,last);
-            if(a*b<=0 || std::abs(a-b)<.085 || std::min(std::abs(a),std::abs(b))<.19)continue;
+            if(std::abs(a-b)<.085 || std::abs(a)<.16)continue;
             const auto top=fitLine(first,upEnd),bottom=fitLine(loBegin,last);
             if(!top || !bottom || std::min(top->coverage,bottom->coverage)<.83)continue;
             const auto m=top->slope,n=bottom->slope;
-            if(m*n<=0 || std::min(std::abs(m),std::abs(n))<.25 ||
-               std::max(std::abs(m),std::abs(n))>1.5 || box.lowerSlopeSign*n<0)continue;
+            const bool upright=std::abs(n)<=.25 && std::abs(m)>.18;
+            if(!upright && (m*n<=0 || std::min(std::abs(m),std::abs(n))<.25))continue;
+            if(std::max(std::abs(m),std::abs(n))>1.5 || box.lowerSlopeSign*n<0)continue;
             const double angle=std::abs(std::atan(m)-std::atan(n))*180/CV_PI;
-            if(angle<6 || angle>24)continue;
+            if(angle<6 || angle>(upright?65:24))continue;
             const double error=std::max(top->rmse,bottom->rmse);
             if(error>std::min(1.35,span*.009) || std::abs(m-n)*span<12*error)continue;
             const double v=(bottom->intercept-top->intercept)/(m-n),u=m*v+top->intercept;
@@ -298,6 +300,38 @@ JointFit inclinedCorner(const cv::Mat &gray, const cv::Mat &image, const FitOpti
     return best;
 }
 
+
+// A weaker, nearly upright branch below the corner may be hidden by a
+// brighter reflection. Check for an independent ridge through the same
+// vertex, separated by a dark gap. A broad bright stripe alone is not a fork.
+bool forkBelow(const cv::Mat &gray,const FitOptions &box,const JointFit &fit)
+{
+    if(!fit.point || !box.endColumn || std::abs(fit.upperSlope)<.18)return false;
+    // On a conventional diagonal a faint reflection across the steel face
+    // is common. Extend the fork check only for the new upright geometry.
+    const bool upright=std::abs(fit.lowerSlope)<=.25;
+    if(!upright && (fit.angleDeg<15 || fit.upperSlope*fit.lowerSlope>=0))return false;
+    const int y0=cvRound(fit.point->v);
+    for(int k=-24;k<=24;++k){
+        const double slope=k*.05;
+        if(!upright && std::abs(slope)>.25)continue;
+        if(std::abs(slope-fit.lowerSlope)<.30)continue;
+        int hits=0;
+        for(int d=28;d<=92;d+=2){
+            const int y=y0+d;
+            if(y>=box.endRow)break;
+            const int x=cvRound(fit.point->u+slope*d);
+            const int center=cvRound(fit.point->u+(slope+fit.lowerSlope)*.5*d);
+            if(x-2<box.firstColumn || x+2>=box.endColumn ||
+               center<box.firstColumn || center>=box.endColumn)continue;
+            const auto row=gray.ptr<uchar>(y);
+            const int peak=*std::max_element(row+x-2,row+x+3);
+            if(peak>=std::max(36.,box.minPeak) && row[center]<peak*.4 && ++hits>=26)
+                return true;
+        }
+    }
+    return false;
+}
 
 JointFit detectBoxedJoint(const cv::Mat &roi, const FitOptions &options, JointFit result)
 {
@@ -472,10 +506,18 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
     const auto points = stripeProfile(stripeImage, options);
     JointFit result;
     result.stripeRows = static_cast<int>(points.size());
+    const auto rejectFork=[&](JointFit &fit){
+        if(!forkBelow(gray,options,fit))return false;
+        fit.rejected=fit.point;
+        fit.point.reset();
+        fit.reason="ambiguous_direction";
+        return true;
+    };
     const auto tryBoxedFit = [&](JointFit rejected) {
         if (options.endColumn == 0)
             return rejected;
         auto fit=detectBoxedJoint(stripeImage.rowRange(options.firstRow,options.endRow),options,rejected);
+        if(rejectFork(fit))return fit;
         if(fit.point && fit.upperSlope*fit.lowerSlope>0 && fit.angleDeg<=24 &&
            secondTurn(gray,*fit.point,fit.lowerSlope,options.minPeak))return rejected;
         return fit;
@@ -498,8 +540,9 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             continue;
         const double slope = options.lowerSlopeSign ? options.lowerSlopeSign * lower->slope : std::abs(lower->slope);
         const bool tilted = std::abs(upper->slope) > 0.18;
+        const bool upright=tilted && options.endColumn && std::abs(lower->slope)<=.25;
         if ((tilted && (!options.endColumn || std::abs(upper->slope)>1.5)) ||
-            slope <= 0.25 || slope >= 2)
+            (upright ? slope<0 : slope<=.25) || slope>=2)
             continue;
         const double maxRmse = std::max(upper->rmse, lower->rmse);
         if (maxRmse > 1.5 || std::min(upper->coverage, lower->coverage) < 0.70)
@@ -528,7 +571,8 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             continue;
         }
 
-        if (result.point && lower->slope * result.lowerSlope < 0) {
+        if (result.point && lower->slope * result.lowerSlope < 0 &&
+            std::max(std::abs(lower->slope),std::abs(result.lowerSlope))>=verticalSlopeTolerance) {
             result.point.reset();
             result.reason = "ambiguous_direction";
             return result;
@@ -547,14 +591,16 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             result.lowerSlope = lower->slope;
         }
     }
-    if(result.point && options.endColumn && result.upperSlope*result.lowerSlope>0 &&
-       result.angleDeg<=24 && secondTurn(gray,*result.point,result.lowerSlope,options.minPeak))
+    if(result.point && options.endColumn && (std::abs(result.lowerSlope)<=.25 ||
+       (result.upperSlope*result.lowerSlope>0 && result.angleDeg<=24)) &&
+       secondTurn(gray,*result.point,result.lowerSlope,options.minPeak))
         result.point.reset();
     if (!result.point && options.endColumn) {
         auto local=inclinedCorner(gray,stripeImage,options,points);
         if(local.point)result=std::move(local);
     }
     if (result.point) {
+        if(rejectFork(result))return result;
         // The brightest-per-row profile can hide a second, fainter diagonal.
         // Check the other side before accepting a fast fit in an unlocked box.
         if (!options.lowerSlopeSign && options.endColumn) {
@@ -662,14 +708,23 @@ TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi
         result.fit = detectJoint(image, search);
     }
     // A change of side must never count toward three consecutive confirmations.
-    const int side = result.fit.point ? (result.fit.lowerSlope>0 ? 1 : -1) : 0;
-    if (side && previousDirection && previousDirection!=side && adjacent && seconds-lastTime<=.35) {
+    // Around vertical the lower slope can change sign from subpixel noise.
+    // Lock identity using the upper arm instead, never use this as a lower
+    // slope sign for long-distance reacquisition.
+    const bool vertical=lockedUpper || (!lockedDirection && std::abs(result.fit.lowerSlope)<verticalSlopeTolerance);
+    const int side = !result.fit.point ? 0 : vertical ? (result.fit.upperSlope>0?2:-2)
+                                                       : (result.fit.lowerSlope>0?1:-1);
+    if (side && ((lockedUpper && (result.fit.upperSlope*lockedUpper<=0 || std::abs(result.fit.lowerSlope)>.25)) ||
+        (previousDirection && previousDirection!=side && adjacent && seconds-lastTime<=.35))) {
         result.fit.point.reset();
         result.fit.reason = "ambiguous_direction";
     }
     previousDirection = side;
     result.stable = gate.push(result.fit.point, adjacent, seconds);
-    if (result.stable) lockedDirection = side;
+    if (result.stable) {
+        lockedDirection=vertical?0:side;
+        lockedUpper=vertical?side/2:0;
+    }
     result.fit.lockedDirection = lockedDirection;
     result.event = continuity.push(result.fit.point.has_value(),result.stable,adjacent,seconds);
     anchor = result.stable ? result.fit.point : std::nullopt;

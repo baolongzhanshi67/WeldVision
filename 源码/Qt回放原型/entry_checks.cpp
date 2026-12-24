@@ -707,6 +707,50 @@ static void testTiltedStripe()
     }
 }
 
+static void testUprightArm()
+{
+    using namespace weld;
+    // Brightness changes independently on the two surfaces. The unrelated
+    // bright patch makes a single threshold based on the frame maximum fail.
+    for(int sign:{-1,1})for(int run:{-36,0,36})for(bool dimTop:{false,true}){
+        const auto stripe=[&](int shift,int jitter,bool gap=false){
+            cv::Mat img(600,820,CV_8UC1,cv::Scalar(9));
+            const int x=390+shift,y=270;
+            cv::rectangle(img,{4,6,32,19},cv::Scalar(255),cv::FILLED);
+            cv::line(img,{x-130*sign,10},{x,y},cv::Scalar(dimTop?72:242),3,cv::LINE_AA);
+            cv::line(img,{x,y},{x+run+jitter,y+245},cv::Scalar(dimTop?242:72),3,cv::LINE_AA);
+            if(gap)img.rowRange(y-24,y+24).setTo(9);
+            return img;
+        };
+        const auto a=stripe(0,0);
+        const auto choices=laserCandidates(a);
+        require(choices.size()==1,"thin upright automatic candidate");
+        for(bool start:{false,true}){
+            LaserTracker t;
+            for(int i=0;i<7;++i){
+                auto r=t.push(stripe(i*3,i%2?1:-1),choices[0].box,i!=0,.1*i,start);
+                auto p=r.primary.fit.point;
+                require(p && std::hypot(p->u-390-3*i,p->v-270)<3 && r.primary.stable==(i>=2),
+                        "upright mirrored motion or near-zero sign jitter");
+            }
+        }
+        require(!detectJoint(stripe(0,0,true),choices.front().box).point,"upright gap");
+        require(laserCandidates(a,250).empty(),"manual minimum peak ignored");
+        if(run==0){
+            auto fork=a.clone();
+            cv::line(fork,{390,270},{390-sign*124,515},cv::Scalar(242),5);
+            require(!detectJoint(fork,choices.front().box).point,"upright fork");
+            AdaptiveTracker tracker;
+            for(int i=0;i<4;++i)
+                require(tracker.push(stripe(0,0),choices.front().box,i!=0,i*.1).stable==(i>=2),
+                        "vertical arm lock");
+            cv::Mat mirrored;
+            cv::flip(a,mirrored,1);
+            require(!tracker.push(mirrored,choices.front().box,true,.4).fit.point,"vertical arm swap");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -715,6 +759,8 @@ int main(int argc, char **argv)
     testDoubleBend();
     log << "Double bend: plate edge, two directions, three scales, manual and auto OK" << Qt::endl;
     testTiltedStripe();
+    testUprightArm();
+    log << "Upright arms: thin, mirrored, independent brightness, motion, gaps and minimum peak OK" << Qt::endl;
     log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
     testCalibrationParts();
     log << "Calibration parts: selective updates, reverse order, identity checks and round trips OK" << Qt::endl;

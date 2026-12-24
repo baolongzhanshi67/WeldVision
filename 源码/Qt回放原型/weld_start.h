@@ -8,6 +8,9 @@
 
 namespace weld {
 
+// Inside this band a nearly vertical lower arm has no reliable left/right sign.
+inline constexpr double verticalSlopeTolerance = .045;
+
 struct PixelPoint
 {
     double u;
@@ -85,7 +88,7 @@ public:
                         bool allowLocal = true);
     TrackingSample missing(const FitOptions &box, bool adjacent, double seconds);
 private:
-    int lockedDirection = 0, previousDirection = 0;
+    int lockedDirection = 0, previousDirection = 0, lockedUpper = 0;
     TrackGate gate;
     TrackContinuity continuity;
     std::optional<PixelPoint> anchor;

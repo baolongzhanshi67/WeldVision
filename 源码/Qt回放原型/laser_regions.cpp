@@ -17,19 +17,22 @@ struct Stripe {
 
 // Estimate the lower end of the bright upper stripe. The diagonal and its
 // reflection below the seam are weaker and should not determine the split.
-std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *bends=nullptr)
+std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *bends=nullptr,
+                                  const cv::Mat &seedMask={})
 {
-    double peak = 0;
-    cv::minMaxLoc(image,nullptr,&peak);
-    cv::Mat mask;
-    cv::threshold(image,mask,std::max(45.0,peak*.6),255,cv::THRESH_BINARY);
+    cv::Mat mask=seedMask;
+    if(mask.empty()){
+        double peak=0;
+        cv::minMaxLoc(image,nullptr,&peak);
+        cv::threshold(image,mask,std::max(45.0,peak*.6),255,cv::THRESH_BINARY);
+    }
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask,contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
     std::vector<Stripe> stripes;
     for (const auto &c:contours) {
         const auto r=cv::boundingRect(c);
         if (r.height<std::max(180,image.rows*12/100) || r.width>r.height*2 ||
-            cv::contourArea(c)<1.5*r.height) continue;
+            cv::contourArea(c)<(seedMask.empty()?1.5:.65)*r.height) continue;
         // Both branches can form one long contour. Its end may be hundreds
         // of rows past the joint. Use bends only as seeds for the two fits.
         if (bends) {
@@ -86,6 +89,23 @@ std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *
     return stripes;
 }
 
+// Find thin ridges relative to their own background. A saturated return on
+// another plate must not set the threshold for the dim half of the stripe.
+// Closing joins only short breaks in the proposal mask. Both line fits and
+// all continuity tests below still use the unmodified image.
+cv::Mat ridgeSeeds(const cv::Mat &image,double minimumPeak)
+{
+    cv::Mat background,contrast,mask;
+    cv::blur(image,background,{41,1});
+    cv::subtract(image,background,contrast);
+    cv::compare(contrast,std::max(12.,minimumPeak*.60),mask,cv::CMP_GE);
+    cv::Mat bright;
+    cv::compare(image,minimumPeak,bright,cv::CMP_GE);
+    cv::bitwise_and(mask,bright,mask);
+    cv::morphologyEx(mask,mask,cv::MORPH_CLOSE,cv::getStructuringElement(cv::MORPH_RECT,{3,5}));
+    return mask;
+}
+
 FitOptions centered(const cv::Mat &image,const FitOptions &seed,PixelPoint p)
 {
     auto box=seed;
@@ -134,18 +154,31 @@ std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPe
         b.endRow=std::min(gray.rows,cvRound(fit.point->v)+368);
         const auto check=detectJoint(gray,b);
         if(!check.point || std::abs(check.point->u-fit.point->u)>8 ||
-           std::abs(check.point->v-fit.point->v)>8 || check.lowerSlope*fit.lowerSlope<=0)return;
+           std::abs(check.point->v-fit.point->v)>8)return;
+        const bool vertical=std::max(std::abs(check.lowerSlope),std::abs(fit.lowerSlope))<verticalSlopeTolerance;
+        if(vertical ? check.upperSlope*fit.upperSlope<=0 : check.lowerSlope*fit.lowerSlope<=0)return;
         if(std::none_of(candidates.begin(),candidates.end(),[&](const auto &c){
             return std::abs(c.joint.u-check.point->u)<32 && std::abs(c.joint.v-check.point->v)<32;
         })) candidates.push_back({b,*check.point});
     };
     for(const auto &s:stripes) propose(s.baseX,s.bounds.br().y,false);
-    for(const auto &p:bends){
+    const auto searchBends=[&](const std::vector<cv::Point> &seeds){
+      for(const auto &p:seeds){
+        if(std::any_of(candidates.begin(),candidates.end(),[&](const auto &c){
+            return std::abs(c.joint.u-p.x)<32 && std::abs(c.joint.v-p.y)<32;
+        }))continue;
         propose(p.x,p.y,true);
         // A broad window can pick the other laser near the top of a small frame.
         if(std::none_of(candidates.begin(),candidates.end(),[&](const auto &c){
             return std::abs(c.joint.u-p.x)<48 && std::abs(c.joint.v-p.y)<48;
         }))propose(p.x,p.y,true,180);
+      }
+    };
+    searchBends(bends);
+    if(candidates.size()<2){
+        std::vector<cv::Point> weakBends;
+        brightStripes(gray,&weakBends,ridgeSeeds(gray,minimumPeak));
+        searchBends(weakBends);
     }
     std::sort(candidates.begin(),candidates.end(),[](const auto &a,const auto &b){return a.joint.u<b.joint.u;});
     return candidates;
