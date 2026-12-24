@@ -3,6 +3,7 @@
 #include "split_plane.h"
 #include "intrinsic_fit.h"
 #include "hand_eye.h"
+#include "calibration_parts.h"
 #include "base_sync.h"
 #include "seam_end.h"
 #include "trajectory_link.h"
@@ -33,6 +34,63 @@ static void require(bool ok, const char *what)
         QTextStream(stderr) << what << Qt::endl;
         std::exit(1);
     }
+}
+
+static void testCalibrationParts()
+{
+    using P=CalibrationParts;
+    CameraCalibration cam{};
+    cam.serial="sample";cam.width=640;cam.height=480;
+    cam.intrinsic={700,0,320,0,700,240,0,0,1};
+    cam.eye=HandEye{cv::Matx44d::eye(),2,"simulation"};
+    auto all=calibrationOutputFields(cam);
+    all["start_laser_plane"]=QJsonArray{1,0,0,-50};
+    all["tracking_laser_plane"]=QJsonArray{0,1,0,60};
+    auto original=P{}.merged(all,P::All);
+    auto saved=original.fields();
+    for(auto p:{P::Intrinsics,P::Start,P::Tracking,P::Eye}){
+        auto one=original.fields(p);
+        auto only=P{}.merged(one,p);
+        require(only.has(p) && only.fields()==one,"individual export round trip");
+        for(auto other:{P::Intrinsics,P::Start,P::Tracking,P::Eye})
+            require((other==p)==only.has(other),"single part leaked another item");
+        auto same=original.merged(one,P::All);
+        require(same.fields()==saved && !same.review(p),"partial full import erased data");
+    }
+    P pending;
+    for(auto p:{P::Eye,P::Tracking,P::Start})
+        pending=P{}.merged(pending.merged(original.fields(p),p).fields(),P::All);
+    require(!pending.camera && pending.merged(original.fields(P::Intrinsics),P::Intrinsics).fields()==saved,
+            "importing in reverse order");
+    cam.intrinsic(0,0)=725;
+    cam.eye->tool=4;
+    auto changed=calibrationOutputFields(cam);
+    changed["start_laser_plane"]=QJsonArray{0,0,1,-40};
+    changed["tracking_laser_plane"]=QJsonArray{0,0,1,55};
+    for(auto p:{P::Intrinsics,P::Start,P::Tracking,P::Eye}){
+        auto next=original.merged(changed,p);
+        for(auto other:{P::Intrinsics,P::Start,P::Tracking,P::Eye})
+            require((next.fields(other)!=original.fields(other))==(other==p),"single import touched other parts");
+        require(next.review(p==P::Intrinsics?P::Eye:p),"different intrinsics not flagged");
+        require(P{}.merged(next.fields(),P::All).fields()==next.fields(),"restore lost source information");
+    }
+    QJsonObject legacy{{"laser_plane",QJsonArray{0,0,1,-60}}};
+    auto single=original.merged(legacy,P::Tracking);
+    require(single.review(P::Tracking) && (*single.planes[1])[3]==-60 && single.camera->eye->tool==2,
+            "legacy role assignment");
+    single.solved(P::Tracking);
+    require(!single.review(P::Tracking),"recomputed part still flagged");
+    auto reject=[&](QJsonObject data,P::Part p){
+        try{original.merged(data,p);}catch(const std::exception&){return;}
+        require(false,"mismatched or invalid part accepted");
+    };
+    reject(original.fields(P::Start),P::Tracking);
+    reject(legacy,P::All);
+    auto invalid=all;invalid["camera_serial"]="other";reject(invalid,P::Start);
+    invalid=all;invalid["image_width"]=800;reject(invalid,P::Eye);
+    invalid=all;invalid["tracking_laser_plane"]=QJsonArray{0,0,0,0};reject(invalid,P::All);
+    invalid=all;invalid["hand_eye"]=QJsonObject{};reject(invalid,P::All);
+    require(original.fields()==saved,"failed import changed data");
 }
 
 static void testDualPlanes()
@@ -620,6 +678,8 @@ int main(int argc, char **argv)
     using namespace weld;
     testTiltedStripe();
     log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
+    testCalibrationParts();
+    log << "Calibration parts: selective updates, reverse order, identity checks and round trips OK" << Qt::endl;
     testIntrinsics();
     testSplitPlane();
     testPlane();

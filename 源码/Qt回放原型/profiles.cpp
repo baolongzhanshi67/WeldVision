@@ -61,15 +61,7 @@ QJsonObject LivePanel::snapshot() const
     data["autoEnd"]=autoEnd.isChecked();data["endRadiusMm"]=endRadius.value();
     data["outputMode"]=outputMode.currentIndex();
     data["timeAdvanceMs"]=advance.value();
-    if(calibration){
-        auto fields=calibrationOutputFields(*calibration);
-        for(int i=0;i<2;++i)
-            if(laserPlanes[i]){
-                const auto &p=*laserPlanes[i];
-                fields[i?"tracking_laser_plane":"start_laser_plane"]=QJsonArray{p[0],p[1],p[2],p[3]};
-            }
-        data["calibration"]=fields;
-    }
+    if(parts.has(CalibrationParts::All))data["calibration"]=parts.fields();
     return data;
 }
 
@@ -147,22 +139,17 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
                 QRect(QPoint(),size).contains(boxes[i]));
         }
         // Independent tasks may be configured at different working distances.
-        std::optional<CameraCalibration> cal;
-        decltype(laserPlanes) planes{};
-        if(!d["calibration"].isNull()){
-            const auto fields=d["calibration"].toObject();
-            cal=parseCameraCalibration(fields);
-            planes={parseLaserPlane(fields["start_laser_plane"]),parseLaserPlane(fields["tracking_laser_plane"])};
-        }
+        CalibrationParts loaded;
         const auto selected=camera.currentData().toString();
-        if(!selected.isEmpty() && ((cal && selected!=cal->serial) ||
-           (!d["roiSerial"].toString().isEmpty() && selected!=d["roiSerial"].toString())))
+        if(!d["calibration"].isNull())
+            loaded=loaded.merged(d["calibration"].toObject(),CalibrationParts::All,selected);
+        if(!selected.isEmpty() && !d["roiSerial"].toString().isEmpty() && selected!=d["roiSerial"].toString())
             throw std::runtime_error("当前相机与文件中的选区或标定序列号不符，未导入");
         QScopedValueRollback<bool> guard(restoring,true);
         if (d["fixed"].toBool() || d["trial"].toBool() || d["calibration"].toObject()["fixed_base_from_camera"].isArray())
             log->add("参数","已忽略旧版固定基座和手动模式设置，起点将自动判断。");
         preferredCamera=selected.isEmpty()?d["camera"].toString():selected;
-        calibration=cal;laserPlanes=planes;fit=options;
+        parts=std::move(loaded);fit=options;
         autoEnd.setChecked(d["autoEnd"].toBool());endRadius.setValue(d["endRadiusMm"].toDouble(10));
         outputMode.setCurrentIndex(d["outputMode"].toInt());
         advance.setValue(d["timeAdvanceMs"].toDouble());

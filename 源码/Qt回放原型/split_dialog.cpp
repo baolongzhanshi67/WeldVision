@@ -43,6 +43,7 @@ struct SplitDialog final:QDialog {
     QSpinBox nx,ny,exp[2];
     QDoubleSpinBox pitch,gain[2];
     QComboBox role;
+    bool fixedRole=false;
     ImagePreview view;
     QTableWidget table;
     QLabel status,step,total;
@@ -53,13 +54,15 @@ struct SplitDialog final:QDialog {
     cv::Size grid()const{return {nx.value(),ny.value()};}
     std::vector<Row>& current(){return rows[side()];}
     bool waiting()const{return request!=Clock::time_point{};}
-    SplitDialog(QWidget* parent,const CameraCalibration& c,const ExperimentSettings& cfg,RunLog* l,const LaserPlanes& old)
+    SplitDialog(QWidget* parent,const CameraCalibration& c,const ExperimentSettings& cfg,RunLog* l,const LaserPlanes& old,int target)
         :QDialog(parent),cam(c),config(cfg),log(l),planes(old){
         setWindowTitle("光平面标定 · 每只激光独立采集，每组两张");
         resize(1140,720);
         auto root=new QVBoxLayout(this);
         auto top=new QHBoxLayout;
         role.addItems({"起点激光","跟踪激光"});
+        fixedRole=target>=0;
+        if(fixedRole)role.setCurrentIndex(target);
         top->addWidget(new QLabel("标定对象"));top->addWidget(&role);top->addSpacing(12);
         addBoardFields(*top,nx,ny,pitch);
         top->addStretch();top->addWidget(&folder);
@@ -184,7 +187,7 @@ struct SplitDialog final:QDialog {
         bool idle=!running&&!busy,free=running&&!stop&&!waiting()&&!busy;
         bool empty=rows[0].empty()&&rows[1].empty()&&folders[0].isEmpty()&&folders[1].isEmpty();
         nx.setEnabled(idle&&empty);ny.setEnabled(idle&&empty);pitch.setEnabled(idle&&empty);
-        role.setEnabled(idle);open.setEnabled(idle);manual.setEnabled(idle);
+        role.setEnabled(idle&&!fixedRole);open.setEnabled(idle);manual.setEnabled(idle);
         for(int i=0;i<2;++i){exp[i].setEnabled(idle);gain[i].setEnabled(idle);}
         preview.setText(running?"停止预览":"开始预览");preview.setEnabled(!busy&&(!running||!stop));
         toggle.setText(mode?"返回棋盘曝光":"试看激光曝光");
@@ -410,6 +413,9 @@ struct SplitDialog final:QDialog {
             auto dir=ensureFolder();sync();
             auto updated=planes;updated[side()]=r.plane;
             auto o=fields(updated);
+            auto refs=cam.intrinsicRefs;
+            refs.remove(side()?"tracking_laser_plane":"start_laser_plane");
+            o["intrinsic_refs"]=refs;
             o["columns"]=nx.value();o["rows"]=ny.value();o["square_mm"]=pitch.value();
             o["max_depth_rms_mm"]=maxDepth;
             o["solved_role"]=side();o["checked_pairs"]=samples;o["plane_rms_mm"]=r.rms;
@@ -420,15 +426,16 @@ struct SplitDialog final:QDialog {
             auto read=readCameraCalibrationFile(dest);parseCameraCalibration(read);
             if(!parseLaserPlane(read[side()?"tracking_laser_plane":"start_laser_plane"]))
                 throw std::runtime_error("未能复核标定文件。");
+            cam.intrinsicRefs=refs;
             planes=updated;changed=true;
             log->add("系统标定",summary+" "+dest);
-            note("已应用 "+role.currentText()+"。可切换标定对象继续。文件 "+dest);
+            note("已应用 "+role.currentText()+"。文件 "+dest);
         }catch(const std::exception& e){note(QString::fromUtf8(e.what()),true);}
     }
 };
 }
-bool calibrateSeparate(QWidget *parent,const CameraCalibration &cam,const ExperimentSettings &cfg,RunLog *log,LaserPlanes &planes){
-    SplitDialog dialog(parent,cam,cfg,log,planes);
+bool calibrateSeparate(QWidget *parent,const CameraCalibration &cam,const ExperimentSettings &cfg,RunLog *log,LaserPlanes &planes,int target){
+    SplitDialog dialog(parent,cam,cfg,log,planes,target);
     dialog.exec();
     if(dialog.changed)planes=dialog.planes;
     return dialog.changed;

@@ -415,6 +415,7 @@ private:
             box.button(QMessageBox::Yes)->setText("保存并应用");box.button(QMessageBox::No)->setText("返回检查");
             if(box.exec()!=QMessageBox::Yes)return;
             auto full=cam;full.eye=eyeValue;
+            full.intrinsicRefs.remove("hand_eye");
             auto fields=calibrationOutputFields(full);
             fields.remove("laser_plane");
             for(int i=0;i<2;i++)if(lasers[i]){

@@ -21,6 +21,7 @@ struct CameraCalibration
     std::vector<double> distortion;
     std::optional<cv::Vec4d> plane;
     std::optional<HandEye> eye;
+    QJsonObject intrinsicRefs;
 };
 
 QJsonObject readCameraCalibrationFile(const QString &fileName);

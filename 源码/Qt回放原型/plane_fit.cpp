@@ -296,7 +296,10 @@ DualResult solveDualPlanes(const std::vector<DualPose> &poses)
 
 QJsonObject dualPlaneFields(const CameraCalibration &cam,const DualResult &r)
 {
-    auto o=calibrationOutputFields(cam);
+    auto updated=cam;
+    updated.intrinsicRefs.remove("start_laser_plane");
+    updated.intrinsicRefs.remove("tracking_laser_plane");
+    auto o=calibrationOutputFields(updated);
     o.remove("laser_plane");
     for(int j=0;j<2;++j){
         const auto &p=r[j].plane;

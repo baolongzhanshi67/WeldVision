@@ -680,164 +680,210 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
 
 void LivePanel::setupCalibration()
 {
-    auto *layout = new QVBoxLayout(calibrationPage);
-    layout->setContentsMargins(22,18,22,18);
-    layout->setSpacing(18);
-    auto *description = new QLabel("首次使用或重新对焦后，先做相机内参标定。已有匹配的标定文件可直接导入。");
-    description->setWordWrap(true);
-    layout->addWidget(description);
-    auto *summary = &calibrationState;
-    summary->setObjectName("section");
-    summary->setWordWrap(true);
-    layout->addWidget(summary);
-    auto *actions = new QHBoxLayout;
-    auto *files = new QHBoxLayout;
-    auto *intrinsics = new QPushButton("相机内参标定");
-    intrinsics->setObjectName("intrinsicWizard");
-    auto *load = new QPushButton("导入标定文件");
-    auto *save = new QPushButton("导出标定 JSON");
-    auto *clear = new QPushButton("清除标定");
-    auto *solve = new QPushButton("旧版单线同曝光");
-    auto *dual = new QPushButton("旧版双线三张");
-    auto *split = new QPushButton("光平面标定（分开拍）");
-    split->setObjectName("splitWizard");
+    using Part=CalibrationParts::Part;
+    const std::array<QString,5> names{"相机内参","起点激光平面","跟踪激光平面","机械臂手眼","全部标定"};
+    const std::array<QString,5> ids{"intrinsics","start_plane","tracking_plane","hand_eye","calibration"};
+    const std::array<QString,4> hints{"关闭双激光，拍摄不同角度的棋盘。","每组拍两张，关灯拍棋盘，再单开起点激光。",
+        "每组拍两张，关灯拍棋盘，再单开跟踪激光。","固定棋盘，关闭双激光，采集图像和机械臂位姿。"};
+    auto *outer=new QVBoxLayout(calibrationPage);
+    outer->setContentsMargins(0,0,0,0);
+    auto *scroll=new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    outer->addWidget(scroll);
+    auto *body=new QWidget;
+    scroll->setWidget(body);
+    auto *layout=new QVBoxLayout(body);
+    layout->setContentsMargins(16,12,16,12);
+    layout->setSpacing(10);
+    auto *bar=new QHBoxLayout;
+    auto *heading=new QLabel("系统标定");
+    heading->setStyleSheet("font-size:19px;font-weight:600;color:#17364a");
+    bar->addWidget(heading);
+    bar->addStretch();
+    auto *load=new QPushButton("导入完整标定");
+    auto *save=new QPushButton("导出全部标定");
+    auto *clear=new QPushButton("清除全部");
+    bar->addWidget(load);bar->addWidget(save);bar->addWidget(clear);
+    layout->addLayout(bar);
+    calibrationState.setWordWrap(true);
+    calibrationState.setTextFormat(Qt::PlainText);
+    layout->addWidget(&calibrationState);
+
+    auto *grid=new QGridLayout;
+    grid->setSpacing(12);
+    layout->addLayout(grid);
+    std::array<QLabel*,4> badges{},details{};
+    std::array<QPushButton*,4> wizard{};
+    std::array<QPushButton*,5> imports{},exports{};
+    imports[Part::All]=load;exports[Part::All]=save;
+    const std::array<QString,4> wizardNames{"intrinsicWizard","splitWizard","trackingWizard","eyeWizard"};
+    for(int i=0;i<4;++i){
+        auto *card=new QFrame;
+        card->setObjectName("calibrationCard");
+        card->setStyleSheet("QFrame#calibrationCard{background:white;border:1px solid #cbdbe4;border-radius:7px;}");
+        auto *box=new QVBoxLayout(card);
+        box->setContentsMargins(15,13,15,13);
+        box->setSpacing(9);
+        auto *top=new QHBoxLayout;
+        auto *title=new QLabel(QString("0%1   ").arg(i+1)+names[i]);
+        title->setStyleSheet("font-size:17px;font-weight:600;color:#16384e");
+        top->addWidget(title);top->addStretch();
+        top->addWidget(badges[i]=new QLabel);
+        box->addLayout(top);
+        details[i]=new QLabel;
+        details[i]->setTextFormat(Qt::PlainText);
+        details[i]->setWordWrap(true);
+        details[i]->setMinimumHeight(2*details[i]->fontMetrics().lineSpacing()+4);
+        details[i]->setStyleSheet("color:#37586b");
+        box->addWidget(details[i],1);
+        auto *row=new QHBoxLayout;
+        wizard[i]=new QPushButton("采集与计算");
+        wizard[i]->setObjectName(wizardNames[i]);
+        wizard[i]->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:6px 12px;border-radius:4px");
+        wizard[i]->setToolTip(hints[i]);
+        row->addWidget(wizard[i],2);
+        row->addWidget(imports[i]=new QPushButton("导入"),1);
+        row->addWidget(exports[i]=new QPushButton("导出"),1);
+        box->addLayout(row);
+        grid->addWidget(card,i/2,i%2);
+        grid->setColumnStretch(i%2,1);
+    }
+    auto *legacy=new QHBoxLayout;
+    auto *solve=new QPushButton("旧版单线同曝光");
+    auto *dual=new QPushButton("旧版双线三张");
     dual->setObjectName("dualWizard");
-    dual->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
-    intrinsics->setStyleSheet(dual->styleSheet());
-    actions->addWidget(intrinsics);
-    split->setStyleSheet(dual->styleSheet());
-    dual->setStyleSheet({});
-    actions->addWidget(split);
-    files->addWidget(dual);
-    auto *hand=new QPushButton("机械臂手眼标定");
-    hand->setObjectName("eyeWizard");
-    hand->setStyleSheet("background:#12687a;color:white;font-weight:600;padding:7px 14px;border-radius:4px");
-    actions->addWidget(hand);
-    files->addWidget(load);
-    files->addWidget(save);
-    files->addWidget(solve);
-    files->addWidget(clear);
-    layout->addLayout(actions);
-    layout->addLayout(files);
-    refreshCalibration = [this,summary,save,clear] {
-        const auto description = QString("相机内参 %1　·　起点光平面 %2　·　跟踪光平面 %3")
-            .arg(calibration ? calibration->serial : QString("待标定或导入"),
-                 laserPlanes[0] ? "已导入" : "待导入", laserPlanes[1] ? "已导入" : "待导入");
-        QStringList details;
-        if (calibration) {
-            const auto &k = calibration->intrinsic;
-            details << QString("图像尺寸    %1 × %2 px").arg(calibration->width).arg(calibration->height)
-                    << QString("焦距    fx %1 px    fy %2 px").arg(value(k(0,0)),value(k(1,1)))
-                    << QString("主点    cx %1 px    cy %2 px").arg(value(k(0,2)),value(k(1,2)));
-            for (int i=0;i<2;++i)
-                if (laserPlanes[i]) {
-                    const auto &plane = *laserPlanes[i];
-                    details << QString("%1光平面    [%2, %3, %4, %5]").arg(i ? "跟踪" : "起点")
-                        .arg(plane[0]).arg(plane[1]).arg(plane[2]).arg(plane[3]);
-                }
+    legacy->addWidget(new QLabel("兼容旧照片"));
+    legacy->addWidget(solve);legacy->addWidget(dual);legacy->addStretch();
+    layout->addLayout(legacy);
+    layout->addStretch();
+
+    refreshCalibration=[this,badges,details,exports,hints,clear]{
+        const auto &cam=parts.camera;
+        bool warn=false;
+        for(int i=0;i<4;++i){
+            auto p=Part(i);
+            bool ready=parts.has(p),review=parts.review(p);
+            warn|=review;
+            exports[i]->setEnabled(ready);
+            badges[i]->setText(!ready?"待标定":!cam?"待补内参":review?"需复核":"已载入");
+            badges[i]->setStyleSheet(QString("border-radius:4px;padding:3px 8px;font-weight:600;")+
+                (!ready?"background:#eff3f6;color:#516675":!cam||review?"background:#fff0df;color:#935000":
+                 "background:#dff4ed;color:#116657"));
+            QString text=hints[i];
+            if(ready && p==Part::Intrinsics){
+                const auto &k=cam->intrinsic;
+                text=QString("%1 × %2 px   ·   焦距 fx %3   fy %4\n主点 cx %5   cy %6")
+                    .arg(cam->width).arg(cam->height).arg(value(k(0,0)),value(k(1,1)),value(k(0,2)),value(k(1,2)));
+            }else if(ready && p==Part::Eye){
+                const auto &e=*parts.eyeValue();
+                text=QString("相机 → 工具 %1   ·   %2\n平移 (mm)   %3   %4   %5").arg(e.tool)
+                    .arg(e.controller,value(e.toolFromCamera(0,3)),value(e.toolFromCamera(1,3)),value(e.toolFromCamera(2,3)));
+            }else if(ready){
+                const auto &v=*parts.planes[i-1];
+                text=QString("平面系数   A %1    B %2\nC %3    D %4 mm")
+                    .arg(QString::number(v[0],'g',6),QString::number(v[1],'g',6),
+                         QString::number(v[2],'g',6),QString::number(v[3],'g',6));
+            }
+            details[i]->setText(text);
         }
-        if(calibration&&calibration->eye)
-            details << QString("手眼已载入    相机 → 工具 %1    %2    ·    实时定位页可启用基座输出")
-                       .arg(calibration->eye->tool).arg(calibration->eye->controller);
-        else details << "手眼待标定  ·  相机随臂移动，棋盘固定。静态标定不需要激光。";
-        summary->setText(description + "\n\n" + details.join("\n"));
-        save->setEnabled(calibration.has_value());
-        clear->setEnabled(calibration.has_value());
+        exports[Part::All]->setEnabled(parts.has(Part::All));
+        clear->setEnabled(parts.has(Part::All));
+        QString tip=warn?"部分结果的内参不同或来源未知。参数已保留，请复核标记项后再使用。":
+            "单项导入只更新当前区域。完整导入仅更新文件中已有的项目。采集光平面和手眼前请先准备内参。";
+        if(!parts.serial.isEmpty())tip="相机 "+parts.serial+"    "+tip;
+        calibrationState.setText(tip);
+        calibrationState.setStyleSheet(warn?"background:#fff0df;color:#874700;padding:8px":"background:#e6f1f6;color:#234f69;padding:8px");
     };
-    const auto updateSummary = [this]{refreshCalibration(); scheduleSave();};
+    const auto updateSummary=[this]{refreshCalibration();updateReadiness();scheduleSave();};
     refreshCalibration();
-
-    connect(intrinsics,&QPushButton::clicked,this,[this,updateSummary] {
-        ExperimentSettings cfg;
-        cfg.serial=camera.currentData().toString();
-        cfg.fps=fps.value(); cfg.manualExposure=manualExposure.isChecked();
-        cfg.exposureUs=exposure.value(); cfg.gainDb=gain.value();
-        cfg.outputRoot=outputFolder.text();
-        QJsonObject previous;
-        if(calibration){
-            previous=calibrationOutputFields(*calibration);
-            for(int j=0;j<2;++j) if(laserPlanes[j]){
-                const auto &p=*laserPlanes[j];
-                previous[j?"tracking_laser_plane":"start_laser_plane"]=QJsonArray{p[0],p[1],p[2],p[3]};
+    for(int i=0;i<5;++i){
+        const auto part=Part(i);
+        const auto name=names[i],id=ids[i];
+        imports[i]->setObjectName("import_"+id);
+        exports[i]->setObjectName("export_"+id);
+        imports[i]->setAccessibleName("导入"+name);
+        exports[i]->setAccessibleName("导出"+name);
+        imports[i]->setToolTip(part==Part::All?"导入文件中已有项目，缺少的项目会保留":"仅提取"+name+"，保留其他项目");
+        connect(imports[i],&QPushButton::clicked,this,[this,part,name,updateSummary]{
+            const auto path=QFileDialog::getOpenFileName(calibrationPage,"导入"+name,{},"标定文件 (*.json *.yml *.yaml)");
+            if(path.isEmpty())return;
+            try{
+                auto fields=readCameraCalibrationFile(path);
+                const auto selected=camera.currentData().toString();
+                if((part==Part::Intrinsics || part==Part::All) && fields.contains("camera_matrix") &&
+                   !fillCalibrationMetadata(fields,selected,calibrationPage))return;
+                if(part==Part::All && fields["laser_plane"].isArray() &&
+                   !fields.contains("start_laser_plane") && !fields.contains("tracking_laser_plane")){
+                    bool ok=false;
+                    const auto role=QInputDialog::getItem(this,"单个光平面","请选择文件对应的激光",{"起点激光","跟踪激光"},0,false,&ok);
+                    if(!ok)return;
+                    fields[role=="起点激光"?"start_laser_plane":"tracking_laser_plane"]=fields.take("laser_plane");
+                }
+                auto next=parts.merged(fields,part,selected);
+                parts=std::move(next);
+                updateSummary();
+                log->add("系统标定","已导入"+name+"  "+path);
+            }catch(const std::exception &e){
+                log->add("系统标定",QString::fromUtf8(e.what()),Severity::Warning);
+                QMessageBox::warning(this,"标定未更改",QString::fromUtf8(e.what()));
             }
-        }
-        if(auto result=calibrateIntrinsics(this,cfg,previous,log)){
-            calibration=*result;
-            laserPlanes={};
-            updateSummary();
-            updateReadiness();
-        }
+        });
+        connect(exports[i],&QPushButton::clicked,this,[this,part,id,name]{
+            const auto path=QFileDialog::getSaveFileName(calibrationPage,"导出"+name,id+".json","标定 JSON (*.json)");
+            if(path.isEmpty())return;
+            QSaveFile file(path);
+            const auto bytes=QJsonDocument(parts.fields(part)).toJson();
+            if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit()){
+                log->add("系统标定","导出失败 "+path+"  "+file.errorString(),Severity::Error);
+                QMessageBox::warning(this,"导出失败","无法保存标定文件，请检查路径和写入权限。");
+            }else log->add("系统标定","已导出"+name+"  "+path);
+        });
+    }
+    connect(clear,&QPushButton::clicked,this,[this,updateSummary]{
+        if(QMessageBox::question(this,"清除全部标定","确认清除工作台内的所有标定参数？磁盘文件将保留。",
+                                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+        parts={};
+        updateSummary();
+        log->add("系统标定","已清除全部标定。");
     });
-
-    connect(load, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
-        const auto path = QFileDialog::getOpenFileName(calibrationPage, "打开相机标定文件", {}, "相机标定 (*.yml *.yaml *.json)");
-        if (path.isEmpty())
-            return;
-        try {
-            auto fields = readCameraCalibrationFile(path);
-            const QString selected = camera.currentData().toString();
-            const auto serialInFile = fields["camera_serial"].toString().trimmed();
-            if (!selected.isEmpty() && !serialInFile.isEmpty() && selected != serialInFile) {
-                log->add("系统标定","序列号不匹配 " + path,Severity::Error);
-                QMessageBox::warning(calibrationPage, "标定配置", "文件中的序列号与当前选择的相机不一致。");
-                return;
-            }
-            if (!fillCalibrationMetadata(fields, selected, calibrationPage))
-                return;
-            auto loaded = parseCameraCalibration(fields);
-            std::array planes{parseLaserPlane(fields["start_laser_plane"]), parseLaserPlane(fields["tracking_laser_plane"])};
-            if (loaded.plane && !fields.contains("start_laser_plane") && !fields.contains("tracking_laser_plane")) {
-                bool accepted = false;
-                const QStringList choices{"起点激光线", "跟踪激光线"};
-                const auto choice = QInputDialog::getItem(calibrationPage, "导入单个光平面",
-                    "这个光平面对应哪条激光线？", choices, 0, false, &accepted);
-                if (!accepted)
-                    return;
-                if (calibration && calibration->serial == loaded.serial && calibration->width == loaded.width &&
-                    calibration->height == loaded.height && calibration->distortion == loaded.distortion &&
-                    cv::norm(calibration->intrinsic - loaded.intrinsic) == 0)
-                    planes = laserPlanes;
-                planes[choices.indexOf(choice)] = loaded.plane;
-            }
-            loaded.plane.reset();
-            calibration = std::move(loaded);
-            laserPlanes = std::move(planes);
-            updateSummary();
-            log->add("系统标定","已导入 " + path + "  " + calibrationState.text());
-        } catch (const std::exception &error) {
-            log->add("系统标定",path + "  " + QString::fromUtf8(error.what()),Severity::Error);
-            QMessageBox::warning(calibrationPage, "标定配置", QString::fromUtf8(error.what()));
-        }
-    });
-    connect(hand,&QPushButton::clicked,this,[this,updateSummary] {
-        if(!calibration){QMessageBox::information(this,"机械臂手眼标定","请先导入相机内参或双光平面结果。");return;}
-        ExperimentSettings cfg;
-        cfg.serial=camera.currentData().toString();cfg.fps=fps.value();
-        cfg.manualExposure=manualExposure.isChecked();cfg.exposureUs=exposure.value();cfg.gainDb=gain.value();
-        cfg.outputRoot=outputFolder.text();
-        if(runHandEye(this,robotPanel,*calibration,laserPlanes,cfg,log))updateSummary();
-    });
-    connect(split,&QPushButton::clicked,this,[this,updateSummary] {
-        if(!calibration){QMessageBox::information(this,"光平面标定","请先标定或导入相机内参。");return;}
-        ExperimentSettings cfg;
-        cfg.serial=camera.currentData().toString();
-        cfg.fps=fps.value();cfg.manualExposure=true;
-        cfg.outputRoot=outputFolder.text();
-        if(calibrateSeparate(this,*calibration,cfg,log,laserPlanes)){
-            updateSummary();updateReadiness();
-        }
-    });
-    connect(dual,&QPushButton::clicked,this,[this,updateSummary] {
-        if(!calibration){QMessageBox::information(this,"双激光自动标定","请先标定或导入相机内参。");return;}
+    const auto config=[this]{
         ExperimentSettings cfg;
         cfg.serial=camera.currentData().toString();
         cfg.fps=fps.value();cfg.manualExposure=manualExposure.isChecked();
-        cfg.exposureUs=exposure.value();cfg.gainDb=gain.value();
-        cfg.outputRoot=outputFolder.text();
-        if(calibrateDual(this,*calibration,cfg,log,laserPlanes))updateSummary();
+        cfg.exposureUs=exposure.value();cfg.gainDb=gain.value();cfg.outputRoot=outputFolder.text();
+        return cfg;
+    };
+    connect(wizard[0],&QPushButton::clicked,this,[this,config,updateSummary]{
+        if(auto result=calibrateIntrinsics(this,config(),parts.fields(),log)){
+            parts=parts.merged(calibrationOutputFields(*result),Part::Intrinsics);
+            updateSummary();
+        }
+    });
+    connect(wizard[3],&QPushButton::clicked,this,[this,config,updateSummary]{
+        if(!parts.camera){QMessageBox::information(this,"机械臂手眼标定","请先标定或导入相机内参。");return;}
+        if(runHandEye(this,robotPanel,*parts.camera,parts.planes,config(),log)){
+            parts.solved(Part::Eye);
+            updateSummary();
+        }
+    });
+    for(int i=0;i<2;++i)connect(wizard[i+1],&QPushButton::clicked,this,[this,i,config,updateSummary]{
+        if(!parts.camera){QMessageBox::information(this,"光平面标定","请先标定或导入相机内参。");return;}
+        auto cfg=config();cfg.manualExposure=true;
+        if(calibrateSeparate(this,*parts.camera,cfg,log,parts.planes,i)){
+            parts.solved(i?Part::Tracking:Part::Start);
+            updateSummary();
+        }
+    });
+    connect(dual,&QPushButton::clicked,this,[this,config,updateSummary]{
+        if(!parts.camera){QMessageBox::information(this,"双激光自动标定","请先标定或导入相机内参。");return;}
+        if(calibrateDual(this,*parts.camera,config(),log,parts.planes)){
+            parts.solved(Part::Start);parts.solved(Part::Tracking);
+            updateSummary();
+        }
     });
     connect(solve,&QPushButton::clicked,this,[this,updateSummary] {
-        if (!calibration) {QMessageBox::information(this,"光平面","请先导入相机内参。");return;}
+        if (!parts.camera) {QMessageBox::information(this,"光平面","请先导入相机内参。");return;}
         QDialog dialog(this);
         dialog.setWindowTitle("光平面求解 · 台架验证");
         QFormLayout form(&dialog);
@@ -869,7 +915,7 @@ void LivePanel::setupCalibration()
         busy.setWindowFlags(Qt::Dialog|Qt::CustomizeWindowHint|Qt::WindowTitleHint);
         QEventLoop loop;
         connect(&fitWatcher,&QFutureWatcher<Outcome>::finished,&loop,&QEventLoop::quit);
-        fitWatcher.setFuture(QtConcurrent::run([cam=*calibration,dir,w=nx.value(),h=ny.value(),mm=pitch.value()]()->Outcome{
+        fitWatcher.setFuture(QtConcurrent::run([cam=*parts.camera,dir,w=nx.value(),h=ny.value(),mm=pitch.value()]()->Outcome{
             try {return {fitLightPlane(dir,cam,{w,h},mm),{}};}
             catch(const std::exception &e){return {{},QString::fromUtf8(e.what())};}
         }));
@@ -887,39 +933,11 @@ void LivePanel::setupCalibration()
         log->add("系统标定",dir+" "+info);
         if(QMessageBox::question(this,"确认光平面",info+"\n残差不能代表焊缝定位精度。要替换所选激光的参数并自动保存吗？",
                                  QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes) {
-            laserPlanes[line.currentIndex()]=r.plane;
+            parts.planes[line.currentIndex()]=r.plane;
+            parts.solved(line.currentIndex()?Part::Tracking:Part::Start);
             updateSummary();
         }
     });
-    connect(save, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
-        const auto path = QFileDialog::getSaveFileName(calibrationPage, "保存标定 JSON", "dual_laser_calibration.json", "标定 JSON (*.json)");
-        if (path.isEmpty())
-            return;
-        auto fields = calibrationOutputFields(*calibration);
-        fields.remove("laser_plane");
-        for (int line = 0; line < 2; ++line) {
-            const auto &plane = laserPlanes[line];
-            const QString key = line == 0 ? "start_laser_plane" : "tracking_laser_plane";
-            if (plane)
-                fields[key] = QJsonArray{(*plane)[0], (*plane)[1], (*plane)[2], (*plane)[3]};
-            else
-                fields[key] = QJsonValue::Null;
-        }
-        QSaveFile file(path);
-        const auto bytes = QJsonDocument(fields).toJson();
-        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
-            log->add("系统标定", "导出失败 " + path + "  " + file.errorString(), Severity::Error);
-            QMessageBox::warning(calibrationPage, "标定配置", "保存标定 JSON 失败，请检查路径。");
-        } else log->add("系统标定","已导出 " + path);
-    });
-    connect(clear, &QPushButton::clicked, calibrationPage, [this,updateSummary] {
-        log->add("系统标定", "已清除当前标定配置。");
-        calibration.reset();
-        laserPlanes = {};
-        updateSummary();
-    });
-    actions->addStretch();
-    layout->addStretch();
 }
 
 QString LivePanel::module() const
@@ -985,9 +1003,9 @@ void LivePanel::start(ExperimentMode requested)
         settings.fit = fit[line];
         log->add(module(),line?"只分析跟踪线，橙框自动跟随。":"只分析起点线，蓝框自动跟随。");
         settings.fitImageSize = regionImageSize;
-        settings.calibration = calibration;
+        settings.calibration = parts.camera;
         if (settings.calibration)
-            settings.calibration->plane = laserPlanes[line];
+            settings.calibration->plane = parts.planes[line];
     }
     settings.rough = {rough[0].value(), rough[1].value(), rough[2].value()};
     settings.roughEnd = {roughEnd[0].value(), roughEnd[1].value(), roughEnd[2].value()};
@@ -997,8 +1015,8 @@ void LivePanel::start(ExperimentMode requested)
             return;
         }
         settings.frameLimit=cloud->frameLimit();
-        settings.calibration=calibration;
-        if(settings.calibration)settings.calibration->plane=laserPlanes[1];
+        settings.calibration=parts.camera;
+        if(settings.calibration)settings.calibration->plane=parts.planes[1];
         if(!beginBase(settings))return;
         cloud->started();
     }

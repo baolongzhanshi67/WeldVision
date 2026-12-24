@@ -216,6 +216,7 @@ CameraCalibration parseCameraCalibration(const QJsonObject &fields)
 
     calibration.plane = parseLaserPlane(fields["laser_plane"]);
 
+    calibration.intrinsicRefs=fields["intrinsic_refs"].toObject();
     if(fields.contains("hand_eye")) calibration.eye=eye::decode(fields["hand_eye"].toObject());
     return calibration;
 }
@@ -228,6 +229,7 @@ QJsonObject calibrationOutputFields(const CameraCalibration &calibration)
     QJsonObject result{{"camera_serial", calibration.serial}, {"image_width", calibration.width},
                        {"image_height", calibration.height}, {"camera_matrix", matrixRows(calibration.intrinsic)},
                        {"distortion_coefficients", distortion}, {"laser_plane", QJsonValue::Null}};
+    if(!calibration.intrinsicRefs.isEmpty())result["intrinsic_refs"]=calibration.intrinsicRefs;
     if(calibration.eye)result["hand_eye"]=eye::encode(*calibration.eye);
     if (calibration.plane) {
         const auto &plane = *calibration.plane;

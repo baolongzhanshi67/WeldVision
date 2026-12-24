@@ -363,7 +363,7 @@ private:
         if(r.rms>1.){list.selectRow(worst);message(summary+"\n整体误差超过 1 px，暂不保存。请复查或补拍。",true);return;}
         QString info=summary+QString("\n焦距 fx %1   fy %2 px\n主点 cx %3   cy %4 px\n请核实相机 %5 及全部照片的对焦状态。像素误差不代表三维精度。")
             .arg(number(k(0,0)),number(k(1,1)),number(k(0,2)),number(k(1,2)),r.camera.serial);
-        if(!previous.isEmpty())info+="\n应用将先备份当前标定，并清除旧光平面及手眼参数。";
+        if(!previous.isEmpty())info+="\n应用前会备份当前标定。两路光平面和手眼均保留，内参有变化时请复核。";
         QMessageBox confirm(r.warning.isEmpty()?QMessageBox::Question:QMessageBox::Warning,
                             "核对相机内参",info,QMessageBox::NoButton,this);
         auto *apply=confirm.addButton("保存并应用",QMessageBox::AcceptRole);
@@ -376,6 +376,12 @@ private:
             ensureFolder();sync();
             const auto id=stamp();
             const auto path=QDir(folder).filePath("intrinsics_"+id+".json");
+            if(use&&!previous.isEmpty()){
+                const auto idOld=previous["camera_serial"].toString();
+                const auto w=previous["image_width"].toInt(),h=previous["image_height"].toInt();
+                if((!idOld.isEmpty()&&idOld!=r.camera.serial)||(w&&w!=r.camera.width)||(h&&h!=r.camera.height))
+                    throw std::runtime_error("相机或分辨率与已有标定不一致。请仅保存，或先备份并清除旧标定。");
+            }
             if(use&&!previous.isEmpty())writeJson(QDir(folder).filePath("before_"+id+".json"),previous);
             writeJson(path,fields);
             auto saved=parseCameraCalibration(readCameraCalibrationFile(path));

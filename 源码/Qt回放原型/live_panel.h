@@ -1,6 +1,7 @@
 #pragma once
 
 #include "image_preview.h"
+#include "calibration_parts.h"
 #include "diagnostics.h"
 #include "run_log.h"
 #include "live_experiment.h"
@@ -98,8 +99,7 @@ private:
     ExperimentMode mode = ExperimentMode::Preview;
     std::array<weld::FitOptions, 2> fit{};
     std::array<int,2> shownDirections{};
-    std::optional<CameraCalibration> calibration;
-    std::array<std::optional<cv::Vec4d>, 2> laserPlanes;
+    CalibrationParts parts;
     QString imageCameraSerial, regionCameraSerial;
     QSize regionImageSize;
     std::optional<quint64> shownPreviewFrame;
