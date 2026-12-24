@@ -6,7 +6,7 @@
 namespace eye {
 using Pose = cv::Matx44d;
 struct Pair {
-    Pose baseFromTool, cameraFromBoard;
+    Pose referenceFromTool, cameraFromBoard;
 };
 struct Result {
     Pose toolFromCamera;
@@ -23,6 +23,9 @@ HandEye decode(const QJsonObject &fields);
 double angle(const Pose &a,const Pose &b);
 double distance(const Pose &a,const Pose &b);
 void checkStill(const Pose &a,const Pose &b);
-cv::Vec3d toBase(const HandEye &eye, const Pose &baseFromTool,int tool,const QString &controller,cv::Vec3d point);
+cv::Vec3d toReference(const HandEye &eye, const Pose &referenceFromTool,int tool,const QString &controller,cv::Vec3d point);
+inline cv::Vec3d toBase(const HandEye &eye,const Pose &baseFromTool,int tool,const QString &controller,cv::Vec3d point){
+    return toReference(eye,baseFromTool,tool,controller,point);
+}
 Result solve(const std::vector<Pair> &pairs);
 }

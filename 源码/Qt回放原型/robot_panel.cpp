@@ -152,7 +152,7 @@ RobotPanel::RobotPanel(RunLog *logger,QLabel *indicator):log(logger),header(indi
     fileInfo.setTextInteractionFlags(Qt::TextSelectableByMouse);
     fileInfo.setText("连接后自动按会话保存 CSV，时间取自本机。");
     page->addWidget(&fileInfo);
-    auto *hint=new QLabel("下拉框切换只读显示。手眼标定和定位仍使用基座系工具位姿。CSV 主列记录基座位姿，附加列记录所选显示值。");
+    auto *hint=new QLabel("手眼标定使用用户系（现场全局），请核对用户系号和工具号。实时定位的基座输出和 CSV 主列仍为基座系。");
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#526e81;");
     page->addWidget(hint);
@@ -281,9 +281,12 @@ void RobotPanel::request()
     watchdog.start(6000);
     stale.start(1500);
     QByteArray command=wantMatrix?"matrix":"read";
-    const auto source=display.currentData().toByteArray();
-    if(source!="base")command+=' '+source;
-    if(source=="frame"||source=="user")command+=' '+QByteArray::number(userIndex.value());
+    if(eyeUser>=0)command="eye user "+QByteArray::number(eyeUser);
+    else{
+        const auto source=display.currentData().toByteArray();
+        if(source!="base")command+=' '+source;
+        if(source=="frame"||source=="user")command+=' '+QByteArray::number(userIndex.value());
+    }
     command+='\n';
     if(reader.write(command)!=command.size())fail("无法向只读进程提交查询。");
 }
@@ -332,8 +335,15 @@ void RobotPanel::receive(const QJsonObject &r)
         openRecord();
     }
     ++samples;
-    if(wantMatrix&&r.contains("matrixEnd")){
+    if(wantMatrix&&r.contains("matrixEnd")&&r["matrix_user"].toInt(-1)==eyeUser){
         matrixSample=r;
+        if(eyeUser>=0){
+            // Only the two user-frame readings belong to this eye session.
+            matrixSample["pose"]=r["displayValues"];
+            matrixSample["poseTime"]=r["displayTime"];
+            matrixSample["poseStart"]=r["userPoseStart"];
+            matrixSample["mword"]=r["userWord"];
+        }
         for(auto key:{"display","displayValues","displayError","displayTime","userIndex"})matrixSample.remove(key);
         matrixSample["tool"]=tool.value();
         matrixSample["controller"]=controller();

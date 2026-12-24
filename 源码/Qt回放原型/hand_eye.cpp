@@ -66,7 +66,7 @@ void checkStill(const Pose &a,const Pose &b)
     check(a);check(b);
     require(distance(a,b)<=.10&&angle(a,b)<=.05,"采集前后位姿变化超过 0.10 mm 或 0.05°，请停稳后重拍。");
 }
-cv::Vec3d toBase(const HandEye &e,const Pose &p,int tool,const QString &controller,cv::Vec3d pt)
+cv::Vec3d toReference(const HandEye &e,const Pose &p,int tool,const QString &controller,cv::Vec3d pt)
 {
     require(e.tool==tool&&e.controller==controller,"控制器或工具号与手眼标定不一致。");
     check(e.toolFromCamera);check(p);
@@ -82,14 +82,14 @@ Pose estimate(const std::vector<Pair> &pairs,int omit)
     for(int i=0;i<int(pairs.size());++i){
         if(i==omit)continue;
         const auto &s=pairs[i];
-        const auto r=rotation(s.baseFromTool);
+        const auto r=rotation(s.referenceFromTool);
         // Sum rotational leverage about independent tool axes, in radians.
         for(int j=0;j<i;++j)if(j!=omit){
             cv::Vec3d w;
-            cv::Rodrigues(rotation(pairs[j].baseFromTool).t()*r,w);
+            cv::Rodrigues(rotation(pairs[j].referenceFromTool).t()*r,w);
             spread+=w*w.t();
         }
-        gr.emplace_back(r);gt.emplace_back(translation(s.baseFromTool));
+        gr.emplace_back(r);gt.emplace_back(translation(s.referenceFromTool));
         br.emplace_back(rotation(s.cameraFromBoard));bt.emplace_back(translation(s.cameraFromBoard));
     }
     cv::Mat vals;
@@ -112,20 +112,20 @@ Result solve(const std::vector<Pair> &pairs)
     require(n>=minimum&&n<=80,"选取 8–80 组有效姿态，建议 12–16 组。");
     for(int i=0;i<n;++i){
         const auto &p=pairs[i];
-        check(p.baseFromTool);check(p.cameraFromBoard);
+        check(p.referenceFromTool);check(p.cameraFromBoard);
         require(p.cameraFromBoard(2,3)>0,"棋盘深度无效。");
         for(int j=0;j<i;++j){
-            if(distance(p.baseFromTool,pairs[j].baseFromTool)<1. &&
-               angle(p.baseFromTool,pairs[j].baseFromTool)<.5)
+            if(distance(p.referenceFromTool,pairs[j].referenceFromTool)<1. &&
+               angle(p.referenceFromTool,pairs[j].referenceFromTool)<.5)
                 throw std::runtime_error(QString("已选第 %1 和第 %2 组位姿重复，请取消一组并补拍。").arg(j+1).arg(i+1).toStdString());
         }
     }
     Result r;
     r.toolFromCamera=estimate(pairs,-1);
     for(int i=0;i<n;++i){
-        // The held-out board must coincide with the fixed board in the base frame.
+        // The held-out board must coincide with the fixed board in the fixed reference frame.
         const auto x=estimate(pairs,i);
-        const auto board=[&](int k){return pairs[k].baseFromTool*x*pairs[k].cameraFromBoard;};
+        const auto board=[&](int k){return pairs[k].referenceFromTool*x*pairs[k].cameraFromBoard;};
         const auto predicted=board(i);
         cv::Vec3d center(0,0,0);
         double sum=0;

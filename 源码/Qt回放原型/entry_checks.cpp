@@ -390,15 +390,21 @@ static void testHandEye()
     auto r=solve(data);
     require(distance(r.toolFromCamera,x)<1.e-6 && angle(r.toolFromCamera,x)<1.e-6 && r.rms<1.e-6,
             "eye-in-hand transform direction");
+    const auto userFromBase=transform({-.5,.22,1.1},{620,-890,50});
+    auto user=data;
+    for(auto &pair:user)pair.referenceFromTool=userFromBase*pair.referenceFromTool;
+    const auto inUser=solve(user);
+    require(cv::norm(inUser.toolFromCamera-r.toolFromCamera)<1.e-6 && inUser.rms<1.e-6,
+            "hand-eye must be invariant to a fixed reference change");
     auto calib=decode(encode({r.toolFromCamera,3,"test"}));
-    auto q=toBase(calib,data[0].baseFromTool,3,"test",{0,0,400});
+    auto q=toBase(calib,data[0].referenceFromTool,3,"test",{0,0,400});
     require(cv::norm(q-cv::Vec3d(390,100,710))<1.e-6,"base from camera");
     auto fails=[](auto f){try{f();}catch(const std::exception &){return true;}return false;};
     require(fails([&]{solve(flat);})&&fails([&]{solve(axis);}),"hand eye excitation");
-    require(fails([&]{toBase(calib,data[0].baseFromTool,4,"test",{});})&&
-            fails([&]{toBase(calib,data[0].baseFromTool,3,"other",{});}),"wrong tool/controller");
+    require(fails([&]{toBase(calib,data[0].referenceFromTool,4,"test",{});})&&
+            fails([&]{toBase(calib,data[0].referenceFromTool,3,"other",{});}),"wrong tool/controller");
     auto reflection=Pose::eye();reflection(0,0)=-1.;
-    require(fails([&]{check(reflection);})&&fails([&]{checkStill(data[0].baseFromTool,data[1].baseFromTool);}),"bad pose guard");
+    require(fails([&]{check(reflection);})&&fails([&]{checkStill(data[0].referenceFromTool,data[1].referenceFromTool);}),"bad pose guard");
     auto bad=data;bad[3]=bad[2];
     require(fails([&]{solve(bad);}),"duplicate hand-eye pose");
     bad=data;bad[4].cameraFromBoard(0,3)+=15;

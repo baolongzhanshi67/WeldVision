@@ -16,6 +16,8 @@ struct Session {
     double pitch=0;
     int tool=0;
     QString controller,path;
+    int user=-1; // -1 is reserved for legacy base-frame recordings.
+    QString frame() const {return user<0?QString("基座系"):QString("用户系 %1（现场全局）").arg(user);}
 };
 struct Shot {
     QString id,error;
@@ -50,7 +52,11 @@ Pose checked(const QJsonObject &o,const Session &s){
     ensure(bits>=0&&!(bits&16)&&!(bits&4),"机器人报告运动或急停，请等待现场人员核对状态。");
     const auto begin=ms(o,"request"),end=ms(o,"matrixEnd");
     ensure(begin<=ms(o,"matrixStart")&&ms(o,"matrixStart")<=end&&end-begin<=1200,"本轮机器人读取延迟过大。");
-    Pose p=eye::matrix(o["base_from_tool"]);
+    if(s.user>=0){
+        ensure(o["matrix_user"].toInt(-1)==s.user&&o["active_tool"].toInt(-1)==s.tool&&
+               !o.contains("base_from_tool"),"用户系号或工具号不符，禁止混用不同参考系的位姿。");
+    }else ensure(!o.contains("matrix_user")&&!o.contains("user_from_tool"),"旧基座记录中出现用户系位姿。");
+    Pose p=eye::matrix(o[s.user>=0?"user_from_tool":"base_from_tool"]);
     const auto values=o["pose"].toArray();
     ensure(values.size()==6,"缺少 TCP 读数。");
     for(int i=0;i<3;++i)ensure(values[i].isDouble()&&std::abs(values[i].toDouble()-p(i,3))<=.1,
@@ -68,7 +74,7 @@ Pose bracket(const Shot &shot,const Session &s){
 Shot process(Shot shot,QImage im,CameraCalibration cam,Session s)
 {
     try{
-        shot.pair.baseFromTool=bracket(shot,s);
+        shot.pair.referenceFromTool=bracket(shot,s);
         ensure(!im.isNull()&&im.size()==QSize(cam.width,cam.height),"缺图或图像尺寸与内参不一致。");
         im=im.convertToFormat(QImage::Format_Grayscale8);
         cv::Mat off(im.height(),im.width(),CV_8UC1,im.bits(),im.bytesPerLine());
@@ -79,7 +85,8 @@ Shot process(Shot shot,QImage im,CameraCalibration cam,Session s)
 }
 QJsonObject manifest(const CameraCalibration &cam,const Session &s){
     auto o=calibrationOutputFields(cam);o.remove("hand_eye");
-    o["type"]="WeldVision/static-hand-eye/1";
+    o["type"]=s.user<0?"WeldVision/static-hand-eye/1":"WeldVision/static-hand-eye/2";
+    if(s.user>=0){o["reference_frame"]="user";o["user_index"]=s.user;}
     o["columns"]=s.corners.width;o["rows"]=s.corners.height;o["square_mm"]=s.pitch;
     o["controller"]=s.controller;o["tool"]=s.tool;
     return o;
@@ -91,9 +98,14 @@ Batch restore(QString folder,CameraCalibration cam)
         QDir dir(folder);
         const auto o=readCameraCalibrationFile(dir.filePath("hand_session.json"));
         const auto saved=parseCameraCalibration(o);
-        ensure(o["type"]=="WeldVision/static-hand-eye/1"&&saved.serial==cam.serial&&saved.width==cam.width&&saved.height==cam.height&&
+        const bool user=o["type"]=="WeldVision/static-hand-eye/2";
+        ensure((user||o["type"]=="WeldVision/static-hand-eye/1")&&saved.serial==cam.serial&&saved.width==cam.width&&saved.height==cam.height&&
                cv::norm(saved.intrinsic-cam.intrinsic)<1.e-7&&saved.distortion==cam.distortion,"目录类型、相机或内参不符。");
         b.session={{o["columns"].toInt(),o["rows"].toInt()},o["square_mm"].toDouble(),o["tool"].toInt(),o["controller"].toString(),folder};
+        if(user){
+            b.session.user=o["user_index"].toInt(-1);
+            ensure(o["reference_frame"]=="user"&&b.session.user>=0&&b.session.user<=128,"采集目录的用户坐标系信息无效。");
+        }else ensure(!o.contains("user_index")&&!o.contains("reference_frame"),"旧采集目录的参考系标识冲突。");
         const auto &s=b.session;
         ensure(s.corners.width>=3&&s.corners.width<=40&&s.corners.height>=3&&s.corners.height<=40&&s.pitch>=.01&&s.pitch<=500&&
             !s.controller.isEmpty()&&s.tool>=1&&s.tool<=32,"采集目录的棋盘或工具信息不完整。");
@@ -136,6 +148,15 @@ public:
         }
         identity.setStyleSheet("font-weight:bold;color:#165f75");
         right->addWidget(&identity);
+        auto *ref=new QHBoxLayout;
+        userNumber.setObjectName("eyeUserIndex");
+        userNumber.setRange(0,128);
+        userNumber.setValue(robot->userNumber());
+        userNumber.setMinimumWidth(112);
+        userNumber.setToolTip("使用示教器当前工具在该用户系下的完整位姿。请与现场全局坐标系号核对。");
+        refLabel.setText("用户系号（现场全局）");
+        ref->addWidget(&refLabel);ref->addWidget(&userNumber);ref->addStretch();
+        right->addLayout(ref);
         auto *text=new QLabel("固定棋盘，关两条激光。请现场人员用示教器换姿态。\n每次停稳后采一组，直到提示已保存再改变姿态。");
         text->setWordWrap(true);right->addWidget(text);
         state.setMinimumHeight(42);right->addWidget(&state);
@@ -178,6 +199,10 @@ public:
             auto b=reader.result();
             if(!b.error.isEmpty()){note(b.error,true);sync();return;}
             session=b.session;offline=true;
+            if(session.user>=0)userNumber.setValue(session.user);
+            else refLabel.setText("基座系（旧记录）");
+            userNumber.setVisible(session.user>=0);
+            if(session.user>=0)refLabel.setText("用户系号（现场全局）");
             nx.setValue(session.corners.width);ny.setValue(session.corners.height);pitch.setValue(session.pitch);
             table.setRowCount(0);shots.clear();
             for(auto &v:b.shots)append(std::move(v));
@@ -214,7 +239,8 @@ private:
     QLabel caption,identity,state,count,message;
     QTableWidget table;
     QPushButton preview{"开始预览"},snap{"采集图像和位姿"},solve{"求解手眼标定"},load{"打开手眼目录"},browse{"查看文件"},quit{"关闭"};
-    QSpinBox nx,ny;
+    QSpinBox nx,ny,userNumber;
+    QLabel refLabel;
     QDoubleSpinBox pitch;
     QFutureWatcher<ExperimentSummary> live;
     QFutureWatcher<Shot> analyzer;
@@ -240,6 +266,7 @@ private:
     void sync(){
         const bool free=!busy&&!streaming;
         const bool canEdit=free&&shots.empty();
+        userNumber.setEnabled(canEdit&&!offline);
         nx.setEnabled(canEdit);ny.setEnabled(canEdit);pitch.setEnabled(canEdit);
         load.setEnabled(free);browse.setEnabled(!session.path.isEmpty());
         preview.setEnabled(!busy&&!offline&&(!streaming||!stop));preview.setText(streaming?"停止预览":"开始预览");
@@ -255,10 +282,11 @@ private:
     void begin(){
         if(settings.serial!=cam.serial||settings.outputRoot.trimmed().isEmpty()){note("请先在设备调试选择与内参对应的相机及输出目录。",true);return;}
         if(!robot->online()||robot->interval()>1000){note("先连接机器人，查询间隔设为 200–1000 ms，建议 250 ms。",true);return;}
-        if(session.path.isEmpty())session={{nx.value(),ny.value()},pitch.value(),robot->toolNumber(),robot->controller(),{}};
+        if(session.path.isEmpty())session={{nx.value(),ny.value()},pitch.value(),robot->toolNumber(),robot->controller(),{},userNumber.value()};
+        if(session.user<0||session.user!=userNumber.value()){note("用户系号已变，请关闭后新建采集组。",true);return;}
         if(session.tool!=robot->toolNumber()||session.controller!=robot->controller()){note("控制器或工具号已变，需关闭后另建一组。",true);return;}
-        stop=false;streaming=true;fresh=false;sequence=0;frameAt=0;streamError.clear();robot->requestMatrices(true);
-        image.showImage({});sync();note("等待画面和新松基座系工具位姿。每次点击只采一组。");
+        stop=false;streaming=true;fresh=false;sequence=0;frameAt=0;streamError.clear();robot->requestEyeMatrices(session.user);
+        image.showImage({});sync();note("等待画面和"+session.frame()+"下的工具位姿。请保持本组用户系定义和工具不变。");
         live.setFuture(QtConcurrent::run([this]{
             return runLiveExperiment(settings,stop,unused,[this](const ExperimentFrame &f){
                 if(f.image.isNull()||stop)return;
@@ -283,7 +311,7 @@ private:
             ensure(now>=ms(o,"matrixEnd")&&now-ms(o,"matrixEnd")<1500,"机器人读数过期。");
             ensure(now>=frameAt&&now-frameAt<1400,"等待实时相机画面。");
             const int seq=o["seq"].toInt();
-            state.setText("工具在基座下  X / Y / Z  (mm)\n"+xyz({p(0,3),p(1,3),p(2,3)}));
+            state.setText(session.frame()+"下的工具 XYZ (mm)\n"+xyz({p(0,3),p(1,3),p(2,3)}));
             if(!fresh){fresh=true;sync();}
             if(phase==Idle)return;
             ensure(now>=started&&now-started<6000,"本组等待超时，请检查网络、帧率和读取间隔。");
@@ -316,8 +344,8 @@ private:
         try{
             if(!v.error.isEmpty())throw std::runtime_error(v.error.toStdString());
             for(const auto &a:shots)
-                ensure(eye::distance(a.pair.baseFromTool,v.pair.baseFromTool)>=1.||
-                       eye::angle(a.pair.baseFromTool,v.pair.baseFromTool)>=.5,"该姿态已经拍过，请改变观察角度。");
+                ensure(eye::distance(a.pair.referenceFromTool,v.pair.referenceFromTool)>=1.||
+                       eye::angle(a.pair.referenceFromTool,v.pair.referenceFromTool)>=.5,"该姿态已经拍过，请改变观察角度。");
             if(session.path.isEmpty()){
                 auto path=QDir(settings.outputRoot).absoluteFilePath("手眼标定/"+stamp());
                 ensure(QDir().mkpath(path),"无法创建手眼标定目录。");
@@ -332,19 +360,19 @@ private:
             ensure(file.open(QIODevice::WriteOnly)&&raw.save(&file,"PNG")&&file.commit(),"原图写入失败，请检查磁盘。");
             saveJson(dir.filePath(v.id+"_pose.json"),{{"id",v.id},{"host_ms",v.hostMs},{"before",v.before},{"after",v.after},
                 {"camera_from_board",eye::rows(v.pair.cameraFromBoard)},{"board_rms_px",v.board.rms}});
-            const auto feedback=basePoint(v);
+            const auto feedback=referencePoint(v);
             note(QString("第 %1 组已保存，角点误差 %2 px。可以换下一个姿态。").arg(v.id,num(v.board.rms))+
                 (feedback.isEmpty()?QString():"\n"+feedback));
             append(std::move(v));clearErrors();
         }catch(const std::exception &e){note(QString::fromUtf8(e.what()),true);}
         resetShot();sync();
     }
-    QString basePoint(const Shot &v)const{
+    QString referencePoint(const Shot &v)const{
         if(!cam.eye)return {};
         if(cam.eye->tool!=session.tool||cam.eye->controller!=session.controller)return "当前手眼参数的控制器或工具号不符，未换算。";
         const auto &p=v.pair.cameraFromBoard;
-        return "按已载入手眼参数换算棋盘中心  ·  基座 XYZ (mm)  "+
-            xyz(eye::toBase(*cam.eye,v.pair.baseFromTool,session.tool,session.controller,{p(0,3),p(1,3),p(2,3)}));
+        return "按已载入手眼参数换算棋盘中心  ·  "+session.frame()+" XYZ (mm)  "+
+            xyz(eye::toReference(*cam.eye,v.pair.referenceFromTool,session.tool,session.controller,{p(0,3),p(1,3),p(2,3)}));
     }
     void append(Shot v){
         QSignalBlocker blocker(&table);
@@ -374,9 +402,9 @@ private:
             pen.setPen(QPen(QColor("#fa7215"),std::max(4,im.width()/220)));pen.drawEllipse(QPointF(first.x,first.y),14,14);
         }
         image.showImage(im);
-        const auto &p=s.pair.baseFromTool;
-        caption.setText(QString("第 %1 组  ·  工具 XYZ (mm)   %2\n%3").arg(s.id,xyz({p(0,3),p(1,3),p(2,3)}),
-            cam.eye?basePoint(s):QString("绿色为内角点，橙圈在各组中应对应同一个实体角点。")));
+        const auto &p=s.pair.referenceFromTool;
+        caption.setText(session.frame()+" · "+QString("第 %1 组  ·  工具 XYZ (mm)   %2\n%3").arg(s.id,xyz({p(0,3),p(1,3),p(2,3)}),
+            cam.eye?referencePoint(s):QString("绿色为内角点，橙圈在各组中应对应同一个实体角点。")));
     }
     void compute(){
         try{
@@ -391,16 +419,16 @@ private:
                 QSignalBlocker blocker(&table);
                 for(int i=0;i<int(indices.size());++i){
                     const int row=indices[i];const auto &p=pairs[i].cameraFromBoard;
-                    auto q=eye::toBase(eyeValue,pairs[i].baseFromTool,session.tool,session.controller,{p(0,3),p(1,3),p(2,3)});
+                    auto q=eye::toReference(eyeValue,pairs[i].referenceFromTool,session.tool,session.controller,{p(0,3),p(1,3),p(2,3)});
                     table.item(row,4)->setText(num(r.heldMm[i]));
                     table.item(row,4)->setToolTip("留出方向差 "+num(r.heldDeg[i])+"°");
                     validation.append(QJsonObject{{"id",shots[row].id},{"held_center_mm",r.heldMm[i]},
-                        {"held_angle_deg",r.heldDeg[i]},{"base_center_mm",QJsonArray{q[0],q[1],q[2]}}});
-                    details+=QString("组 %1   %2 mm   %3°   基座中心 %4\n").arg(shots[row].id,num(r.heldMm[i]),num(r.heldDeg[i]),xyz(q));
+                        {"held_angle_deg",r.heldDeg[i]},{session.user<0?"base_center_mm":"user_center_mm",QJsonArray{q[0],q[1],q[2]}}});
+                    details+=session.frame()+QString(" · 组 %1   %2 mm   %3°   棋盘中心 %4\n").arg(shots[row].id,num(r.heldMm[i]),num(r.heldDeg[i]),xyz(q));
                 }
             }
             int maxRot=int(std::max_element(r.heldDeg.begin(),r.heldDeg.end())-r.heldDeg.begin());
-            auto text=QString("采用 %1 组    工具 %2\n留出中心 RMS %3 mm，最大 %4 mm（组 %5）\n最大方向差 %6°（组 %7）")
+            auto text=session.frame()+" · "+QString("采用 %1 组    工具 %2\n留出中心 RMS %3 mm，最大 %4 mm（组 %5）\n最大方向差 %6°（组 %7）")
                 .arg(indices.size()).arg(session.tool).arg(num(r.rms),num(r.heldMm[r.worst]),shots[indices[r.worst]].id,
                     num(r.maxAngle),shots[indices[maxRot]].id);
             if(r.heldMm[r.worst]>3.||r.maxAngle>1.){
@@ -423,6 +451,8 @@ private:
                 fields[i?"tracking_laser_plane":"start_laser_plane"]=QJsonArray{v[0],v[1],v[2],v[3]};
             }
             fields["hand_eye_checks"]=validation;
+            fields["hand_eye_reference"]=session.user<0?"base":"user";
+            if(session.user>=0)fields["hand_eye_user_index"]=session.user;
             fields["hand_eye_rms_mm"]=r.rms;
             fields["columns"]=session.corners.width;fields["rows"]=session.corners.height;fields["square_mm"]=session.pitch;
             auto file=QDir(session.path).filePath("hand_eye_"+stamp()+".json");

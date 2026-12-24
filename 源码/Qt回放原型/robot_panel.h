@@ -8,7 +8,9 @@ class RobotPanel final : public QWidget {
 public:
     RobotPanel(RunLog *log,QLabel *header);
     ~RobotPanel() override;
-    void requestMatrices(bool on){wantMatrix=on;matrixSample={};}
+    void requestMatrices(bool on){wantMatrix=on;eyeUser=-1;matrixSample={};}
+    void requestEyeMatrices(int index){wantMatrix=true;eyeUser=index;matrixSample={};}
+    int userNumber() const {return userIndex.value();}
     std::function<void(const QJsonObject&)> onMatrix;
     std::function<void()> onLoss;
     QJsonObject matrixReading() const {return matrixSample;}
@@ -45,6 +47,7 @@ private:
     QFile csv;
     QString folder,endpoint;
     bool wantMatrix=false;
+    int eyeUser=-1;
     QJsonObject matrixSample;
     int samples=0;
     std::optional<quint32> previous;

@@ -86,6 +86,7 @@ struct Session {
     int (*pose)(Rpy*,float*,int,int,int,int)=nullptr;
     int (*currentPose)(Rpy*,float*,int)=nullptr;
     int (*userCoord)(unsigned char,Rpy*,int)=nullptr;
+    int (*currentIds)(unsigned char*,unsigned char*,int)=nullptr;
     int (*noap)(float*,float*,float*,float*,float*,int&,int,int,int,int)=nullptr;
     bool initialized=false;
     int id=0;
@@ -106,6 +107,7 @@ struct Session {
         bind(noap,"ReadPOSE2"); // Optional for static hand-eye sessions only.
         bind(currentPose,"ReadPOSE_RPY");
         bind(userCoord,"ReadUserCoord_RPY");
+        bind(currentIds,"ReadCurToolNumAndCurUserNum");
         return {};
     }
     QString finish(){
@@ -165,11 +167,13 @@ int runReader()
         char command[32];
         while(std::fgets(command,sizeof command,stdin)){
             const auto fields=QByteArray(command).trimmed().split(' ');
-            const bool matrix=fields.first()=="matrix";
+            const bool eye=fields.first()=="eye";
+            const bool matrix=fields.first()=="matrix"||eye;
             if(!matrix&&fields.first()!="read")break;
             const auto display=fields.size()>1?fields.at(1):QByteArray("base");
             const bool userFrame=display=="frame";
             const bool userTcp=display=="user";
+            if(eye&&!userTcp)return fail("手眼采集必须指定用户坐标系号。");
             int userIndex=-1;
             if(userFrame||userTcp){
                 bool ok=false;
@@ -201,26 +205,60 @@ int runReader()
                    {"request",started},{"statusTime",statusTime},{"poseStart",poseStart},{"poseTime",poseTime},
                    {"statusUs",statusUs},{"totalUs",totalUs}};
             if(matrix){
-                // SX322009 §4.3.15: base frame, same queried TCP as RPY. Columns N,O,A,P.
+                // §4.3.15–16. A user-frame query uses the active tool, regardless
+                // of TOOLNUM. Verify it around the two independent readings.
+                QString fault;
+                const auto checkTool=[&]{
+                    if(!eye||!fault.isEmpty())return;
+                    unsigned char active=0,currentUser=0;
+                    const int rc=sdk.currentIds?sdk.currentIds(&active,&currentUser,sdk.id):-15;
+                    if(rc)fault=QString("无法核对示教器当前工具号，接口返回 %1。").arg(rc);
+                    else if(int(active)!=tool)fault=QString("示教器工具 %1 与软件工具 %2 不一致，请核对。").arg(int(active)).arg(tool);
+                    else result["active_tool"]=int(active);
+                };
+                if(eye){
+                    result["matrix_user"]=userIndex;
+                    result["display"]="user";
+                    result["userIndex"]=userIndex;
+                    checkTool();
+                    if(fault.isEmpty()){
+                        Rpy user{};
+                        user.px=user.py=user.pz=user.rx=user.ry=user.rz=std::numeric_limits<float>::quiet_NaN();
+                        result["userPoseStart"]=utc();
+                        const int rc=sdk.pose(&user,axes,2,tool,userIndex,sdk.id);
+                        result["displayTime"]=utc();
+                        QJsonArray pose;
+                        for(float v:{user.px,user.py,user.pz,user.rx,user.ry,user.rz})
+                            if(std::isfinite(v))pose.append(double(v));
+                        if(rc)fault=QString("用户系 ReadPOSE_RPY2 返回 %1，请核对用户系号。").arg(rc);
+                        else if(pose.size()!=6)fault="用户系工具位姿无效。";
+                        else{result["displayValues"]=pose;result["userWord"]=user.mWord;}
+                    }
+                }
                 float n[3]{},o[3]{},a[3]{},p[3]{};
                 int word=0;
                 result["matrixStart"]=utc();
                 const auto queryBegin=alignment::nanos();
-                int code=sdk.noap?sdk.noap(n,o,a,p,axes,word,1,tool,0,sdk.id):-15;
+                int code=fault.isEmpty()&&sdk.noap?sdk.noap(n,o,a,p,axes,word,eye?2:1,tool,eye?userIndex:0,sdk.id):-15;
                 const auto queryEnd=alignment::nanos();
+                checkTool();
                 result["matrix_begin_ns"]=queryBegin;
                 result["matrix_end_ns"]=queryEnd;
                 result["matrixEnd"]=utc();
-                if(code)result["matrixError"]=QString("ReadPOSE2 返回 %1，%2").arg(code).arg(sdkProblem(code));
-                else{
+                if(code&&fault.isEmpty())fault=QString("ReadPOSE2 返回 %1，%2").arg(code).arg(sdkProblem(code));
+                if(!fault.isEmpty()){
+                    result["matrixError"]=fault;
+                    if(eye){result.remove("displayValues");result["displayError"]=fault;}
+                }else{
                     QJsonArray rows;
                     for(int i=0;i<3;++i)rows.append(QJsonArray{double(n[i]),double(o[i]),double(a[i]),double(p[i])});
                     rows.append(QJsonArray{0,0,0,1});
-                    result["base_from_tool"]=rows;
+                    result[eye?"user_from_tool":"base_from_tool"]=rows;
                 }
+                if(eye)result["totalUs"]=clock.nsecsElapsed()/1000;
             }
             // Display-only queries. Keep base TCP, matrix and their timestamps paired.
-            if(display!="base"){
+            if(!eye&&display!="base"){
                 Rpy view{};
                 view.px=view.py=view.pz=view.rx=view.ry=view.rz=std::numeric_limits<float>::quiet_NaN();
                 float external[6]{};
