@@ -9,6 +9,7 @@ public:
     void begin(int user,int seam,int tool);
     void append(const planning::Sample &point);
     void finish();
+    void setSources(std::vector<planning::Input> items);
 private:
     friend struct WorkbenchTests;
     planning::Window buffer;
@@ -29,7 +30,6 @@ private:
     double time=0;
     bool tracking=false,active=false,dirty=false;
     QString load(const QString &file);
-    void setSources(std::vector<planning::Input> items);
     void rebuild();
     void tick(double t);
     void updateWindow();

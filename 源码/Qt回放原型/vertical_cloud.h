@@ -1,7 +1,8 @@
 #pragma once
 #include "hand_eye.h"
 #include <opencv2/core.hpp>
-#include <QString>
+#include <QStringList>
+#include <optional>
 
 namespace vertical {
 using Point=cv::Vec3d;
@@ -17,9 +18,17 @@ struct Result {
     std::vector<Section> rows;
     int count=0,segments=0,skipped=0,used=0;
     double angle=0,tilt=0;
-    QString source,error,folder;
+    QString source,error,folder,frame,review;
+    int passes=0,tool=-1;
+    std::optional<Point> notch;
+    Points edge;
+    double height=0,width=0;
+    bool floorFound=false;
 };
 Points example();
+Points sweep(double low,double high,bool hole=true);
+Result combine(QStringList paths,int threshold,int direction);
+std::vector<Points> tracks(const Result &r,bool descending);
 void extract(Result &r);
 std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction);
 Points project(const std::vector<cv::Point2d> &pixels,const CameraCalibration &camera,const eye::Pose &pose);

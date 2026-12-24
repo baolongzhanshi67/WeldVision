@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <array>
+#include <QSet>
+#include <QFileInfo>
 #include <numeric>
 #include <stdexcept>
 
@@ -92,7 +95,7 @@ struct Strip {
 };
 struct Slice {Strip sides[2];};
 struct Candidate {
-    Plane a,b;Point axis;double angle=0;
+    Plane a,b;Point axis,origin;double angle=0;
     std::vector<Section> rows;
     int valid=0,segments=0;
 };
@@ -133,7 +136,14 @@ Candidate sections(const Points &points,Plane a,Plane b){
             double t=(cb-du*ca)/(dv+du*ma);
             Point delta=(ma*t+ca)*u+t*v;
             if(!std::isfinite(t)||cv::norm(delta)>2)row.issue="交点偏离主体";
-            else row.point+=delta;
+            else{
+                const double lo=std::max(x.minS,y.minS),hi=std::min(x.maxS,y.maxS);
+                if(lo>hi)row.issue="两侧板面高度未重叠";
+                else{
+                    const double center=(i+.5)*bin;
+                    row.point+=delta+(std::clamp(center,lo,hi)-center)*axis;
+                }
+            }
         }
         out.rows.push_back(row);
     }
@@ -146,12 +156,138 @@ Candidate sections(const Points &points,Plane a,Plane b){
             for(;i<end;++i){out.rows[i].segment=out.segments;++out.valid;}
         }else for(;i<end;++i)out.rows[i].issue="连续支持不足";
     }
-    out.a=a;out.b=b;out.axis=axis;
+    out.origin=origin;out.a=a;out.b=b;out.axis=axis;
     out.angle=std::acos(std::abs(cosine))*180/CV_PI;
     return out;
 }
+
+// Find a transverse base plate near the lowest supported corner.
+std::optional<Plane> floorPlane(const Result &r,const Candidate &c){
+    Points sample;
+    const auto step=std::max<size_t>(1,r.points.size()/50000);
+    const auto low=std::find_if(r.rows.begin(),r.rows.end(),[](const auto &s){return s.segment;});
+    for(size_t i=0;i<r.points.size();i+=step){
+        auto p=r.points[i];
+        if(c.a.distance(p)<1.5||c.b.distance(p)<1.5||cv::norm(p-low->point)>45)continue;
+        auto h=(p-low->point).dot(c.axis);
+        if(h>=-24&&h<1.5)sample.push_back(p);
+    }
+    if(sample.size()<24)return {};
+    std::mt19937 rng(1224);
+    Plane best{};int votes=0;
+    for(int i=0;i<250;++i){
+        auto a=sample[rng()%sample.size()],b=sample[rng()%sample.size()],d=sample[rng()%sample.size()];
+        Point n=(b-a).cross(d-a);
+        if(cv::norm(n)<8)continue;
+        n/=cv::norm(n);
+        if(std::abs(n.dot(c.axis))<.94)continue;
+        Plane plane{n,-n.dot(a)};
+        int hits=0;
+        for(auto p:sample)hits+=plane.distance(p)<.45;
+        if(hits>votes){best=plane;votes=hits;}
+    }
+    if(votes<24||votes<sample.size()*.25)return {};
+    best=refine(sample,best);
+    if(best.n.dot(c.axis)<0){best.n=-best.n;best.d=-best.d;}
+    if(best.n.dot(c.axis)<.94)return {};
+    return best;
+}
+double median(std::vector<double> v){
+    auto mid=v.begin()+v.size()/2;
+    std::nth_element(v.begin(),mid,v.end());return *mid;
+}
+struct Rim {Points points;double height=0,width=0;};
+Rim boundary(const Result &r,Plane wall,Plane other,Point foot,Point axis,Plane floor){
+    // Project the lower envelope of each plate onto its local face.
+    Point u=axis.cross(wall.n);
+    double vote=0;
+    for(auto p:r.points)if(wall.distance(p)<.75&&other.distance(p)>2&&cv::norm(p-foot)<35)
+        vote+=((p-foot).dot(u)>0?1:-1);
+    if(vote<0)u=-u;
+    std::array<std::vector<double>,44> bins;
+    const double scale=floor.n.dot(axis);
+    for(auto p:r.points){
+        double x=(p-foot).dot(u),h=(p.dot(floor.n)+floor.d)/scale;
+        if(x<.65||x>=22||h<.55||h>20||wall.distance(p)>.7||wall.distance(p)>=other.distance(p))continue;
+        bins[int(x*2)].push_back(h);
+    }
+    std::vector<double> inside,outside;
+    Rim rim;
+    double prev=0,last=0;
+    int rising=0,steps=0;
+    for(int i=1;i<int(bins.size());++i){
+        auto &v=bins[i];
+        if(v.size()<4)continue;
+        std::sort(v.begin(),v.end());
+        double x=(i+.5)*.5,y=v[std::min<size_t>(2,v.size()/10)];
+        if(v.back()-y<2)continue;
+        if(x<3)inside.push_back(y);
+        if(x>=13)outside.push_back(y);
+        if(x<14){
+            if(x-prev>2.6)return {};
+            if(prev&&y>last+.85)++rising;
+            if(prev&&y<last-.18)++steps;
+            prev=x;last=y;
+            if(y>1.45)rim.width=x;
+            rim.points.push_back(foot+x*u+(y-x*floor.n.dot(u)/scale)*axis);
+        }
+    }
+    if(inside.size()<2||outside.size()<3||rim.points.size()<8||rising>1||steps<2)return {};
+    rim.height=median(inside);
+    // Broad trial ranges around a 5 x 10 mm scallop, not hard-coded endpoints.
+    if(rim.height<2.4||rim.height>8.5||median(outside)>1.45||rim.width<4||rim.width>13)return {};
+    return rim;
+}
+void reviewFoot(Result &r,const Candidate &c){
+    auto floor=floorPlane(r,c);
+    if(!floor){r.review="底板覆盖不足，未判定孔口。下层需拍到孔边和底板。";return;}
+    r.floorFound=true;
+    auto foot=c.origin-c.axis*((c.origin.dot(floor->n)+floor->d)/c.axis.dot(floor->n));
+    auto a=boundary(r,c.a,c.b,foot,c.axis,*floor);
+    auto b=boundary(r,c.b,c.a,foot,c.axis,*floor);
+    if(a.points.empty()==b.points.empty()){
+        r.review="已找到底板，未见唯一的底部曲线缺口。请检查孔边和遮挡。";return;
+    }
+    auto &rim=a.points.empty()?b:a;
+    const auto &other=a.points.empty()?c.a:c.b;
+    int support=0;
+    for(auto p:r.points){
+        auto q=p-foot;
+        auto h=q.dot(c.axis);
+        if(other.distance(p)<.6&&h>.8&&h<rim.height-.4&&cv::norm(q-h*c.axis)<10)++support;
+    }
+    if(support<8){r.review="另一侧板面下部缺测，暂不判断孔口。";return;}
+    r.height=rim.height;r.width=rim.width;r.edge=std::move(rim.points);
+    r.notch=foot+c.axis*r.height;
+    r.review=QString("底部过焊孔候选 · 高约 %1 mm，边缘跨度约 %2 mm。").arg(r.height,0,'f',1).arg(r.width,0,'f',1);
+    for(auto &s:r.rows)if(s.segment&&(s.point-*r.notch).dot(c.axis)<0){
+        s.segment=0;--r.count;s.issue="低于孔口候选";
+    }
+    int previous=0;r.segments=0;
+    for(auto &s:r.rows)if(s.segment){
+        if(previous!=s.segment){++r.segments;previous=s.segment;}
+        s.segment=r.segments;
+    }
+}
+}
+std::vector<Points> tracks(const Result &r,bool descending){
+    std::vector<Points> out(r.segments);
+    for(auto &s:r.rows)if(s.segment)out.at(s.segment-1).push_back(s.point);
+    if(!out.empty()&&r.notch){
+        auto &p=out.front();
+        double d=cv::norm(p.front()-*r.notch);
+        if(d<.4)p.front()=*r.notch;
+        else if(d<=4.5)p.insert(p.begin(),*r.notch);
+    }
+    out.erase(std::remove_if(out.begin(),out.end(),[](const auto &p){return p.size()<2;}),out.end());
+    if(descending){
+        for(auto &p:out)std::reverse(p.begin(),p.end());
+        std::reverse(out.begin(),out.end());
+    }
+    return out;
 }
 void extract(Result &r){
+    r.notch.reset();r.edge.clear();r.height=r.width=0;r.floorFound=false;r.review.clear();
     r.rows.clear();r.face.clear();r.count=r.segments=0;r.angle=r.tilt=0;r.error.clear();
     require(r.points.size()>=300&&r.points.size()<=maxPoints,"点数不足或超过 300 万，请检查扫描范围。");
     for(auto p:r.points)for(auto x:p.val)require(std::isfinite(x)&&std::abs(x)<1e6,"点云坐标无效，请核对毫米单位。");
@@ -166,6 +302,7 @@ void extract(Result &r){
     require(second<best.valid*.8,"存在多条接近的立缝，请只保留目标内角附近的点云再分析。");
     r.rows=std::move(best.rows);r.count=best.valid;r.segments=best.segments;
     r.angle=best.angle;r.tilt=std::acos(std::min(1.,best.axis[2]))*180/CV_PI;
+    reviewFoot(r,best);
     r.face.reserve(r.points.size());
     for(auto p:r.points){
         double a=best.a.distance(p),b=best.b.distance(p);
@@ -184,6 +321,22 @@ Points example(){
     return p;
 }
 
+// Each horizontal step contributes a vertical profile. The three fields overlap.
+Points sweep(double low,double high,bool hole){
+    Points p;
+    std::mt19937 rng(1200+int(low));
+    std::normal_distribution<double> noise(0,.04);
+    for(int i=1;i<=112;++i){
+        double x=.25*i;
+        double rim=hole&&x<10?5*std::sqrt(1-x*x/100):0;
+        for(double z=low;z<=high;z+=.2){
+            if(z>=rim)p.emplace_back(x+noise(rng),noise(rng),z+noise(rng));
+            p.emplace_back(noise(rng),x+noise(rng),z+noise(rng));
+        }
+        if(low==0)for(int j=1;j<75;++j)p.emplace_back(x,j*.3,noise(rng));
+    }
+    return p;
+}
 // One independently calibrated laser only. Reject competing bright peaks per scan line.
 std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction){
     require(gray.type()==CV_8UC1&&!gray.empty(),"需要灰度图像。");
@@ -246,14 +399,24 @@ Points project(const std::vector<cv::Point2d> &pixels,const CameraCalibration &c
 
 
 namespace {
-void readSession(Result &r,QString dir,int threshold,int direction){
+void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &identity){
     QDir d(dir);
     auto obj=readCameraCalibrationFile(d.filePath("experiment.json"));
-    auto setup=obj["base_output"].toObject();
+    const bool user=obj.contains("user_output");
+    require(user!=obj.contains("base_output"),"采集目录必须且只能包含一种坐标系。");
+    auto setup=obj[user?"user_output":"base_output"].toObject();
+    const int number=setup["user_index"].toInt(-1);
+    require(!user||(number>=0&&number<=128),"用户系号无效。");
+    QString frame=user?QString("user_%1").arg(number):"base";
+    QJsonObject key{{"frame",frame},{"calibration",setup["calibration"]}};
+    require(identity.isEmpty()||identity==key,"各层的坐标系、工具或标定不一致，请分开分析。");
+    identity=key;r.frame=frame;
     require(obj["mode"]=="vertical_tracking_laser"&&setup["frame_clock"]=="timestamp_latch",
             "请选择新版「立焊点云」采集目录。普通原图缺少逐帧同步位姿。");
     auto cal=parseCameraCalibration(setup["calibration"].toObject());
     require(cal.eye&&cal.plane&&cal.serial==obj["camera_serial"].toString(),"采集标定信息不完整或相机不符。");
+    r.tool=cal.eye->tool;
+    int before=r.used;
     QFile frames(d.filePath("frames.csv")),poses(d.filePath("profile_poses.jsonl"));
     require(frames.open(QIODevice::ReadOnly)&&poses.open(QIODevice::ReadOnly),"缺少原图索引或逐帧位姿。");
     frames.readLine();
@@ -267,7 +430,8 @@ void readSession(Result &r,QString dir,int threshold,int direction){
             &&pose["frame_id"].toString()==QString::fromLatin1(f[2])&&pose["ticks"].toString()==QString::fromLatin1(f[3]),
             "原图与位姿编号或时间戳不符，已停止。请保留整组原始文件。");
         if(pose["status"]!="ok"){++r.skipped;continue;}
-        auto m=eye::matrix(pose["base_from_tool"]);
+        require(!user||pose["user_index"].toInt(-1)==number,"逐帧用户系号不一致。");
+        auto m=eye::matrix(pose[user?"user_from_tool":"base_from_tool"]);
         QFile bmp(d.filePath(name));
         if(!bmp.open(QIODevice::ReadOnly)){++r.skipped;continue;}
         auto bytes=bmp.readAll();
@@ -279,7 +443,7 @@ void readSession(Result &r,QString dir,int threshold,int direction){
         r.points.insert(r.points.end(),xyz.begin(),xyz.end());++r.used;
     }
     require(poses.atEnd(),"位姿与原图记录长度不匹配。");
-    require(r.used>=4,"有效轮廓不足 4 帧，请检查光条、阈值和位姿匹配。");
+    require(r.used-before>=4,"有效轮廓不足 4 帧，请检查光条、阈值和位姿匹配。");
 }
 void readText(Result &r,QString path){
     QFile file(path);require(file.open(QIODevice::ReadOnly),"点云文件无法打开。");
@@ -299,11 +463,37 @@ void readText(Result &r,QString path){
 }
 }
 Result process(QString file,int threshold,int direction){
+    return combine(file.isEmpty()?QStringList{}:QStringList{file},threshold,direction);
+}
+Result combine(QStringList paths,int threshold,int direction){
     Result r;
     try{
-        if(file.isEmpty()){r.source="合成示例 · 单侧缺测";r.points=example();}
-        else if(QFileInfo(file).isDir()){r.source="采集记录 · 基座系";readSession(r,file,threshold,direction);}
-        else{r.source="导入点云 · 文件坐标系";readText(r,file);}
+        if(paths.isEmpty()){
+            r.source="合成示例 · 竖线横扫 · 三层重叠";r.frame="demo";r.passes=3;
+            for(double low:{0.,32.,64.}){
+                auto layer=sweep(low,low+42);
+                r.points.insert(r.points.end(),layer.begin(),layer.end());
+            }
+        }else{
+            QSet<QString> seen;
+            QJsonObject identity;
+            bool sessions=QFileInfo(paths.first()).isDir();
+            for(auto path:paths){
+                QFileInfo f(path);
+                auto key=f.canonicalFilePath().toCaseFolded();
+                require(!key.isEmpty()&&!seen.contains(key),"文件或目录不存在，或已追加过该层。");
+                seen.insert(key);
+                require(sessions==f.isDir(),"请分别处理采集目录和外部 XYZ 文件。");
+                if(sessions)readSession(r,path,threshold,direction,identity);
+                else{
+                    auto n=r.points.size();readText(r,path);
+                    require(r.points.size()>n,"有一层为空，请检查输入文件。");r.frame="file";
+                }
+                ++r.passes;
+            }
+            r.source=QString("%1 组 · ").arg(r.passes)+(sessions?
+                (r.frame=="base"?QString("基座系"):"用户系 "+r.frame.mid(5)):"外部 XYZ · 同系待核");
+        }
         try{extract(r);}catch(const std::exception &e){r.error=QString::fromUtf8(e.what());}
     }catch(const std::exception &e){r.points.clear();r.error=QString::fromUtf8(e.what());}
     return r;
@@ -329,12 +519,25 @@ void save(const Result &r,const QString &root,int threshold,int direction,QStrin
             s<<','<<v.a<<','<<v.b<<','<<v.issue<<'\n';
         }
     });
+    write("vertical_preview.csv",[&](QTextStream &s){
+        s<<"preview_only,frame,segment,point,x_mm,y_mm,z_mm\n";
+        int id=0;
+        for(auto &path:tracks(r,false)){
+            ++id;int i=0;
+            for(auto p:path)s<<"true,"<<r.frame<<','<<id<<','<<++i<<','<<p[0]<<','<<p[1]<<','<<p[2]<<'\n';
+        }
+    });
+    if(r.notch)write("bottom_edge.csv",[&](QTextStream &s){
+        s<<"kind,x_mm,y_mm,z_mm\n";
+        auto p=*r.notch;s<<"candidate,"<<p[0]<<','<<p[1]<<','<<p[2]<<'\n';
+        for(auto v:r.edge)s<<"edge,"<<v[0]<<','<<v[1]<<','<<v[2]<<'\n';
+    });
     write("复核说明.txt",[&](QTextStream &s){
         s<<r.source<<"\n毫米，假定 Z 轴竖直。截面间隔 3 mm。segment=0 表示无有效交点，禁止跨段连接。\n"
          <<"点数 "<<r.points.size()<<"，有效截面 "<<r.count<<"，分段 "<<r.segments
          <<"，有效帧 "<<r.used<<"，跳过帧 "<<r.skipped<<"\n光条阈值 "<<threshold<<"，方向模式 "<<direction
          <<"（0 自动，1 逐行，2 逐列，仅采集目录生效）\n"<<r.error
-         <<"\n双板交线为局部拟合参考。未确认物理起终点、过焊孔或定位精度。禁止用作运动指令。\n";
+         <<"\n分层数 "<<r.passes<<"，按输入坐标合并。"<<r.review<<"\nvertical_preview.csv 按 Z 从低到高分段，仅供复核。上下界为观测范围，孔边为候选。未确认物理起终点或定位精度。禁止用作运动指令。\n";
     });
     folder=d.absolutePath();
 }

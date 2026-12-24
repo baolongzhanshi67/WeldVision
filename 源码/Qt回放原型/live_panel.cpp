@@ -175,6 +175,20 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
         return QJsonObject{{"start_point",a},{"end_point",b},{"manual",true}};
     });
     tabs->addTab(planner,"轨迹规划");
+    cloud->preview=[this](const vertical::Result &r,bool descending){
+        std::vector<planning::Input> paths;
+        auto segments=vertical::tracks(r,descending);
+        int index=0;
+        for(auto &points:segments){
+            const int number=descending?int(segments.size())-index:index+1;
+            QString name=QString("立焊 · 段 %1 · %2").arg(number).arg(descending?"向下":"向上");
+            planning::Input item{std::move(points),name,r.frame,0,r.tool};
+            item.note=r.source+" · 观测段，端点待核。"+r.review;
+            paths.push_back(std::move(item));++index;
+        }
+        if(paths.empty())return;
+        planner->setSources(std::move(paths));tabs->setCurrentWidget(planner);
+    };
     auto *stack = new QSplitter(Qt::Vertical);
     stack->setChildrenCollapsible(false);
     stack->addWidget(tabs);
@@ -1022,6 +1036,7 @@ void LivePanel::start(ExperimentMode requested)
             return;
         }
         settings.frameLimit=cloud->frameLimit();
+        settings.outputUser=cloud->outputUser();
         settings.calibration=parts.camera;
         if(settings.calibration)settings.calibration->plane=parts.planes[1];
         if(!beginBase(settings))return;

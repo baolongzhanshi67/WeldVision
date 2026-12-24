@@ -865,7 +865,7 @@ int main(int argc, char **argv)
     try{testVertical();}catch(const std::exception &e){
         log << "Vertical test failed " << e.what() << Qt::endl;return 1;
     }
-    log << "Vertical cloud checks passed" << Qt::endl;
+    log << "Vertical cloud checks passed: bottom scallop, solid, crop, gap, XYZ, 192 vertical BMPs, user frame guards" << Qt::endl;
     testDualPlanes();
     testHandEye();
     testBaseSync();

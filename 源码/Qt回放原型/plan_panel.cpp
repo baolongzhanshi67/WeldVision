@@ -24,6 +24,7 @@ Input rough(const QJsonObject &row){
     return in;
 }
 QString coord(QString frame){
+    if(frame=="file")return "外部文件坐标系";
     if(frame=="base")return "基座系";
     if(frame=="user")return "用户系 · 编号未定";
     if(frame.startsWith("user_"))return "用户系 "+frame.mid(5);

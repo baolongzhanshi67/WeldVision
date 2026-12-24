@@ -8,7 +8,21 @@
 void testVertical(){
     using namespace vertical;
     auto check=[](bool ok,const char *why){if(!ok)throw std::runtime_error(why);};
-    auto a=process({},80,0);
+    auto demo=process({},80,0);
+    if(!demo.error.isEmpty())throw std::runtime_error(demo.error.toStdString());
+    check(demo.passes==3&&demo.segments==1&&demo.floorFound&&demo.notch.has_value(),"bottom scallop");
+    check(std::abs(demo.height-5)<.65&&std::abs(demo.width-10)<1.3,"rim dimensions");
+    auto down=tracks(demo,true);
+    check(down.size()==1&&down.front().front()[2]>100&&cv::norm(down.front().back()-*demo.notch)<.01,"preview ends at rim");
+    Result solid;solid.points=sweep(0,45,false);extract(solid);
+    check(solid.floorFound&&!solid.notch,"solid base");
+    Result partial;partial.points=sweep(35,75);extract(partial);
+    check(!partial.notch&&!partial.floorFound,"crop is not a notch");
+    Result swapped;swapped.points=sweep(0,45);
+    for(auto &p:swapped.points)p=Point(-p[1]+320,p[0]-220,p[2]+87);
+    extract(swapped);
+    check(swapped.notch&&std::abs((*swapped.notch)[2]-92)<.8,"alternate face and origin");
+    Result a;a.points=example();extract(a);check(!a.notch,"middle dropout is not a notch");
     if(a.count<=30||a.segments!=2)throw std::runtime_error(QString("%1 %2 segments %3").arg(a.error).arg(a.count).arg(a.segments).toStdString());
     check(a.count>30&&a.segments==2,"two vertical segments");
     for(auto &s:a.rows)if(s.segment){
@@ -20,6 +34,18 @@ void testVertical(){
     QString out;save(a,dir.path(),80,0,out);
     auto b=process(out+"/cloud.xyz",80,0);
     check(b.segments==2&&b.count==a.count,"xyz roundtrip");
+    QString l,h,m;
+    Result layer;
+    layer.points=sweep(0,42);save(layer,dir.path(),80,1,l);
+    layer.points=sweep(64,106);save(layer,dir.path(),80,1,h);
+    layer.points=sweep(32,74);save(layer,dir.path(),80,1,m);
+    auto two=combine({l+"/cloud.xyz",h+"/cloud.xyz"},80,1);
+    check(two.notch&&two.segments==2&&tracks(two,false).size()==2,"unscanned gap");
+    auto three=combine({h+"/cloud.xyz",l+"/cloud.xyz",m+"/cloud.xyz"},80,1);
+    check(three.notch&&three.segments==1&&three.count>=32,"overlap out of order");
+    save(three,dir.path(),80,1,out);
+    check(QFile::exists(out+"/bottom_edge.csv")&&QFile::exists(out+"/vertical_preview.csv"),"preview files");
+    check(combine({l+"/cloud.xyz",l+"/cloud.xyz"},80,1).points.empty(),"duplicate");
     Result flat;
     for(auto p:a.points)if(p[2]<.25||p[1]<.3)flat.points.push_back(p);
     bool rejected=false;
@@ -79,6 +105,42 @@ void testVertical(){
     check(scan.used==72&&scan.skipped==13&&scan.segments==2,"frame reconstruction");
     for(auto &s:scan.rows)if(s.segment)
         check(std::hypot(s.point[0],s.point[1])<.25&&(s.point[2]<36||s.point[2]>45),"simulated known V");
+    // Rebuild two overlapping user-frame scans from vertical stripes and
+    // per-exposure poses. No coordinates from the expected output are imported.
+    auto layerImages=[&](QString prefix,int user,int low){
+        QString path=dir.filePath(prefix);
+        check(QDir().mkpath(path),"test folder");
+        auto config=setup;config["user_index"]=user;
+        put(prefix+"/experiment.json",QJsonDocument(QJsonObject{{"camera_serial","mock"},
+            {"mode","vertical_tracking_laser"},{"user_output",config}}).toJson());
+        QByteArray rows="index,file,frame_id,camera_ticks,camera_tick_hz\n",poses;
+        cv::Mat stripeImage(220,300,CV_8UC1,cv::Scalar(8));
+        cv::line(stripeImage,{150,10},{150,190},cv::Scalar(225),3);
+        cv::imencode(".bmp",stripeImage,bmp);
+        for(int i=1;i<=96;++i){
+            const QString name=QString("frame_%1.bmp").arg(i,6,10,QChar('0'));
+            put(prefix+"/"+name,QByteArray(reinterpret_cast<const char*>(bmp.data()),int(bmp.size())));
+            auto id=QByteArray::number(i);
+            rows+=id+","+name.toUtf8()+","+id+","+id+",1000\n";
+            eye::Pose m(1,0,0,i<=48?(49-i)*.5:0, 0,0,1,-400+(i>48?(i-48)*.5:0),
+                        0,-1,0,low+22, 0,0,0,1);
+            poses+=QJsonDocument(QJsonObject{{"index",i},{"frame_id",QString::number(i)},
+                {"ticks",QString::number(i)},{"status","ok"},{"user_index",user},
+                {"user_from_tool",eye::rows(m)}}).toJson(QJsonDocument::Compact)+'\n';
+        }
+        put(prefix+"/frames.csv",rows);put(prefix+"/profile_poses.jsonl",poses);
+        return path;
+    };
+    auto first=layerImages("low",1,0),second=layerImages("high",1,35);
+    auto joined=combine({second,first},80,1);
+    check(joined.frame=="user_1"&&joined.used==192&&joined.segments==1&&joined.count>=24&&!joined.notch,
+          "vertical BMPs to overlapped user cloud");
+    check(combine({first,dir.path()},80,1).points.empty(),"base vs user");
+    setup["user_index"]=2;
+    put("high/experiment.json",QJsonDocument(QJsonObject{{"camera_serial","mock"},
+        {"mode","vertical_tracking_laser"},{"user_output",setup}}).toJson());
+    check(combine({first,second},80,1).points.empty(),"different user ids");
+    check(process(second,80,1).points.empty(),"pose user mismatch");
     put("profile_poses.jsonl",matches.mid(matches.indexOf('\n')+1));
     check(process(dir.path(),80,0).points.empty(),"reject shifted poses");
 }

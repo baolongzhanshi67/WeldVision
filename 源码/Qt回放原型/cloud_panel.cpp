@@ -48,7 +48,7 @@ public:
             auto size=image.size().scaled(this->size(),Qt::KeepAspectRatio);
             p.drawImage(QRect((width()-size.width())/2,(height()-size.height())/2,size.width(),size.height()),image);return;
         }
-        if(data.points.empty()){p.drawText(rect(),Qt::AlignCenter,"先点「合成示例」查看两侧板面和分段交点");return;}
+        if(data.points.empty()){p.drawText(rect(),Qt::AlignCenter,"点击「合成示例」查看三层横扫和底部过焊孔");return;}
         QPolygonF buckets[3];
         size_t stride=std::max<size_t>(1,data.points.size()/90000);
         for(size_t i=0;i<data.points.size();i+=stride)
@@ -56,8 +56,35 @@ public:
         const QColor colors[]{QColor("#536d7b"),QColor("#36b3ed"),QColor("#63dfba")};
         for(int k=0;k<3;++k){p.setPen(QPen(colors[k],k?1.6:1));p.drawPoints(buckets[k]);}
         p.setRenderHint(QPainter::Antialiasing);
+        for(auto &line:vertical::tracks(data,false)){
+            QPolygonF poly;for(auto q:line)poly<<screen(q);
+            p.setPen(QPen(QColor("#ffac46"),2));p.drawPolyline(poly);
+        }
         p.setPen(Qt::NoPen);p.setBrush(QColor("#ffac46"));
         for(const auto &s:data.rows)if(s.segment)p.drawEllipse(screen(s.point),3,3);
+        if(data.notch){
+            auto mark=screen(*data.notch);
+            p.setPen(QPen(QColor("#ff7591"),2));
+            QPolygonF rim;rim<<mark;for(auto q:data.edge)rim<<screen(q);p.drawPolyline(rim);
+            p.setBrush(QColor("#ff7591"));p.drawEllipse(mark,5,5);
+            auto anchor=mark+QPointF(-43,-22);p.drawLine(mark,anchor);
+            p.fillRect(QRectF(anchor.x()-90,anchor.y()-13,90,26),QColor("#112430"));
+            p.setPen(Qt::white);
+            p.drawText(QRectF(anchor.x()-90,anchor.y()-13,88,26),Qt::AlignCenter,"孔口候选");
+            if(width()>=510&&height()>=280&&zoom<=1.01){
+                // Magnify the actual edge samples with the same projection.
+                const QRectF inset(width()-171,height()-137,158,124);
+                p.save();p.setPen(QColor("#52717e"));p.setBrush(QColor("#183343"));
+                p.drawRoundedRect(inset,6,6);
+                p.setPen(Qt::white);p.drawText(inset.adjusted(10,6,0,0),Qt::AlignTop,"孔边放大");
+                auto src=rim.boundingRect();
+                const double ratio=std::min(127./std::max(1.,src.width()),62./std::max(1.,src.height()));
+                QPolygonF detail;
+                for(auto q:rim)detail<<inset.center()+QPointF(0,14)+(q-src.center())*ratio;
+                p.setPen(QPen(QColor("#ff8aa3"),2));p.drawPolyline(detail);
+                p.setBrush(QColor("#ff8aa3"));p.drawEllipse(detail.first(),4,4);p.restore();
+            }
+        }
         p.setPen(Qt::white);p.drawText(14,23,data.source);
     }
 };
@@ -66,7 +93,7 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     auto *page=new QVBoxLayout(this);
     auto *top=new QHBoxLayout;
     page->addLayout(top);
-    auto *title=new QLabel("立焊内角  /  局部点云");
+    auto *title=new QLabel("立焊 · 分层横扫");
     title->setStyleSheet("font-size:19px;font-weight:bold");top->addWidget(title);top->addStretch();
     auto button=[&](QBoxLayout *bar,QString name,auto fn){
         auto *btn=new QPushButton(name);bar->addWidget(btn);connect(btn,&QPushButton::clicked,this,fn);return btn;
@@ -74,13 +101,13 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     button(top,"合成示例",[this]{if(!busy&&!loading)run({});})->setObjectName("cloudDemo");
     button(top,"导入 XYZ / TXT",[this]{
         if(busy||loading)return;
-        auto path=QFileDialog::getOpenFileName(this,"局部点云 · 毫米，Z 向上，每行前三列 XYZ",{},"点云 (*.xyz *.txt)");
-        if(!path.isEmpty())run(path);
+        auto path=QFileDialog::getOpenFileNames(this,"可多选同一坐标系的局部点云 · 毫米，Z 向上，每行前三列 XYZ",{},"点云 (*.xyz *.txt)");
+        if(!path.isEmpty())add(QStringList{path});
     });
     button(top,"打开采集目录",[this]{
         if(busy||loading)return;
         auto path=QFileDialog::getExistingDirectory(this,"选择含 profile_poses.jsonl 的立焊原图目录",output());
-        if(!path.isEmpty())run(path);
+        if(!path.isEmpty())add(QStringList{path});
     });
     save.setText("保存结果");top->addWidget(&save);
     connect(&save,&QPushButton::clicked,this,[this]{
@@ -94,15 +121,17 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     auto *body=new QHBoxLayout;page->addLayout(body,1);
     auto *left=new QVBoxLayout;body->addLayout(left,3);
     view=new CloudView;view->setMinimumSize(280,200);left->addWidget(view,1);
-    left->addWidget(new QLabel("蓝 / 绿  两侧板面     橙  交点     灰  其他点    ·    拖动旋转，滚轮缩放，双击复位"));
+    left->addWidget(new QLabel("蓝绿  两块立板　橙  交线　粉  孔边候选　·　拖动旋转，滚轮缩放"));
     controls=new QWidget;
     body->addWidget(controls,2);
     auto *right=new QVBoxLayout(controls);right->setContentsMargins(5,0,0,0);
     auto text=[&](QString line){auto *l=new QLabel(line);l->setWordWrap(true);right->addWidget(l);};
-    text("① 先查原图  ·  只开跟踪激光，光条应横跨立缝，两侧都可见。");
+    text("① 竖线横扫 · 每层扫过两块立板，最低层带上孔口和底板。");
     auto *params=new QHBoxLayout;right->addLayout(params);
     threshold.setRange(10,250);threshold.setValue(80);threshold.setMinimumWidth(102);
     direction.addItems({"自动判向","逐行找光条","逐列找光条"});
+    direction.setCurrentIndex(1);
+    direction.setToolTip("按图像中的方向选择。竖线逐行，横线逐列，方向不确定可用自动判向。");
     params->addWidget(new QLabel("灰度阈值"));params->addWidget(&threshold);params->addWidget(&direction);
     button(params,"单图查光条",[this]{
         auto path=QFileDialog::getOpenFileName(this,"选工业相机单线原图",output(),"原图 (*.bmp *.png *.jpg)");
@@ -113,14 +142,24 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     });
     auto changed=[this]{
         if(!still.isNull())showStripe(still);
-        else if(!lastPath.isEmpty()&&QFileInfo(lastPath).isDir()){
+        else if(!layers.isEmpty()&&QFileInfo(layers.first()).isDir()){
             message.setText("光条参数已修改，点击「重新分析」更新结果。");
-            save.setEnabled(false);
+            refresh();
         }
     };
     connect(&threshold,&QSpinBox::valueChanged,this,changed);
     connect(&direction,&QComboBox::currentIndexChanged,this,changed);
-    text("② 立缝采集  ·  需要内参、跟踪光平面、手眼标定和新松只读位姿。使用相机时钟，补偿 0 ms。");
+    text("② 分层采集 · 同一焊缝、同一坐标系，上下留重叠。");
+    auto *group=new QHBoxLayout;right->addLayout(group);
+    reference.setRange(-1,128);reference.setSpecialValueText("基座系");reference.setPrefix("用户系 ");reference.setValue(-1);
+    reference.setToolTip("选择本次采集的坐标系，Z 轴向上。导入目录沿用原记录。");
+    group->addWidget(&reference);
+    append.setText("追加下一层");append.setToolTip("勾选后，下一次采集或导入合并到当前组。新焊缝请取消。");
+    group->addWidget(&append);group->addWidget(&layerInfo);group->addStretch();
+    remove.setText("撤回一层");group->addWidget(&remove);
+    connect(&remove,&QPushButton::clicked,this,[this]{
+        auto paths=layers;if(paths.size()>1){paths.removeLast();run(paths);}
+    });
     single.setText("已确认仅开启跟踪激光，关闭起点激光");right->addWidget(&single);
     auto *bar=new QHBoxLayout;right->addLayout(bar);
     limit.setRange(5,1000);limit.setValue(100);limit.setMinimumWidth(116);
@@ -131,8 +170,12 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     connect(&single,&QCheckBox::toggled,this,[this]{refresh();});
     connect(&record,&QPushButton::clicked,this,[start]{start();});
     reopen.setText("重新分析");bar->addWidget(&reopen);
-    connect(&reopen,&QPushButton::clicked,this,[this]{run(previous);});
-    text("③ 核对分段  ·  只分析局部近直角立缝，Z 轴向上。缺测不补点，分段端点待复核。");
+    connect(&reopen,&QPushButton::clicked,this,[this]{run(layers);});
+    auto *send=new QHBoxLayout;right->addLayout(send);
+    send->addWidget(new QLabel("③ 分段预览"));order.addItems({"从上往下","从下往上"});
+    send->addWidget(&order);plan.setText("查看轨迹");plan.setObjectName("cloudPlan");send->addWidget(&plan,1);
+    plan.setStyleSheet("QPushButton:enabled {background:#12687a;color:white;font-weight:bold;}");
+    connect(&plan,&QPushButton::clicked,this,[this]{if(preview)preview(view->data,order.currentIndex()==0);});
     summary.setWordWrap(true);summary.setStyleSheet("font-weight:bold;color:#11627b;");
     right->addWidget(&summary);
     sections.setColumnCount(4);sections.setHorizontalHeaderLabels({"段号","下界 mm","上界 mm","截面数"});
@@ -144,19 +187,25 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     message.setText("分析结果只供复核，不发送给机器人。导入点云使用毫米单位，前三列 X Y Z，无表头。");
     connect(&job,&QFutureWatcher<vertical::Result>::finished,this,[this]{
         loading=false;
-        view->display(job.result());
+        auto result=job.result();
+        if(!result.points.empty()){
+            layers=pending;
+            if(layers.isEmpty())append.setChecked(false);
+        }
+        view->display(std::move(result));
         const auto &r=view->data;
         if(r.points.empty())summary.setText("无可用点云");
         else summary.setText(QString("%1 点  ·  %2 个有效截面  ·  %3 段").arg(r.points.size()).arg(r.count).arg(r.segments)
           +(r.count?QString("  ·  倾斜 %1°").arg(r.tilt,0,'f',1):QString()));
         QString hint=r.used||r.skipped?QString("采用 %1 帧，跳过 %2 帧。").arg(r.used).arg(r.skipped):"";
-        message.setText(hint+(!r.error.isEmpty()?r.error:r.source+" · 交点由板面拟合。缺测可能来自孔洞、反光或遮挡，不自动认定过焊孔。"));
+        message.setText(hint+(!r.error.isEmpty()?r.error:r.review+" 上下界为观测范围，缺测不跨段。仅预览。"));
         for(size_t i=0;i<r.rows.size();){
             if(!r.rows[i].segment){++i;continue;}
             size_t j=i+1;
             while(j<r.rows.size()&&r.rows[j].segment==r.rows[i].segment)++j;
             int row=sections.rowCount();sections.insertRow(row);
             double lo=r.rows[i].point[2],hi=lo;
+            if(row==0&&r.notch&&cv::norm(*r.notch-r.rows[i].point)<=4.5)lo=(*r.notch)[2];
             for(size_t k=i+1;k<j;++k){lo=std::min(lo,r.rows[k].point[2]);hi=std::max(hi,r.rows[k].point[2]);}
             QStringList items{QString::number(r.rows[i].segment),QString::number(lo,'f',2),
                 QString::number(hi,'f',2),QString::number(j-i)};
@@ -172,22 +221,29 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
 void CloudPanel::refresh(){
     controls->setEnabled(!busy&&!loading);
     record.setEnabled(single.isChecked()&&!busy&&!loading);
-    save.setEnabled(!busy&&!loading&&!view->data.points.empty()&&
-        (lastPath.isEmpty()||!QFileInfo(lastPath).isDir()||
-         (lastThreshold==threshold.value()&&lastDirection==direction.currentIndex())));
-    reopen.setEnabled(!previous.isEmpty());
+    const bool current=!busy&&!loading&&!view->data.points.empty()&&
+        (layers.isEmpty()||!QFileInfo(layers.first()).isDir()||
+         (lastThreshold==threshold.value()&&lastDirection==direction.currentIndex()));
+    save.setEnabled(current);
+    plan.setEnabled(current&&view->data.error.isEmpty()&&!vertical::tracks(view->data,false).empty());
+    reopen.setEnabled(!layers.isEmpty());remove.setEnabled(layers.size()>1);
+    append.setEnabled(!layers.isEmpty());
+    layerInfo.setText(layers.isEmpty()?"":QString("%1 组").arg(layers.size()));
+    layerInfo.setToolTip(layers.join("\n"));
 }
 void CloudPanel::setCapturing(bool active){busy=active;refresh();}
-void CloudPanel::run(QString path){
+void CloudPanel::add(QStringList paths){
+    if(append.isChecked()&&!layers.isEmpty())paths=layers+paths;
+    run(paths);
+}
+void CloudPanel::run(QStringList paths){
     if(loading||busy)return;
-    lastPath=path;
-    if(!path.isEmpty()&&QFileInfo(path).isDir())previous=path;
-    else previous.clear();
+    pending=paths;
     loading=true;still={};sections.setRowCount(0);view->display({});
-    summary.setText("分析中…");message.setText("正在提取两侧板面和局部交点…");
+    summary.setText("分析中…");message.setText("正在合并同系点云，复核板面和底部孔口…");
     lastThreshold=threshold.value();lastDirection=direction.currentIndex();
     refresh();
-    job.setFuture(QtConcurrent::run([path,t=lastThreshold,d=lastDirection]{return vertical::process(path,t,d);}));
+    job.setFuture(QtConcurrent::run([paths,t=lastThreshold,d=lastDirection]{return vertical::combine(paths,t,d);}));
 }
 void CloudPanel::showStripe(const QImage &img){
     cv::Mat gray(img.height(),img.width(),CV_8UC1,const_cast<uchar*>(img.constBits()),size_t(img.bytesPerLine()));
@@ -197,11 +253,11 @@ void CloudPanel::showStripe(const QImage &img){
     for(auto p:line)painter.drawPoint(QPointF(p.x,p.y));
     painter.end();view->setImage(overlay);sections.setRowCount(0);refresh();
     summary.setText(QString("单图 · %1 个候选像素").arg(line.size()));
-    message.setText("绿色应贴着同一条激光并覆盖内角两侧。若落在反光或背景上，请调整阈值或成像。单图不生成三维立缝。");
+    message.setText("绿色应贴合本帧竖向激光。检查孔边是否被反光淹没。单图只检查光条。");
 }
 void CloudPanel::started(){
     single.setChecked(false);
-    total=good=0;matches.clear();still={};previous.clear();
+    total=good=0;matches.clear();still={};
     view->display({});sections.setRowCount(0);summary.setText("等待首帧");
     message.setText("采集中 · 顶部「停止采集」只停止记录，不控制机械臂。");
 }
@@ -213,7 +269,11 @@ void CloudPanel::matched(const alignment::Output &o){
     ++total;
     QJsonObject fields{{"index",o.input.index},{"frame_id",QString::number(o.input.deviceId)},
         {"ticks",QString::number(o.input.time.ticks)},{"status",o.status}};
-    if(o.pose&&o.status=="ok"){fields["base_from_tool"]=eye::rows(*o.pose);++good;}
+    if(o.pose&&o.status=="ok"){
+        fields[o.userIndex<0?"base_from_tool":"user_from_tool"]=eye::rows(*o.pose);
+        if(o.userIndex>=0)fields["user_index"]=o.userIndex;
+        ++good;
+    }
     matches+=QJsonDocument(fields).toJson(QJsonDocument::Compact)+'\n';
 }
 void CloudPanel::saveMatches(ExperimentSummary &r){
@@ -227,6 +287,6 @@ void CloudPanel::saveMatches(ExperimentSummary &r){
 }
 void CloudPanel::finished(QString dir,QString msg,bool success){
     message.setText(msg);
-    if(success&&!dir.isEmpty())run(dir);
+    if(success&&!dir.isEmpty())add({dir});
     else summary.setText("采集中断，请查看运行日志。");
 }

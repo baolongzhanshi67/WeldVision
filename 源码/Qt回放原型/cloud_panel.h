@@ -7,6 +7,8 @@ class CloudView;
 class CloudPanel final : public QWidget {
 public:
     CloudPanel(std::function<void()> start,std::function<QString()> root);
+    std::function<void(const vertical::Result &,bool)> preview;
+    int outputUser()const{return reference.value();}
     int frameLimit()const{return limit.value();}
     void setCapturing(bool busy);
     void started();
@@ -15,7 +17,15 @@ public:
     void saveMatches(ExperimentSummary &r);
     void finished(QString dir,QString message,bool success);
 private:
-    void run(QString path);
+    friend struct WorkbenchTests;
+    void run(QStringList paths);
+    void add(QStringList paths);
+    QStringList layers,pending;
+    QSpinBox reference;
+    QCheckBox append;
+    QPushButton plan,remove;
+    QComboBox order;
+    QLabel layerInfo;
     void showStripe(const QImage &image);
     void refresh();
     std::function<QString()> output;
@@ -31,6 +41,5 @@ private:
     QByteArray matches;
     int good=0,total=0,lastThreshold=0,lastDirection=0;
     bool busy=false,loading=false;
-    QString previous,lastPath;
     QImage still;
 };
