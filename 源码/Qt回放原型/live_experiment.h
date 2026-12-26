@@ -33,6 +33,8 @@ struct ExperimentSettings
     weld::FitOptions fit;
     QSize fitImageSize;
     std::optional<CameraCalibration> calibration;
+    QJsonObject measurementCalibration;
+    int measurementPlane=-1;
     ScanPosition rough{0, 0, 0};
     ScanPosition roughEnd{0, 0, 0};
     QJsonObject importedSeam;

@@ -42,6 +42,7 @@ struct Pose {
     qint64 at=0,rtt=0,seq=0;
     eye::Pose matrix=eye::Pose::eye();
     QString error;
+    qint64 bits=-1;
 };
 struct Output {
     Observation input;
@@ -49,6 +50,13 @@ struct Output {
     std::optional<eye::Pose> pose;
     QString status;
     Pose left,right;
+    QString stateNote() const {
+        if(!pose)return {};
+        if((left.bits>=0&&(left.bits&4))||(right.bits>=0&&(right.bits&4)))return "急停标志";
+        if(left.bits<0||right.bits<0)return "状态未知";
+        return ((left.bits|right.bits)&2)?QString("暂停标志"):QString();
+    }
+    bool preview() const {return input.event=="preview";}
     double ratio=0;
     qint64 emitted=0;
     int userIndex=-1;
@@ -87,7 +95,7 @@ public:
     void submit(Observation point);
     void poll(qint64 now,const std::function<void(const Output&)> &receive);
     bool pending() const {return !queue.empty()||(other&&other->pending());}
-    int accepted=0,skipped=0;
+    int accepted=0,skipped=0,previews=0;
     QString ioError,lastFault;
 };
 }

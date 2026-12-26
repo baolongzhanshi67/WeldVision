@@ -150,8 +150,8 @@ void Session::ingestOne(const QJsonObject &o,qint64 now){
         history.clear();p.at=now;p.error="late_pose";
     }else{
         p.at=midpoint(begin,end);p.rtt=end-begin;
-        if(bits<0||bits&6)p.error="state";
-        else if(p.rtt>maxRoundTrip||now-end>150*ms||o["totalUs"].toInteger()>150000)p.error="late_pose";
+        p.bits=bits;
+        if(p.rtt>maxRoundTrip||now-end>150*ms||o["totalUs"].toInteger()>150000)p.error="late_pose";
         else{
             try{p.matrix=eye::matrix(o[userIndex<0?"base_from_tool":"user_from_tool"]);}
             catch(const std::exception&){p.error="no_matrix";}
@@ -166,7 +166,8 @@ void Session::ingestOne(const QJsonObject &o,qint64 now){
 void Session::submit(Observation v){
     if(other)other->submit(v);
     if(v.time.target<=lastTarget&&v.time.error.isEmpty())v.time.error="clock_order";
-    if(v.time.error.isEmpty())lastTarget=v.time.target;
+    // A confirmed start refers back to an earlier preview frame.
+    if(v.time.error.isEmpty()&&v.event!="preview")lastTarget=v.time.target;
     queue.push_back(std::move(v));
 }
 void Session::write(const Output &o){
@@ -184,7 +185,7 @@ void Session::write(const Output &o){
     for(double c:{v.camera.x,v.camera.y,v.camera.z})row<<(v.probe?QString():n(c));
     for(int i=0;i<3;++i)row<< (o.point()?n((*o.point())[i]):QString());
     if(!append(matches,(row.join(',')+'\n').toUtf8())){ioError="无法写入 time_match.csv";return;}
-    if(o.point()){
+    if(o.point()&&!o.preview()){
         QStringList xyz{QString::number(accepted+1),row[0],row[1],v.event,id(t.target),row[24],row[25],row[26],
             userIndex<0?QString("base"):QString("user_%1").arg(userIndex),id(o.emitted),span,lag};
         if(!append(points,(xyz.join(',')+'\n').toUtf8()))ioError="无法写入 "+QFileInfo(points).fileName();
@@ -251,7 +252,8 @@ void Session::pollOne(qint64 now,const std::function<void(const Output&)> &recei
         }
         write(r);
         if(!ioError.isEmpty()){r.status="write";r.base.reset();r.user.reset();}
-        if(!r.input.probe){if(r.point())++accepted;else ++skipped;}
+        if(r.preview()&&r.point())++previews;
+        if(!r.input.probe&&!r.preview()){if(r.point())++accepted;else ++skipped;}
         queue.pop_front();
         receive(r);
     }

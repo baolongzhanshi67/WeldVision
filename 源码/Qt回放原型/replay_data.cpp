@@ -1,5 +1,6 @@
 #include "replay_data.h"
 #include "laser_regions.h"
+#include "base_sync.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -103,6 +104,11 @@ QJsonArray loadRecordedAnalysis(const QString &fileName)
             throw std::runtime_error(QString("逐帧识别 CSV 第 %1 行的数据不完整。").arg(lineNumber).toStdString());
 
         QJsonObject frame{{"pair", number}, {"device_id", deviceId}, {"arrival_s", seconds}, {"reason", event}};
+        for(auto key:{"x_mm","y_mm","z_mm"}){
+            bool ok=false;
+            const double value=fields.value(header.indexOf(key)).toDouble(&ok);
+            if(ok&&std::isfinite(value))frame[key]=value;
+        }
         const auto uField = fields.value(uCol);
         const auto vField = fields.value(vCol);
         if (!uField.isEmpty() || !vField.isEmpty()) {
@@ -399,5 +405,149 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
         result["candidate_v_px"] = found.candidate->point->v;
         result["modeled_result_s"] = found.modeledResultSeconds;
     }
+    return result;
+}
+
+// Original results stay separate from a refit or an explicit trial with a different laser.
+void ReplayCoordinates::load(const QString &folder,const QJsonObject &details,const QJsonArray &rows,CalibrationParts current)
+{
+    *this={};
+    const QDir dir(folder);
+    for(auto item:rows){
+        auto row=item.toObject();
+        auto &f=frames[row["pair"].toInt()];
+        f.original=row;
+        if(row.contains("x_mm")&&row.contains("y_mm")&&row.contains("z_mm"))
+            f.camera=ScanPosition{row["x_mm"].toDouble(),row["y_mm"].toDouble(),row["z_mm"].toDouble()};
+    }
+    const auto u=details["user_output"].toObject(),b=details["base_output"].toObject();
+    user=u["user_index"].toInt(details["comparison_user"].toInt(-1));
+    const auto cfg=b.isEmpty()?u:b;
+    const auto serial=details["camera_serial"].toString();
+    plane=details["measurement_plane"].toInt(details["mode"]=="find_start"?0:1);
+    try{
+        const auto snapshot=details["measurement_calibration"].toObject();
+        if(!snapshot.isEmpty())recorded=CalibrationParts{}.merged(snapshot,CalibrationParts::All);
+        if(cfg.contains("calibration"))camera=parseCameraCalibration(cfg["calibration"].toObject());
+        else if(recorded.camera&&plane>=0&&plane<2){camera=recorded.camera;camera->plane=recorded.planes[plane];}
+        if(camera&&camera->serial!=serial)camera.reset();
+        if(recorded.serial!=serial)recorded={};
+    }catch(const std::exception &){camera.reset();recorded={};}
+    if(current.camera&&!serial.isEmpty()&&current.camera->serial==serial&&
+       (!camera||(camera->width==current.camera->width&&camera->height==current.camera->height&&
+        camera->distortion==current.camera->distortion&&cv::norm(camera->intrinsic-current.camera->intrinsic)<1e-8)))
+        local=std::move(current);
+
+    for(QString name:{"coordinates.csv","time_match.csv","time_match_user.csv","time_match_base.csv","frames.csv"}){
+        QFile file(dir.filePath(name));
+        if(!file.open(QIODevice::ReadOnly|QIODevice::Text))continue;
+        QTextStream stream(&file);
+        try{
+            const auto header=csvFields(stream.readLine());
+            while(!stream.atEnd()){
+                const auto cols=csvFields(stream.readLine());
+                auto field=[&](const QString &key){return cols.value(header.indexOf(key));};
+                auto it=frames.find(field("index").toInt());
+                bool valid=false;
+                const auto id=field("frame_id").toLongLong(&valid);
+                if(!valid||it==frames.end()||it->original["device_id"].toInteger()!=id)continue;
+                auto &f=*it;
+                auto read=[&](QString prefix,std::optional<ScanPosition> &point){
+                    bool x,y,z;
+                    ScanPosition p{field(prefix+"x_mm").toDouble(&x),field(prefix+"y_mm").toDouble(&y),field(prefix+"z_mm").toDouble(&z)};
+                    if(x&&y&&z&&std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z))point=p;
+                };
+                if(name=="frames.csv"){
+                    if(field("host_tick_hz").toLongLong()==1000000000)
+                        f.arrival=field("host_receive_ticks").toLongLong();
+                    continue;
+                }
+                read("camera_",f.camera);read("base_",f.base);read("user_",f.user);
+                if(!field("user_index").isEmpty())f.userIndex=field("user_index").toInt();
+                const auto target=field("target_ns").toLongLong();
+                if(target>0)f.target=target;
+            }
+        }catch(const std::exception &){continue;} // A damaged optional log must not block image playback.
+    }
+    for(QString name:{"robot_sync.jsonl","robot_sync_base.jsonl","robot_sync_user.jsonl"}){
+        QFile file(dir.filePath(name));
+        if(!file.open(QIODevice::ReadOnly))continue;
+        while(!file.atEnd()){
+            auto raw=QJsonDocument::fromJson(file.readLine()).object();
+            int index=raw["matrix_user"].toInt(-1);
+            auto time=raw["midpoint_ns"].toInteger();
+            if(time>0&&(index==-1||index==user))poses[index>=0].insert(time,raw);
+        }
+    }
+}
+
+ReplayMeasurement ReplayCoordinates::at(const QJsonObject &row,int choice) const
+{
+    ReplayMeasurement result;
+    auto it=frames.constFind(row["pair"].toInt());
+    if(it==frames.cend()||it->original["device_id"].toInteger()!=row["device_id"].toInteger()){
+        result.info="无匹配记录";return result;
+    }
+    const auto &f=*it;
+    result.userIndex=f.userIndex<0?user:f.userIndex;
+    auto cal=camera;
+    const auto pixel=choice?row:f.original;
+    QStringList notes;
+    if(!choice){
+        result.camera=f.camera;result.base=f.base;result.user=f.user;
+        notes<<"原记录";
+        if(pixel["u"].isDouble()&&pixel["v"].isDouble()&&
+           (!row["u"].isDouble()||!row["v"].isDouble()||std::abs(row["u"].toDouble()-pixel["u"].toDouble())>0.05||
+            std::abs(row["v"].toDouble()-pixel["v"].toDouble())>0.05))
+            notes<<QString("原折点 (%1, %2)").arg(pixel["u"].toDouble(),0,'f',1).arg(pixel["v"].toDouble(),0,'f',1);
+    }else{
+        const int laser=choice-1;
+        const auto &parts=recorded.planes[laser]?recorded:local;
+        if(!cal)cal=parts.camera;
+        if(cal&&parts.planes[laser]){
+            cal->plane=parts.planes[laser];
+            notes<<(recorded.planes[laser]?"随录标定试算":"本机标定试算");
+        }else if(cal&&cal->plane&&laser==plane)notes<<"随录标定试算";
+        else{result.info="缺少匹配光面，请在系统标定中导入后重开";return result;}
+    }
+    try{
+        if(!result.camera){
+            if(!pixel["u"].isDouble()||!pixel["v"].isDouble()){result.info=notes.join(" · ")+" · 无折点";return result;}
+            if(!cal||!cal->plane){result.info="仅像素 · 缺少随录标定";return result;}
+            result.camera=projectLaserPixel(*cal,{pixel["u"].toDouble(),pixel["v"].toDouble()});
+            if(!result.camera){result.info=notes.join(" · ")+" · 无有效深度，请核对光面";return result;}
+            if(!choice)notes<<"相机补算";
+        }
+        const qint64 target=f.target?f.target:f.arrival;
+        bool computed=false;
+        for(int i=0;i<2;++i){
+            auto &point=i?result.user:result.base;
+            if(point||!cal||!cal->eye||target<=0||(i&&result.userIndex<0))continue;
+            const auto &history=poses[i];
+            auto right=history.lowerBound(target);
+            if(right==history.end()||(right==history.begin()&&right.key()!=target))continue;
+            auto left=right.key()==target?right:std::prev(right);
+            // Reuse the live transform and bounds. Never extrapolate across missing samples.
+            alignment::Session sync(*cal->eye,i?result.userIndex:-1);
+            auto feed=[&](const QJsonObject &raw){
+                const auto status=raw["match_status"].toString();
+                if(status!="ok"&&status!="state")return false;
+                sync.ingest(raw,raw["matrix_end_ns"].toInteger());return true;
+            };
+            if(!feed(*left)||(left!=right&&!feed(*right)))continue;
+            alignment::Observation obs;
+            obs.time.target=obs.time.host=target;
+            obs.camera=*result.camera;
+            sync.submit(obs);
+            sync.poll(right->value("matrix_end_ns").toInteger(),[&](const alignment::Output &out){
+                if(!out.point())return;
+                const auto p=*out.point();
+                point=ScanPosition{p[0],p[1],p[2]};computed=true;
+            });
+        }
+        if(computed)notes<<(f.target?"位姿补算":"收帧估算");
+        if(!result.base&&!result.user)notes<<"无匹配位姿";
+    }catch(const std::exception &){notes<<"换算失败";}
+    result.info=notes.join(" · ");
     return result;
 }

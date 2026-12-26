@@ -116,7 +116,7 @@ void LivePanel::syncStatus(const QString &code)
     lastSyncState=code;
     const auto reason=alignment::explanation(code);
     if(code!="ok"){
-        baseHint.setText("暂停出点 · "+reason);
+        baseHint.setText("暂缺坐标 · "+reason);
         if(!cameraDisplay&&mode!=ExperimentMode::Cloud)
             pointReadout.setText(baseSession->frameName()+" · "+reason+"    X —    Y —    Z —");
     }
@@ -143,11 +143,13 @@ void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
         }
         status.setText("自动终点 · "+endDetector->state());
     }
-    if(!f.position||(!candidate&&!f.stable))return;
+    if(!f.position)return;
+    const bool preview=!candidate&&(mode==ExperimentMode::FindStart||!f.stable);
+    trajectory.item(row,0)->setData(Qt::UserRole+1,preview);
     trajectory.item(row,0)->setData(Qt::UserRole,f.index);
     if(!cameraDisplay)trajectory.item(row,6)->setText(baseSession->frameName()+" · 等待位姿");
     trajectory.item(row,6)->setToolTip(QString("相机 XYZ (mm)   %1   %2   %3").arg(f.position->x).arg(f.position->y).arg(f.position->z));
-    baseSession->submit({f.time,f.index,f.deviceId,candidate?QString("start"):f.status,*f.position,f.deadlineNs});
+    baseSession->submit({f.time,f.index,f.deviceId,preview?QString("preview"):candidate?QString("start"):f.status,*f.position,f.deadlineNs});
     pollBase();
 }
 void LivePanel::pollBase()
@@ -160,7 +162,12 @@ void LivePanel::pollBase()
             cloud->matched(o);
             return;
         }
-        if(endDetector&&!stopRequested&&!markEndRequested){
+        const QString note=o.stateNote();
+        if(!note.isEmpty()){
+            transfer->fail(note+" · 仅测量");
+            if(endDetector)endDetector->cancel(f.index,note);
+        }
+        if(!o.preview()&&note.isEmpty()&&endDetector&&!stopRequested&&!markEndRequested){
             const bool done=endDetector->matched(o);
             status.setText(done?endDetector->state():"自动终点 · "+endDetector->state());
             if(done){
@@ -181,23 +188,26 @@ void LivePanel::pollBase()
         if(!o.point())pointReadout.setText(title+" · "+text+"    X —    Y —    Z —");
         const auto &xyz=o.point();
         if(xyz){
-            pointReadout.setText(title+QString("    X %1    Y %2    Z %3 mm")
+            pointReadout.setText(title+(note.isEmpty()?QString():" · "+note+"仅测量")+QString("    X %1    Y %2    Z %3 mm")
                 .arg((*xyz)[0],0,'f',3).arg((*xyz)[1],0,'f',3).arg((*xyz)[2],0,'f',3));
-            if(mode==ExperimentMode::Track)
+            if(!o.preview()&&note.isEmpty()&&mode==ExperimentMode::Track)
                 planner->append({*xyz,f.index,f.deviceId,f.time.target});
-            if(o.base)transfer->sendPoint(o);
+            if(o.base&&!o.preview()&&note.isEmpty())transfer->sendPoint(o);
             const double span=double(o.right.at-o.left.at)/alignment::ms;
             const double lag=double(o.emitted-f.time.target)/alignment::ms;
             text=QString("%1 · %2").arg(f.event=="start"?"起点":f.event=="manual_end"?"标记终点":"跟踪",
                 baseSession->frameName()+((outputMode.currentIndex()==2||outputMode.currentIndex()==4)?"估算":""));
-            baseHint.setText(QString("%5 %1 点  ·  跳过 %2  ·  位姿间隔 %3 ms  ·  延迟 %4 ms")
-                .arg(baseSession->accepted).arg(baseSession->skipped).arg(span,0,'f',0).arg(lag,0,'f',0).arg(baseSession->frameName()));
+            if(o.preview())text=baseSession->frameName()+" · 试算";
+            if(!note.isEmpty())text=baseSession->frameName()+" · "+note+"仅测量";
+            baseHint.setText(QString("%5 %1 点  ·  试算 %6 帧  ·  跳过 %2  ·  间隔 %3 ms  ·  延迟 %4 ms")
+                .arg(baseSession->accepted).arg(baseSession->skipped).arg(span,0,'f',0).arg(lag,0,'f',0).arg(baseSession->frameName()).arg(baseSession->previews));
             if(f.event=="start")
                 log->add("时间匹配",QString("起点帧 %1 · %5 XYZ (mm)  %2  %3  %4")
                     .arg(f.deviceId).arg((*xyz)[0],0,'f',3).arg((*xyz)[1],0,'f',3).arg((*xyz)[2],0,'f',3).arg(baseSession->frameName()));
         }
         for(int i=trajectory.rowCount()-1;i>=0;--i){
-            if(trajectory.item(i,0)->data(Qt::UserRole).toInt()!=f.index)continue;
+            if(trajectory.item(i,0)->data(Qt::UserRole).toInt()!=f.index||
+               trajectory.item(i,0)->data(Qt::UserRole+1).toBool()!=o.preview())continue;
             trajectory.item(i,6)->setText(text);
             if(xyz)for(int k=0;k<3;++k)trajectory.item(i,k+3)->setText(QString::number((*xyz)[k],'f',3));
             break;
@@ -228,6 +238,7 @@ void LivePanel::endBase(ExperimentSummary &result)
         return;
     }
     QString summary=QString("%3输出 %1 点，未匹配 %2 点").arg(s.accepted).arg(s.skipped).arg(s.frameName());
+    if(s.previews)summary+=QString(" · 另试算 %1 帧").arg(s.previews);
     if(const auto *aux=s.companion()){
         summary+=QString(" · %1 %2 点，未匹配 %3 点").arg(aux->frameName()).arg(aux->accepted).arg(aux->skipped);
         if(!s.ioError.isEmpty())summary+=" · 记录失败";

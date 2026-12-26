@@ -1,6 +1,8 @@
 #pragma once
 
 #include "weld_start.h"
+#include "calibration_parts.h"
+#include <QMap>
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -51,3 +53,25 @@ QRect recordedAnalysisRegion(const QString &folder);
 weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options);
 QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, int last,
                          const weld::FitOptions &options);
+
+struct ReplayMeasurement {
+    std::optional<ScanPosition> camera,base,user;
+    QString info;
+    int userIndex=-1;
+};
+class ReplayCoordinates {
+    struct Frame {
+        QJsonObject original;
+        std::optional<ScanPosition> camera,base,user;
+        qint64 target=0,arrival=0;
+        int userIndex=-1;
+    };
+    QHash<int,Frame> frames;
+    QMap<qint64,QJsonObject> poses[2];
+    CalibrationParts recorded,local;
+    std::optional<CameraCalibration> camera;
+    int user=-1,plane=-1;
+public:
+    void load(const QString &folder,const QJsonObject &details,const QJsonArray &rows,CalibrationParts current);
+    ReplayMeasurement at(const QJsonObject &row,int choice) const;
+};

@@ -42,7 +42,7 @@ QString fitLabel(const QString &status)
     if (status == "upper_branch_gap") return "上段断开，拒绝外推";
     if (status == "start_confirmed") return "位置变化候选（待核实）";
     if (status == "manual_end") return "试验终点";
-    if (status == "invalid_laser_intersection") return "光平面求交失败";
+    if (status == "invalid_laser_intersection") return "无有效深度，请核对光面";
     if (status == "insufficient_stripe_rows") return "条纹行数不足";
     if (status == "junction_local_support_missing") return "折点附近支持不足";
     return "未找到折点";
@@ -329,6 +329,9 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     markEnd.setEnabled(false);
     for (auto *button : {&seek, &track, &markEnd})
         actions->addWidget(button);
+    planeChoice.addItems({"光面随任务","用起点光面","用跟踪光面"});
+    planeChoice.setToolTip("选区仍随任务。试算时按实际照到的激光选择对应标定，不改原标定。");
+    actions->addWidget(&planeChoice);
     actions->addStretch();
     auto *setup = new QPushButton("前往设备调试");
     connect(setup, &QPushButton::clicked, this, [this]{ tabs->setCurrentIndex(1); });
@@ -497,6 +500,7 @@ void LivePanel::setBusy(bool busy, bool activeStream)
     importProfile.setEnabled(!busy);
     inputs->setEnabled(!busy);
     taskInputs->setEnabled(!busy);
+    planeChoice.setEnabled(!busy);
     calibrationPage->setEnabled(!busy);
     for (auto *button : {&preview, &capture, &seek, &track})
         button->setEnabled(!busy);
@@ -962,8 +966,12 @@ void LivePanel::start(ExperimentMode requested)
         log->add(module(),line?"只分析跟踪线，橙框自动跟随。":"只分析起点线，蓝框自动跟随。");
         settings.fitImageSize = regionImageSize;
         settings.calibration = parts.camera;
-        if (settings.calibration)
-            settings.calibration->plane = parts.planes[line];
+        settings.measurementPlane=planeChoice.currentIndex()?planeChoice.currentIndex()-1:line;
+        if(settings.calibration){
+            settings.calibration->plane=parts.planes[settings.measurementPlane];
+            settings.measurementCalibration=parts.fields();
+        }
+        log->add(module(),settings.measurementPlane?"坐标使用跟踪光面":"坐标使用起点光面");
     }
     if(analyze)applyRough(settings);
     if(requested==ExperimentMode::Cloud){
@@ -1000,6 +1008,10 @@ void LivePanel::start(ExperimentMode requested)
             notify("自动终点需要基座坐标输出。仅调试图像时请取消勾选。",Severity::Warning);
             return;
         }
+    }
+    if(analyze&&settings.measurementPlane!=line&&!transfer->canRun(0)){
+        notify("跨光面试算只在本机记录，请先断开轨迹发送。",Severity::Warning);
+        return;
     }
     if(analyze&&settings.outputUser>=0&&!transfer->canRun(0)){
         notify("用户系结果只在本机记录，请先到「轨迹发送」断开发送。",Severity::Warning);
@@ -1137,7 +1149,7 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
             missing = 0;
             converted += frame.position.has_value();
             if (frame.status == "invalid_laser_intersection" && !intersectionFailed)
-                log->add("系统标定",QString("帧 %1 光平面求交失败，请检查标定及选区。").arg(frame.deviceId),Severity::Warning);
+                log->add("系统标定",QString("帧 %1 已检出折点，当前光面无有效深度。请核对所框激光与光面标定是否对应。").arg(frame.deviceId),Severity::Warning);
             intersectionFailed = frame.status == "invalid_laser_intersection";
         } else if (++missing == 1 || missing == 10) {
             log->add(module(),QString("帧 %1 连续 %2 帧未检出 · %3").arg(frame.deviceId).arg(missing).arg(fitLabel(frame.status)),
@@ -1160,6 +1172,10 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     QStringList fields{QString::number(frame.deviceId), value(frame.elapsedSeconds), {}, {}, {}, {}, fitLabel(frame.status)};
     if (frame.pixel)
         fields[2] = QString("(%1, %2)").arg(value(frame.pixel->u), value(frame.pixel->v));
+    if(frame.pixel&&!frame.position){
+        fields[6]+=frame.status=="invalid_laser_intersection"?QString():QString(" · 无三维坐标");
+        pointReadout.setText(QString("帧 %1 · 已检出折点，请核对所用激光光面    X —    Y —    Z —").arg(frame.deviceId));
+    }
     if (frame.position&&(!baseSession||cameraDisplay)) {
         fields[3] = value(frame.position->x);
         fields[4] = value(frame.position->y);

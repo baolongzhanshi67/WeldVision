@@ -167,7 +167,7 @@ void TransferPanel::openLog(const QString &folder){
     if(requested&&link.state()==wire::Link::Ready)link.begin(folder,starting,toolNumber,clockName);
 }
 void TransferPanel::sendPoint(const alignment::Output &o){
-    if(!requested||!o.base||o.status!="ok"||o.input.probe)return;
+    if(!requested||!o.base||o.status!="ok"||o.input.probe||o.preview()||!o.stateNote().isEmpty())return;
     const auto &v=o.input;
     link.point(v.index,v.deviceId,v.time.target,(*o.base)[0],(*o.base)[1],(*o.base)[2]);
 }

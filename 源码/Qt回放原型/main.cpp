@@ -43,7 +43,7 @@ QString recordedStatus(const QJsonObject &row)
         {"manual_end", "人工标记终点"},
         {"start_confirmed", "起点候选已确认"},
         {"outside_rough_search", "候选超出粗定位范围或无法换算"},
-        {"invalid_laser_intersection", "光平面求交失败"},
+        {"invalid_laser_intersection", "已检出 · 原光面无有效深度"},
         {"insufficient_stripe_rows", "可用条纹行数不足"},
         {"junction_local_support_missing", "折点附近条纹支持不足"},
         {"no_supported_two_branch_joint", "未找到符合条件的两段条纹"},
@@ -126,6 +126,29 @@ public:
         preview.setEmptyMessage("请打开采集目录");
         imageArea->addWidget(&preview,1);
         imageArea->addWidget(preview.viewTools(true));
+        auto *sourceBar=new QHBoxLayout;
+        coordChoice.addItems({"原采集折点","当前折点 · 起点光面","当前折点 · 跟踪光面"});
+        coordChoice.setToolTip("默认显示原采集结果并补算缺项。选择光面后按当前图像上的折点试算，不写回实验。");
+        sourceBar->addWidget(&coordChoice);
+        coordInfo.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        sourceBar->addWidget(&coordInfo,1);
+        imageArea->addLayout(sourceBar);
+        auto *numbers=new QGridLayout;
+        numbers->setSpacing(2);
+        const QStringList names{"坐标 / mm","X","Y","Z","相机","","","","基座","","","","用户系","","",""};
+        for(int i=0;i<16;++i){
+            auto &label=coordCells[i];
+            label.setText(names[i].isEmpty()?QString("—"):names[i]);
+            label.setAlignment(Qt::AlignCenter);
+            label.setTextInteractionFlags(Qt::TextSelectableByMouse);
+            label.setStyleSheet(i<4?"background:#254963;color:white;padding:3px;":
+                i%4==0?"background:#dcebf1;color:#21475a;padding:3px;":"background:white;color:#125c57;font-weight:600;padding:3px;");
+            numbers->addWidget(&label,i/4,i%4);
+        }
+        for(int i=1;i<=3;++i)numbers->setColumnStretch(i,1);
+        imageArea->addLayout(numbers);
+        connect(&coordChoice,&QComboBox::currentIndexChanged,this,[this]{showCoordinates();});
+        showCoordinates();
         split->addWidget(panel);
         auto *sidebar = new QWidget;
         sidebar->setMinimumWidth(425);
@@ -359,6 +382,7 @@ public:
     }
 
     std::function<QString()> recordRoot;
+    std::function<CalibrationParts()> currentCalibration;
     void openRecording(const QString &folder)
     {
         if (openButton.isEnabled() && !replayWatcher.isRunning())
@@ -444,6 +468,9 @@ private:
             startRegionAction->setEnabled(!frames.empty());
             trackRegionAction->setEnabled(!frames.empty());
             originalRows = std::move(analysisRows);
+            coords.load(folder,data,originalRows,currentCalibration?currentCalibration():CalibrationParts{});
+            {QSignalBlocker guard(&coordChoice);coordChoice.setCurrentIndex(0);}
+            coordChoice.setEnabled(recordedResults);
             if (!recordedResults) {
                 showManifest();
             } else {
@@ -951,8 +978,31 @@ private:
             table.scrollToItem(item, QAbstractItemView::PositionAtCenter);
     }
 
+    ReplayCoordinates coords;
+    QComboBox coordChoice;
+    QLabel coordInfo;
+    std::array<QLabel,16> coordCells;
+    void showCoordinates(){
+        ReplayMeasurement result;
+        const int current=table.currentRow();
+        if(recordedResults&&current>=0&&current<tableResults.size())
+            result=coords.at(tableResults[current].toObject(),coordChoice.currentIndex());
+        else result.info=recordedResults?"请选择一帧":"等待实验坐标";
+        coordInfo.setText(result.info);
+        coordInfo.setToolTip(result.info);
+        coordCells[12].setText(result.userIndex>=0?QString("用户系 %1").arg(result.userIndex):QString("用户系"));
+        int first=5;
+        for(auto &p:{result.camera,result.base,result.user}){
+            for(int k=0;k<3;++k){
+                auto &cell=coordCells[first+k];
+                cell.setText(p?QString::number(k==0?p->x:k==1?p->y:p->z,'f',3):QString("—"));
+            }
+            first+=4;
+        }
+    }
     void updatePreview()
     {
+        showCoordinates();
         if (table.currentRow() < 0 || table.currentRow() >= tableResults.size())
             return;
         const int current = table.currentRow();
@@ -1095,6 +1145,7 @@ int main(int argc, char **argv)
     auto *log = new RunLog;
     auto *replay = new ReplayWindow(log);
     LivePanel workbench(replay, log, [replay](const QString &folder) { replay->openRecording(folder); });
+    replay->currentCalibration=[&workbench]{return workbench.calibrationSnapshot();};
     replay->recordRoot=[&workbench]{ return workbench.experimentRoot(); };
     workbench.setWindowTitle("焊缝视觉精定位系统");
     workbench.resize(QSize(1280, 840).boundedTo(app.primaryScreen()->availableGeometry().size() - QSize(24, 60)));

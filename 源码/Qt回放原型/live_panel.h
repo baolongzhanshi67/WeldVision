@@ -24,6 +24,7 @@ class LivePanel : public QWidget
 public:
     LivePanel(QWidget *replayPage, RunLog *log, const std::function<void(const QString &)> &replayResult);
     ~LivePanel() override;
+    CalibrationParts calibrationSnapshot() const {return parts;}
     QString experimentRoot() const {return outputFolder.text();}
 
 private:
@@ -37,7 +38,7 @@ private:
     void selectPath(int index);
     void applyRough(ExperimentSettings &settings) const;
     QJsonArray paths;
-    QComboBox seamChoice;
+    QComboBox seamChoice,planeChoice;
     QPushButton previousSeam,nextSeam,seamInfo;
     QSpinBox pathUser;
     std::array<double,6> manualDraft{};

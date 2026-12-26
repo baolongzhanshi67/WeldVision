@@ -140,6 +140,10 @@ public:
             {"rough_end_z_mm", settings.roughEnd.z}, {"rough_end_used_for_control", false},
             {"rough_start_used_for_control", false}
         };
+        if(!settings.measurementCalibration.isEmpty()){
+            details["measurement_calibration"]=settings.measurementCalibration;
+            details["measurement_plane"]=settings.measurementPlane;
+        }
         if(!settings.importedSeam.isEmpty()){
             details["rough_coordinate_frame"]="user";
             details["seam_id"]=settings.importedSeam["seam_id"];
@@ -415,8 +419,6 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 if (!findStart) {
                     stableCount += record.stable;
                     if (record.pixel && !record.stable) {
-                        record.position.reset();
-                        record.coordinateFrame.clear();
                         if (record.status=="joint") record.status="track_pending";
                     } else if (record.stable && record.status=="joint") record.status="track_stable";
                 }

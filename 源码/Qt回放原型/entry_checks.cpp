@@ -371,6 +371,14 @@ static void testBaseSync()
         require(lines.size()==4&&lines[1].contains(",3.000000,0.000000,400.000000,15.000000,0.000000,400.000000,1,1015.000000,0.000000,400.000000,ok,ok")
             &&lines[2].contains(",25.500000,0.000000,400.000000,1,1025.500000,")
             &&lines[3].endsWith(",1,,,,ok,frame_identity"),"comparison timestamps, offsets and blank invalid user");
+        ReplayCoordinates replay;
+        QJsonObject row{{"pair",1},{"device_id",101}};
+        replay.load(pairedDir.path(),{},QJsonArray{row},{});
+        auto result=replay.at(row,0);
+        require(result.camera&&result.camera->x==3&&result.base&&result.base->x==15&&result.user&&
+                result.user->x==1015&&result.userIndex==1,"replay three frames");
+        row["device_id"]=102;
+        require(!replay.at(row,0).camera,"replay rejects a different frame id");
         for(auto name:{"base_points.csv","user_points.csv"}){
             QFile f(pairedDir.filePath(name));
             require(f.open(QIODevice::ReadOnly)&&f.readAll().count('\n')==(name[0]=='b'?4:3),"separate valid points");
@@ -395,7 +403,15 @@ static void testBaseSync()
     rejection({},999,100,"timeout");rejection(second,203,-10,"before");
     rejection(second,204,100,"deadline");rejection(sample(2,500,-179),502,100,"gap");
     rejection(sample(3,200,-179),202,100,"gap");rejection(sample(2,200,10),202,100,"jump");
-    rejection(sample(2,200,-179,4),202,100,"state");
+    for(int bits:{34,35,51,4,-1,16}){
+        Session q(hand);q.ingest(first,t+ms);q.ingest(sample(2,200,-179,bits),t+202*ms);
+        auto preview=observation(2,150);preview.event="preview";q.submit(preview);
+        auto start=observation(1,100);start.event="start";q.submit(start);
+        q.poll(t+202*ms,receiver);
+        auto &out=events.back();
+        require(events[events.size()-2].base&&out.base&&cv::norm(*out.base-cv::Vec3d(5,0,400))<1e-5
+            &&out.stateNote().isEmpty()==(bits==16)&&q.accepted==1&&!q.skipped,"read-only preview and start with status flags");
+    }
     auto wrong=second;wrong["tool"]=5;rejection(wrong,202,100,"identity");
     auto broken=second;broken.remove("base_from_tool");rejection(broken,202,100,"no_matrix");
     auto late=second;late["matrix_begin_ns"]=t+110*ms;rejection(late,202,100,"late_pose");
