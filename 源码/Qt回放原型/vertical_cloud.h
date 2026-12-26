@@ -2,6 +2,7 @@
 #include "hand_eye.h"
 #include <opencv2/core.hpp>
 #include <QStringList>
+#include <QMap>
 #include <optional>
 
 namespace vertical {
@@ -12,7 +13,16 @@ struct Section {
     int a=0,b=0,segment=0;
     QString issue;
 };
+struct PoseStats {
+    int total=0,matched=0;
+    QMap<QString,int> failures;
+    void add(const QString &code);
+    QString summary()const;
+    QString advice()const;
+};
 struct Result {
+    PoseStats poses;
+    int missingImages=0,shortProfiles=0;
     Points points;
     std::vector<unsigned char> face;
     std::vector<Section> rows;

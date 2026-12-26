@@ -49,15 +49,6 @@ QStringList csvFields(const QString &line)
 
 }  // namespace
 
-QString sampleRecordingFolder()
-{
-    const QDir app(QCoreApplication::applicationDirPath());
-    const QString packagedSample = app.absoluteFilePath("../样例/旧扫描示例");
-    if (QDir(packagedSample).exists("frames.csv"))
-        return QDir::cleanPath(packagedSample);
-    return QDir::cleanPath(app.absoluteFilePath("../../../../扫描_20261202_172909_357524"));
-}
-
 QString defaultExperimentFolder()
 {
     const QDir app(QCoreApplication::applicationDirPath());
@@ -207,7 +198,7 @@ int recordedDirection(const QString &folder)
     return direction == 1 || direction == -1 ? direction : 0;
 }
 
-static cv::Mat readGray(const RecordedFrame &frame, bool trackingSide);
+static cv::Mat readGray(const RecordedFrame &frame);
 
 QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold)
 {
@@ -227,7 +218,7 @@ QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::F
     weld::LaserTracker tracker;
     int last=0;
     for (const auto &frame : frames) {
-        const auto image = readGray(frame, false);
+        const auto image = readGray(frame);
         const auto frameSearch = tracker.push(image,options,frame.ordinal==last+1,frame.elapsedSeconds,findStart);
         const auto &sample=frameSearch.primary;
         const auto &fit = sample.fit;
@@ -286,7 +277,6 @@ std::vector<RecordedFrame> loadRecordedFrames(const QString &folder)
     const int numberCol = header.indexOf(old ? "pair" : "index");
     const int elapsedCol = header.indexOf(old ? "host_elapsed_s" : "host_elapsed_ms");
     const int imageCol = header.indexOf(old ? "cam0" : "file");
-    const int trackingCol = old ? header.indexOf("cam1") : -1;
     if (std::min({idCol, numberCol, elapsedCol, imageCol}) < 0)
         throw std::runtime_error("frames.csv 需要为旧扫描格式或大恒采集格式。");
 
@@ -314,20 +304,16 @@ std::vector<RecordedFrame> loadRecordedFrames(const QString &folder)
                                         (previous.deviceId == 65535 && deviceId == 1);
             ordinal = previous.ordinal + (number - previous.number == 1 && adjacentDevice ? 1 : 2);
         }
-        const QString trackingFile = fields.value(trackingCol);
-        frames.push_back({number, deviceId, seconds, dir.absoluteFilePath(fileName), ordinal,
-                          trackingFile.isEmpty() ? QString() : dir.absoluteFilePath(trackingFile)});
+        frames.push_back({number, deviceId, seconds, dir.absoluteFilePath(fileName), ordinal});
     }
     if (frames.empty())
         throw std::runtime_error("frames.csv 中没有可以回放的帧。");
     return frames;
 }
 
-static cv::Mat readGray(const RecordedFrame &frame, bool trackingSide)
+static cv::Mat readGray(const RecordedFrame &frame)
 {
-    const QString &imagePath = trackingSide ? frame.trackingImagePath : frame.imagePath;
-    if (imagePath.isEmpty())
-        throw std::runtime_error(QString("第 %1 帧缺少另一侧相机原图记录。").arg(frame.number).toStdString());
+    const auto &imagePath=frame.imagePath;
     QFile file(imagePath);
     if (!file.open(QIODevice::ReadOnly))
         throw std::runtime_error(QString("无法读取第 %1 帧原图。%2").arg(frame.number).arg(imagePath).toStdString());
@@ -341,9 +327,9 @@ static cv::Mat readGray(const RecordedFrame &frame, bool trackingSide)
     return image;
 }
 
-weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options, bool trackingSide)
+weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options)
 {
-    const auto image = readGray(frame, trackingSide);
+    const auto image = readGray(frame);
     if (options.firstRow < 0 || options.endRow <= options.firstRow || options.endRow > image.rows)
         throw std::runtime_error(QString("第 %1 帧的高度为 %2 px，请调整拟合行范围。")
                                 .arg(frame.number).arg(image.rows).toStdString());
@@ -370,7 +356,7 @@ QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, in
     std::vector<double> durations;
     for (auto current = begin; current != end + 1 && current->elapsedSeconds <= deadline + 1e-9; ++current) {
         const auto tick = std::chrono::steady_clock::now();
-        const auto image = readGray(*current,false);
+        const auto image = readGray(*current);
         const bool adjacent = current==begin || current->ordinal==(current-1)->ordinal+1;
         const auto search=fitter.push(image,options,adjacent,current->elapsedSeconds-start,true);
         const auto &fit=search.primary.fit;

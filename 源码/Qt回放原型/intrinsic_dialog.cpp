@@ -52,7 +52,7 @@ public:
         identity->addWidget(new QLabel("相机序列号"));
         identity->addWidget(&serial,1);
         serial.setText(cfg.serial);
-        serial.setPlaceholderText("导入旧图时填拍摄相机的序列号");
+        serial.setPlaceholderText("导入原图时填拍摄相机的序列号");
         serial.setReadOnly(!cfg.serial.isEmpty());
         right->addLayout(identity);
         auto *tips=new QLabel("① 在工作距离对清楚，锁紧镜头，两只激光全程关闭。\n"

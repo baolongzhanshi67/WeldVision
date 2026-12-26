@@ -37,7 +37,6 @@ add_executable(WeldReplay WIN32
     split_dialog.cpp
     split_plane.cpp
     plane_fit.cpp
-    dual_dialog.cpp
     hand_eye.cpp
     base_sync.cpp
     seam_end.cpp

@@ -36,7 +36,8 @@ struct ExperimentSettings
     ScanPosition rough{0, 0, 0};
     ScanPosition roughEnd{0, 0, 0};
     QJsonObject importedSeam;
-    int outputUser=-1;
+    int outputUser=-1,pairedUser=-1;
+    bool displayCamera=false;
     std::optional<seam::EndConfig> automaticEnd;
 };
 

@@ -1,31 +1,13 @@
-#include <QJsonArray>
 #include "plane_fit.h"
-#include <QDir>
-#include <QFile>
 #include <opencv2/calib3d.hpp>
-#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
-namespace {
 using Cloud = std::vector<cv::Vec3d>;
 
-cv::Mat readImage(const QString &path, const CameraCalibration &cam)
-{
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) throw std::runtime_error("缺少同编号的关光或开光图。");
-    const auto bytes=f.readAll();
-    auto img=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8U,const_cast<char*>(bytes.constData())),0);
-    if (img.empty() || img.cols!=cam.width || img.rows!=cam.height)
-        throw std::runtime_error("无法解码或尺寸与内参不一致。");
-    return img;
-}
-
-}
-
-static BoardPose detectBoard(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch,bool refine)
+BoardPose findEyeBoard(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch)
 {
     if(off.empty() || off.type()!=CV_8UC1 || off.size()!=cv::Size(cam.width,cam.height))
         throw std::runtime_error("关光图尺寸与内参不符。");
@@ -41,24 +23,14 @@ static BoardPose detectBoard(const cv::Mat &off,const CameraCalibration &cam,cv:
     for(auto &v:pts)v*=float(1./scale);
     cv::cornerSubPix(off,pts,{5,5},{-1,-1},{cv::TermCriteria::COUNT|cv::TermCriteria::EPS,40,.01});
     auto result=boardFromCorners(pts,cam,corners,pitch);
-    if(refine){
-        const double step=std::min(cv::norm(pts[1]-pts[0]),cv::norm(pts[corners.width]-pts[0]));
-        int r=std::clamp(cvRound(step*.36),5,15);
-        cv::cornerSubPix(off,pts,{r,r},{-1,-1},{3,60,.0001});
-        auto improved=boardFromCorners(pts,cam,corners,pitch);
-        if(improved.rms<result.rms)return improved;
-        return result;
-    }
-    if(result.rms>1.) throw std::runtime_error("棋盘重投影误差超过 1 px。");
+    const double step=std::min(cv::norm(pts[1]-pts[0]),cv::norm(pts[corners.width]-pts[0]));
+    int r=std::clamp(cvRound(step*.36),5,15);
+    cv::cornerSubPix(off,pts,{r,r},{-1,-1},{3,60,.0001});
+    auto improved=boardFromCorners(pts,cam,corners,pitch);
+    if(improved.rms<result.rms)return improved;
     return result;
 }
 
-BoardPose findEyeBoard(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch){
-    return detectBoard(off,cam,corners,pitch,true);
-}
-BoardPose findBoardPose(const cv::Mat &off,const CameraCalibration &cam,cv::Size corners,double pitch){
-    return detectBoard(off,cam,corners,pitch,false);
-}
 BoardPose boardFromCorners(const std::vector<cv::Point2f>& pts,const CameraCalibration &cam,cv::Size corners,double pitch)
 {
     if(int(pts.size())!=corners.area()||pts.size()<9||!std::isfinite(pitch)||pitch<=0)
@@ -88,94 +60,6 @@ BoardPose boardFromCorners(const std::vector<cv::Point2f>& pts,const CameraCalib
         for(int j=0;j<3;j++)result.cameraFromBoard(i,j)=R(i,j);
     }
     return result;
-}
-
-StripeSample measureStripe(const cv::Mat &off,const cv::Mat &on,const CameraCalibration &cam,const BoardPose &board)
-{
-    if(on.empty()||on.size()!=off.size()||on.type()!=CV_8UC1||off.type()!=CV_8UC1||
-       off.size()!=cv::Size(cam.width,cam.height)||board.corners.empty())
-        throw std::runtime_error("图像尺寸或棋盘数据错误。");
-    std::vector<cv::Point> pixels,hull;
-    for(const auto &p:board.corners)pixels.emplace_back(cvRound(p.x),cvRound(p.y));
-    cv::convexHull(pixels,hull);
-    cv::Mat mask=cv::Mat::zeros(off.size(),CV_8U);
-    cv::fillConvexPoly(mask,hull,255);
-    cv::Mat diff, motion;
-    cv::subtract(on,off,diff);
-    diff.setTo(0,mask==0);
-    cv::subtract(off,on,motion);
-    if(cv::countNonZero((motion>25)&mask)>.02*cv::countNonZero(mask))
-        throw std::runtime_error("两张图可能发生移动或曝光变化。");
-    // Refine the same corners on the lit image. Ignore the minority occluded by light.
-    auto refined=board.corners;
-    cv::cornerSubPix(on,refined,{5,5},{-1,-1},{cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01});
-    std::vector<double> shifts;
-    for(size_t i=0;i<refined.size();++i)shifts.push_back(cv::norm(refined[i]-board.corners[i]));
-    std::sort(shifts.begin(),shifts.end());
-    if(shifts[shifts.size()/2]>.45 || cv::countNonZero(diff>25)>.12*cv::countNonZero(mask))
-        throw std::runtime_error("棋盘移动或亮度变化过大，请固定棋盘和曝光，重拍本组。");
-    const auto span=cv::boundingRect(diff>=25);
-    const bool rotate=span.width>span.height;
-    if(rotate)cv::transpose(diff,diff);
-    int ambiguous=0;
-    std::vector<cv::Point2d> centers;
-    for(int y=0;y<diff.rows;y+=2) {
-        const auto row=diff.ptr<uchar>(y);
-        const int x=int(std::max_element(row,row+diff.cols)-row);
-        if(row[x]<25)continue;
-        int lo=x,hi=x;
-        const int limit=std::max(16,int(.35*row[x]));
-        while(lo>0 && row[lo-1]>=limit)--lo;
-        while(hi+1<diff.cols && row[hi+1]>=limit)++hi;
-        if(hi-lo>50 || hi==lo)continue;
-        double sum=0,moment=0;
-        bool multi=false;
-        for(int i=0;i<diff.cols;i++){
-            if(i>=lo && i<=hi){sum+=row[i];moment+=row[i]*i;}
-            else if((i<lo-8||i>hi+8)&&row[i]>=limit)multi=true;
-        }
-        if(multi)++ambiguous;
-        else centers.push_back(rotate?cv::Point2d(y,moment/sum):cv::Point2d(moment/sum,y));
-    }
-    if(ambiguous>20 && ambiguous>int(centers.size())/3)
-        throw std::runtime_error("多条亮线或反光，请只开指定激光并消除反光。");
-    if(centers.size()<40)throw std::runtime_error("条纹不足，请只开指定激光，让亮线穿过棋盘内角点范围。");
-    std::vector<cv::Point2d> rays;
-    cv::undistortPoints(centers,rays,cam.intrinsic,cam.distortion);
-    // A stripe on a flat board must be straight in the undistorted image.
-    cv::Vec4f line;
-    cv::fitLine(rays,line,cv::DIST_HUBER,0,.00001,.00001);
-    StripeSample out;
-    double lo=1e9,hi=-1e9;
-    for(size_t i=0;i<rays.size();++i){
-        const auto v=rays[i];
-        const double delta=(v.x-line[2])*line[1]-(v.y-line[3])*line[0];
-        if(std::abs(delta)*std::min(cam.intrinsic(0,0),cam.intrinsic(1,1))>2.)continue;
-        const cv::Vec3d ray(v.x,v.y,1);
-        const double cosine=board.normal.dot(ray);
-        if(std::abs(cosine)<1e-6)continue;
-        const double depth=board.offset/cosine;
-        if(depth>0 && std::isfinite(depth)){
-            out.points.push_back(ray*depth);
-            out.pixels.push_back(centers[i]);
-            double along=rotate?centers[i].x:centers[i].y;
-            lo=std::min(lo,along);hi=std::max(hi,along);
-        }
-    }
-    if(out.points.size()<40 || out.points.size()<.70*centers.size() || hi-lo<80)
-        throw std::runtime_error("有效直线太短或反光太多，请调整棋盘使条纹清晰且足够长。");
-    return out;
-}
-
-void checkDistinctLasers(const DualPose &pose)
-{
-    const auto &a=pose.stripes[0].pixels,&b=pose.stripes[1].pixels;
-    if(a.size()<40||b.size()<40)throw std::runtime_error("需要起点线和跟踪线各一张。");
-    cv::Vec4f l;
-    cv::fitLine(a,l,cv::DIST_L2,0,.01,.01);
-    double sum=0;
-    for(auto p:b) sum+=std::abs((p.x-l[2])*l[1]-(p.y-l[3])*l[0]);
-    if(sum/b.size()<4)throw std::runtime_error("两次条纹几乎重合，检查是否切换了激光器，或换一个棋盘位置。");
 }
 
 namespace {
@@ -306,73 +190,4 @@ PlaneResult solveSinglePlane(const std::vector<std::vector<cv::Vec3d>>& clouds,d
     if(clouds.size()<4)throw std::runtime_error("至少需要 4 组不同位置的有效照片。");
     for(const auto& points:clouds)if(points.size()<40)throw std::runtime_error("有效光条点不足。");
     return solveClouds(clouds,reprojection);
-}
-
-PlaneResult fitLightPlane(const QString &directory,const CameraCalibration &camera,cv::Size corners,double pitch)
-{
-    if(corners.width<3 || corners.height<3 || !std::isfinite(pitch) || pitch<=0)
-        throw std::runtime_error("棋盘尺寸无效。");
-    QDir dir(directory);
-    const auto files=dir.entryList({"*_off.bmp","*_off.png"},QDir::Files,QDir::Name);
-    if(files.size()<4)throw std::runtime_error("至少需要 4 组不同距离或倾角的关光和开光配对图。");
-    std::vector<Cloud> clouds;
-    double reproj=0;
-    for(const auto &name:files) {
-        QString on=name;
-        on.replace(on.size()-8,4,"_on");
-        try {
-            auto off=readImage(dir.filePath(name),camera);
-            auto board=findBoardPose(off,camera,corners,pitch);
-            reproj=std::max(reproj,board.rms);
-            clouds.push_back(measureStripe(off,readImage(dir.filePath(on),camera),camera,board).points);
-        } catch(const std::exception &e) {
-            throw std::runtime_error((name+"  "+QString::fromUtf8(e.what())).toStdString());
-        }
-
-    }
-    return solveClouds(clouds,reproj);
-}
-
-DualResult solveDualPlanes(const std::vector<DualPose> &poses)
-{
-    if(poses.size()<4)throw std::runtime_error("至少需要 4 组有效姿态，建议采集 6–10 组。");
-    std::vector<BoardPose> distinct;
-    for(const auto &pose:poses){
-        const auto &p=pose.board;
-        const bool repeated=std::any_of(distinct.begin(),distinct.end(),[&](const BoardPose &q){
-            return std::abs(p.centerZ-q.centerZ)<2. && std::abs(p.normal.dot(q.normal))>0.99985;
-        });
-        if(!repeated)distinct.push_back(p);
-    }
-    if(distinct.size()<4)throw std::runtime_error("不同棋盘姿态不足 4 组。请前后移动或改变倾角，避免在同处重复拍摄。");
-    std::array<std::vector<Cloud>,2> clouds;
-    double reproj=0;
-    for(const auto &pose:poses){
-        checkDistinctLasers(pose);
-        reproj=std::max(reproj,pose.board.rms);
-        for(int j=0;j<2;j++)clouds[j].push_back(pose.stripes[j].points);
-    }
-    DualResult r;
-    for(int j=0;j<2;j++){
-        try {
-            r[j]=solveClouds(clouds[j],reproj);
-        } catch(const std::exception &e){
-            throw std::runtime_error((QString(j?"跟踪线 · ":"起点线 · ")+QString::fromUtf8(e.what())).toStdString());
-        }
-    }
-    return r;
-}
-
-QJsonObject dualPlaneFields(const CameraCalibration &cam,const DualResult &r)
-{
-    auto updated=cam;
-    updated.intrinsicRefs.remove("start_laser_plane");
-    updated.intrinsicRefs.remove("tracking_laser_plane");
-    auto o=calibrationOutputFields(updated);
-    o.remove("laser_plane");
-    for(int j=0;j<2;++j){
-        const auto &p=r[j].plane;
-        o[j?"tracking_laser_plane":"start_laser_plane"]=QJsonArray{p[0],p[1],p[2],p[3]};
-    }
-    return o;
 }

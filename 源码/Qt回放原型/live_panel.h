@@ -41,7 +41,8 @@ private:
     QPushButton previousSeam,nextSeam,seamInfo;
     QSpinBox pathUser;
     std::array<double,6> manualDraft{};
-    int manualOutput=0;
+    void refreshOutputHint();
+    bool cameraDisplay=false;
     bool usingPath=false,manualAutoEnd=false;
     void setupSync(QGridLayout *grid);
     bool beginBase(ExperimentSettings &settings);
@@ -101,7 +102,7 @@ private:
     QSpinBox imageCount, trackingLimit;
     std::array<QDoubleSpinBox, 3> rough, roughEnd;
     QLineEdit outputFolder;
-    QLabel status, latest, calibrationState;
+    QLabel status, latest, calibrationState, pointReadout;
     QPushButton preview, capture, seek, track, markEnd, stop, openOutput, replayOutput;
     ImagePreview sensorView;
     QTableWidget trajectory;

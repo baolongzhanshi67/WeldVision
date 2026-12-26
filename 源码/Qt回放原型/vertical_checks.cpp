@@ -100,6 +100,17 @@ void testVertical(){
         matches+=QJsonDocument(row).toJson(QJsonDocument::Compact)+'\n';
     }
     put("frames.csv",frames);put("profile_poses.jsonl",matches);
+    auto failed=matches;
+    failed.replace("\"ok\"","\"timeout\"");
+    put("profile_poses.jsonl",failed);
+    auto noPose=process(dir.path(),80,0);
+    check(noPose.points.empty()&&noPose.poses.matched==0&&noPose.poses.total==85&&
+        noPose.error.contains("timeout")&&noPose.error.contains("72 帧")&&noPose.error.contains("gap")
+        &&!noPose.error.contains("阈值"),"failed pose diagnostic");
+    put("profile_poses.jsonl",matches);
+    auto noLight=process(dir.path(),250,0);
+    check(noLight.points.empty()&&noLight.shortProfiles==72&&noLight.error.contains("阈值")&&
+        noLight.poses.matched==72&&noLight.poses.total==85,"pose ok, stripe absent");
     auto scan=process(dir.path(),80,0);
     if(!scan.error.isEmpty())throw std::runtime_error(scan.error.toStdString());
     check(scan.used==72&&scan.skipped==13&&scan.segments==2,"frame reconstruction");

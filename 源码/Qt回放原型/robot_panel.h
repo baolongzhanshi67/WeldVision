@@ -8,8 +8,8 @@ class RobotPanel final : public QWidget {
 public:
     RobotPanel(RunLog *log,QLabel *header);
     ~RobotPanel() override;
-    void requestMatrices(bool on){wantMatrix=on;eyeUser=-1;matrixSample={};}
-    void requestEyeMatrices(int index){wantMatrix=true;eyeUser=index;matrixSample={};}
+    void requestMatrices(bool on){wantMatrix=on;paired=false;eyeUser=-1;matrixSample={};}
+    void requestEyeMatrices(int index,bool both=false){wantMatrix=true;paired=both;eyeUser=index;matrixSample={};}
     int userNumber() const {return userIndex.value();}
     std::function<void(const QJsonObject&)> onMatrix;
     std::function<void()> onLoss;
@@ -46,7 +46,7 @@ private:
     QTimer poll,watchdog,stale;
     QFile csv;
     QString folder,endpoint;
-    bool wantMatrix=false;
+    bool wantMatrix=false,paired=false;
     int eyeUser=-1;
     QJsonObject matrixSample;
     int samples=0;

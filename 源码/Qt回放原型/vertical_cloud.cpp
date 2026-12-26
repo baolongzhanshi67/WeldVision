@@ -1,4 +1,5 @@
 #include "vertical_cloud.h"
+#include "base_sync.h"
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -20,6 +21,41 @@
 #include <stdexcept>
 
 namespace vertical {
+void PoseStats::add(const QString &code){
+    ++total;
+    if(code=="ok")++matched;
+    else ++failures[code.isEmpty()?"unknown":code];
+}
+QString PoseStats::summary()const{
+    return QString("位姿匹配 %1 / %2 帧").arg(matched).arg(total);
+}
+QString PoseStats::advice()const{
+    if(failures.isEmpty())return {};
+    auto codes=failures.keys();
+    std::stable_sort(codes.begin(),codes.end(),[&](const QString &a,const QString &b){
+        return failures.value(a)>failures.value(b);
+    });
+    QStringList reasons;
+    for(auto code:codes.mid(0,3)){
+        QString reason=alignment::explanation(code);
+        if(code=="state")reason="机器人状态异常（暂停、急停或无状态）";
+        if(code=="frame_identity")reason="用户系、当前工具或位姿读取异常";
+        if(code=="unknown")reason="无匹配状态";
+        reasons<<QString("%1（%2）%3 帧").arg(reason,code).arg(failures.value(code));
+    }
+    const auto first=codes.first();
+    QString action;
+    if(first=="late_pose"||first=="gap"||first=="timeout"||first=="before")
+        action="检查「机器人通信」是否持续刷新，读取间隔建议 250 ms。";
+    else if(first=="no_clock"||first.startsWith("clock_"))
+        action="检查相机时钟和帧时间，详见 time_match.csv。";
+    else if(first=="identity"||first=="frame_identity")
+        action="核对手眼工具号、示教器当前工具、坐标系和只读连接。";
+    else if(first=="state")action="请现场人员核对控制器状态。";
+    else if(first=="write")action="检查输出目录和剩余空间。";
+    else action="查看「机器人通信」和「展开日志」中的时间匹配记录。";
+    return reasons.join("，")+"。"+action;
+}
 namespace {
 void require(bool ok,QString why){if(!ok)throw std::runtime_error(why.toStdString());}
 constexpr size_t maxPoints=3000000;
@@ -417,6 +453,7 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
     require(cal.eye&&cal.plane&&cal.serial==obj["camera_serial"].toString(),"采集标定信息不完整或相机不符。");
     r.tool=cal.eye->tool;
     int before=r.used;
+    PoseStats layer;
     QFile frames(d.filePath("frames.csv")),poses(d.filePath("profile_poses.jsonl"));
     require(frames.open(QIODevice::ReadOnly)&&poses.open(QIODevice::ReadOnly),"缺少原图索引或逐帧位姿。");
     frames.readLine();
@@ -429,21 +466,26 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
         require(f.size()>=5&&f[0].toInt()==index&&f[1]==name.toUtf8()&&pose["index"].toInt()==index
             &&pose["frame_id"].toString()==QString::fromLatin1(f[2])&&pose["ticks"].toString()==QString::fromLatin1(f[3]),
             "原图与位姿编号或时间戳不符，已停止。请保留整组原始文件。");
-        if(pose["status"]!="ok"){++r.skipped;continue;}
+        auto code=pose["status"].toString();
+        layer.add(code);r.poses.add(code);
+        if(code!="ok"){++r.skipped;continue;}
         require(!user||pose["user_index"].toInt(-1)==number,"逐帧用户系号不一致。");
         auto m=eye::matrix(pose[user?"user_from_tool":"base_from_tool"]);
         QFile bmp(d.filePath(name));
-        if(!bmp.open(QIODevice::ReadOnly)){++r.skipped;continue;}
+        if(!bmp.open(QIODevice::ReadOnly)){++r.skipped;++r.missingImages;continue;}
         auto bytes=bmp.readAll();
         cv::Mat gray=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8U,bytes.data()),cv::IMREAD_GRAYSCALE);
         require(gray.cols==cal.width&&gray.rows==cal.height,"原图与标定分辨率不一致。");
         auto xyz=project(stripe(gray,threshold,direction),cal,m);
-        if(xyz.size()<30){++r.skipped;continue;}
+        if(xyz.size()<30){++r.skipped;++r.shortProfiles;continue;}
         require(r.points.size()+xyz.size()<=maxPoints,"点数超出 300 万，请缩短采集。");
         r.points.insert(r.points.end(),xyz.begin(),xyz.end());++r.used;
     }
     require(poses.atEnd(),"位姿与原图记录长度不匹配。");
-    require(r.used-before>=4,"有效轮廓不足 4 帧，请检查光条、阈值和位姿匹配。");
+    const auto label=QString("第 %1 层 · ").arg(r.passes+1)+layer.summary()+"。";
+    require(layer.total>0,"采集目录没有帧记录。");
+    require(layer.matched>=4,label+"可用位姿不足 4 帧。"+layer.advice());
+    require(r.used-before>=4,label+QString("仅 %1 帧形成有效轮廓，请检查原图、激光方向与阈值。").arg(r.used-before));
 }
 void readText(Result &r,QString path){
     QFile file(path);require(file.open(QIODevice::ReadOnly),"点云文件无法打开。");
@@ -533,6 +575,7 @@ void save(const Result &r,const QString &root,int threshold,int direction,QStrin
         for(auto v:r.edge)s<<"edge,"<<v[0]<<','<<v[1]<<','<<v[2]<<'\n';
     });
     write("复核说明.txt",[&](QTextStream &s){
+        if(r.poses.total)s<<r.poses.summary()<<"  "<<r.poses.advice()<<'\n';
         s<<r.source<<"\n毫米，假定 Z 轴竖直。截面间隔 3 mm。segment=0 表示无有效交点，禁止跨段连接。\n"
          <<"点数 "<<r.points.size()<<"，有效截面 "<<r.count<<"，分段 "<<r.segments
          <<"，有效帧 "<<r.used<<"，跳过帧 "<<r.skipped<<"\n光条阈值 "<<threshold<<"，方向模式 "<<direction

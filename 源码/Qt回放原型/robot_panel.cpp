@@ -281,7 +281,7 @@ void RobotPanel::request()
     watchdog.start(6000);
     stale.start(1500);
     QByteArray command=wantMatrix?"matrix":"read";
-    if(eyeUser>=0)command="eye user "+QByteArray::number(eyeUser);
+    if(eyeUser>=0)command=(paired?"both user ":"eye user ")+QByteArray::number(eyeUser);
     else{
         const auto source=display.currentData().toByteArray();
         if(source!="base")command+=' '+source;
@@ -335,7 +335,7 @@ void RobotPanel::receive(const QJsonObject &r)
         openRecord();
     }
     ++samples;
-    if(wantMatrix&&r.contains("matrixEnd")&&r["matrix_user"].toInt(-1)==eyeUser){
+    if(wantMatrix&&r.contains("matrixEnd")&&r["matrix_user"].toInt(-1)==eyeUser&&r.contains("base_sample")==paired){
         matrixSample=r;
         if(eyeUser>=0){
             // Only the two user-frame readings belong to this eye session.
@@ -352,12 +352,13 @@ void RobotPanel::receive(const QJsonObject &r)
     }
     // A response can belong to the selection from before the operator switched views.
     const auto source=r["display"].toString("base");
-    const bool matching=source==display.currentData().toString() &&
-        (!(source=="user"||source=="frame")||r["userIndex"].toInt(-1)==userIndex.value());
+    const bool showBase=paired&&display.currentData().toString()=="base";
+    const bool matching=showBase||(source==display.currentData().toString() &&
+        (!(source=="user"||source=="frame")||r["userIndex"].toInt(-1)==userIndex.value()));
     QString warning;
     if(matching){
-        const auto data=source=="base"?p:r["displayValues"].toArray();
-        warning=r["displayError"].toString();
+        const auto data=(showBase||source=="base")?p:r["displayValues"].toArray();
+        if(!showBase)warning=r["displayError"].toString();
         if(warning.isEmpty()&&data.size()!=6)warning="所选显示数据不完整";
         for(int i=0;i<6;++i)
             values[i].setText(warning.isEmpty()?QString::number(data[i].toDouble(),'f',3):QString("—"));

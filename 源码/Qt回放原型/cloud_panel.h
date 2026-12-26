@@ -39,7 +39,8 @@ private:
     CloudView *view;
     QTableWidget sections;
     QByteArray matches;
-    int good=0,total=0,lastThreshold=0,lastDirection=0;
+    vertical::PoseStats stats;
+    int lastThreshold=0,lastDirection=0;
     bool busy=false,loading=false;
     QImage still;
 };

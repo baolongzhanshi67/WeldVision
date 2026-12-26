@@ -83,6 +83,12 @@ QString explanation(const QString &s){
     return s;
 }
 
+void Session::enableComparison(int user){
+    if(opened||secondary||user<0||user>128||(userIndex>=0&&userIndex!=user))
+        throw std::invalid_argument("invalid comparison frame");
+    other=std::make_unique<Session>(hand,userIndex<0?user:-1);
+    other->secondary=true;
+}
 void Session::open(const QString &dir){
     if(opened||!ioError.isEmpty())return;
     QDir d(dir);
@@ -93,9 +99,15 @@ void Session::open(const QString &dir){
     };
     QByteArray header="index,frame_id,event,status,camera_ticks,camera_hz,host_receive_ns,anchor_tick,anchor_begin_ns,anchor_end_ns,target_ns,left_seq,left_ns,left_rtt_ns,right_seq,right_ns,right_rtt_ns,span_ms,alpha,output_ns,latency_ms,camera_x_mm,camera_y_mm,camera_z_mm,base_x_mm,base_y_mm,base_z_mm\n";
     if(userIndex>=0)header.replace("base_","user_");
-    init(matches,"time_match.csv",header);
+    if(other){
+        other->open(dir);
+        init(comparison,"coordinates.csv","index,frame_id,event,target_ns,camera_x_mm,camera_y_mm,camera_z_mm,base_x_mm,base_y_mm,base_z_mm,user_index,user_x_mm,user_y_mm,user_z_mm,base_status,user_status\n");
+        if(!other->ioError.isEmpty())ioError=other->ioError;
+    }
+    const QString suffix=secondary?(userIndex<0?"_base":"_user"):"";
+    init(matches,"time_match"+suffix+".csv",header);
     init(points,userIndex<0?"base_points.csv":"user_points.csv","order,index,frame_id,event,target_ns,x_mm,y_mm,z_mm,coordinate_frame,output_ns,span_ms,latency_ms\n");
-    init(poses,"robot_sync.jsonl",{});
+    init(poses,"robot_sync"+suffix+".jsonl",{});
     opened=true;
     for(const auto &bytes:preRoll)if(!append(poses,bytes))ioError="无法写入 robot_sync.jsonl";
     preRoll.clear();
@@ -108,10 +120,20 @@ void Session::record(QJsonObject o){
     }else if(ioError.isEmpty()&&!append(poses,bytes))ioError="无法写入 robot_sync.jsonl";
 }
 void Session::disconnect(QString why){
+    if(other)other->disconnect(why);
     if(ended.isEmpty())ended=why;
     history.clear();lastFault=ended;
 }
-void Session::ingest(const QJsonObject &o,qint64 now){
+void Session::ingest(const QJsonObject &raw,qint64 now){
+    if(!other){ingestOne(raw,now);return;}
+    auto user=raw;
+    auto base=user.take("base_sample").toObject();
+    for(auto key:{"tool","controller","seq"})base[key]=raw[key];
+    // Each SDK query retains its own begin/end times, tool checks and interpolation.
+    (userIndex<0?this:other.get())->ingestOne(base,now);
+    (userIndex<0?other.get():this)->ingestOne(user,now);
+}
+void Session::ingestOne(const QJsonObject &o,qint64 now){
     if(!ended.isEmpty())return;
     Pose p;
     p.seq=o["seq"].toInteger();
@@ -122,7 +144,7 @@ void Session::ingest(const QJsonObject &o,qint64 now){
     }
     if(o["matrix_user"].toInt(-1)!=userIndex||
        (userIndex>=0&&(o["active_tool"].toInt(-1)!=hand.tool||o.contains("matrixError")))){
-        disconnect("frame_identity");return;
+        history.clear();lastFault=ended="frame_identity";return;
     }
     if(begin<=0||end<begin||end>now+ms||(!history.empty()&&begin<=history.back().at)){
         history.clear();p.at=now;p.error="late_pose";
@@ -142,6 +164,7 @@ void Session::ingest(const QJsonObject &o,qint64 now){
     while(history.size()>64)history.pop_front();
 }
 void Session::submit(Observation v){
+    if(other)other->submit(v);
     if(v.time.target<=lastTarget&&v.time.error.isEmpty())v.time.error="clock_order";
     if(v.time.error.isEmpty())lastTarget=v.time.target;
     queue.push_back(std::move(v));
@@ -167,7 +190,32 @@ void Session::write(const Output &o){
         if(!append(points,(xyz.join(',')+'\n').toUtf8()))ioError="无法写入 "+QFileInfo(points).fileName();
     }
 }
+void Session::writePair(const Output &base,const Output &user){
+    const auto &v=base.input;
+    if(!opened||v.probe||!ioError.isEmpty())return;
+    if(v.index!=user.input.index||v.deviceId!=user.input.deviceId||v.time.target!=user.input.time.target){
+        ioError="双坐标帧号或时刻不一致";return;
+    }
+    QStringList fields{QString::number(v.index),QString::number(v.deviceId),v.event,
+        v.time.error.isEmpty()?id(v.time.target):QString(),n(v.camera.x),n(v.camera.y),n(v.camera.z)};
+    for(int i=0;i<3;++i)fields<<(base.base?n((*base.base)[i]):QString());
+    fields<<QString::number(user.userIndex);
+    for(int i=0;i<3;++i)fields<<(user.user?n((*user.user)[i]):QString());
+    fields<<base.status<<user.status;
+    if(!append(comparison,(fields.join(',')+'\n').toUtf8()))ioError="无法写入 coordinates.csv";
+}
 void Session::poll(qint64 now,const std::function<void(const Output&)> &receive){
+    if(!other){pollOne(now,receive);return;}
+    other->pollOne(now,[&](const Output &o){secondaryRows.push_back(o);});
+    if(!other->ioError.isEmpty())ioError=other->ioError;
+    pollOne(now,[&](const Output &o){primaryRows.push_back(o);receive(o);});
+    while(!primaryRows.empty()&&!secondaryRows.empty()){
+        auto &a=primaryRows.front(),&b=secondaryRows.front();
+        if(userIndex<0)writePair(a,b);else writePair(b,a);
+        primaryRows.pop_front();secondaryRows.pop_front();
+    }
+}
+void Session::pollOne(qint64 now,const std::function<void(const Output&)> &receive){
     while(!queue.empty()){
         Output r;r.userIndex=userIndex;r.input=queue.front();r.emitted=now;
         const auto &t=r.input.time;

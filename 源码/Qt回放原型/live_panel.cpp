@@ -5,10 +5,7 @@
 #include "cloud_panel.h"
 #include "laser_regions.h"
 #include "replay_data.h"
-#include "plane_fit.h"
-#include "dual_dialog.h"
 #include "split_dialog.h"
-#include "board_fields.h"
 #include "intrinsic_dialog.h"
 #include "eye_dialog.h"
 #include "tracking_report.h"
@@ -374,7 +371,15 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     deviceView.setEmptyMessage("等待预览");
     split->addWidget(&sensorView);
     auto *right = new QSplitter(Qt::Vertical);
-    right->addWidget(&trajectory);
+    auto *results=new QWidget;
+    auto *column=new QVBoxLayout(results);
+    column->setContentsMargins(0,0,0,0);
+    pointReadout.setStyleSheet("color:#0d5265;background:#dff2f2;font-size:16px;font-weight:bold;padding:6px;");
+    pointReadout.setWordWrap(true);
+    pointReadout.setObjectName("livePointReadout");
+    column->addWidget(&pointReadout);
+    column->addWidget(&trajectory,1);
+    right->addWidget(results);
     right->addWidget(&trend);
     right->setSizes({285,105});
     split->addWidget(right);
@@ -771,13 +776,6 @@ void LivePanel::setupCalibration()
         grid->addWidget(card,i/2,i%2);
         grid->setColumnStretch(i%2,1);
     }
-    auto *legacy=new QHBoxLayout;
-    auto *solve=new QPushButton("旧版单线同曝光");
-    auto *dual=new QPushButton("旧版双线三张");
-    dual->setObjectName("dualWizard");
-    legacy->addWidget(new QLabel("兼容旧照片"));
-    legacy->addWidget(solve);legacy->addWidget(dual);legacy->addStretch();
-    layout->addLayout(legacy);
     layout->addStretch();
 
     refreshCalibration=[this,badges,details,exports,hints,clear]{
@@ -897,69 +895,7 @@ void LivePanel::setupCalibration()
             updateSummary();
         }
     });
-    connect(dual,&QPushButton::clicked,this,[this,config,updateSummary]{
-        if(!parts.camera){QMessageBox::information(this,"双激光自动标定","请先标定或导入相机内参。");return;}
-        if(calibrateDual(this,*parts.camera,config(),log,parts.planes)){
-            parts.solved(Part::Start);parts.solved(Part::Tracking);
-            updateSummary();
-        }
-    });
-    connect(solve,&QPushButton::clicked,this,[this,updateSummary] {
-        if (!parts.camera) {QMessageBox::information(this,"光平面","请先导入相机内参。");return;}
-        QDialog dialog(this);
-        dialog.setWindowTitle("光平面求解 · 台架验证");
-        QFormLayout form(&dialog);
-        QComboBox line;
-        line.addItems({"起点激光","跟踪激光"});
-        QSpinBox nx,ny;
-        for(auto *x : {&nx,&ny}) x->setRange(3,40);
-        nx.setValue(11); ny.setValue(8);
-        QDoubleSpinBox pitch;
-        pitch.setDecimals(3);pitch.setRange(.01,500);pitch.setValue(defaultSquareMm);
-        form.addRow("目标", &line);
-        form.addRow("内角点列数",&nx);
-        form.addRow("内角点行数",&ny);
-        form.addRow("实际方格边长 mm",&pitch);
-        form.addRow(new QLabel("每只激光单独一个目录，至少 4 个不同姿态，棋盘完整入镜。\n每个姿态保持相机、棋盘和曝光不变，先关光再只开目标激光。\n文件示例  01_off.bmp、01_on.bmp、02_off.bmp、02_on.bmp。"));
-        QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-        form.addRow(&buttons);
-        connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
-        connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-        if(dialog.exec()!=QDialog::Accepted)return;
-        const auto dir=QFileDialog::getExistingDirectory(this,"选择一只激光的配对图目录");
-        if(dir.isEmpty())return;
-        using Outcome=std::pair<PlaneResult,QString>;
-        QFutureWatcher<Outcome> fitWatcher;
-        QProgressDialog busy("正在识别棋盘并逐组验证…",{},0,0,this);
-        busy.setWindowModality(Qt::ApplicationModal);
-        busy.setCancelButton(nullptr);
-        busy.setMinimumDuration(0);
-        busy.setWindowFlags(Qt::Dialog|Qt::CustomizeWindowHint|Qt::WindowTitleHint);
-        QEventLoop loop;
-        connect(&fitWatcher,&QFutureWatcher<Outcome>::finished,&loop,&QEventLoop::quit);
-        fitWatcher.setFuture(QtConcurrent::run([cam=*parts.camera,dir,w=nx.value(),h=ny.value(),mm=pitch.value()]()->Outcome{
-            try {return {fitLightPlane(dir,cam,{w,h},mm),{}};}
-            catch(const std::exception &e){return {{},QString::fromUtf8(e.what())};}
-        }));
-        busy.show();
-        loop.exec();
-        busy.close();
-        const auto result=fitWatcher.result();
-        if(!result.second.isEmpty()){
-            log->add("系统标定",result.second,Severity::Warning);
-            QMessageBox::warning(this,"未采用本次光平面",result.second);return;
-        }
-        const auto &r=result.first;
-        const QString info=QString("%1 · %2 组，%3 点\n棋盘最大重投影均方根 %4 px\n平面残差均方根 %5 mm，留一组复核最大均方根 %6 mm")
-            .arg(line.currentText()).arg(r.poses).arg(r.points).arg(value(r.reprojectionMax),value(r.rms),value(r.heldOutMax));
-        log->add("系统标定",dir+" "+info);
-        if(QMessageBox::question(this,"确认光平面",info+"\n残差不能代表焊缝定位精度。要替换所选激光的参数并自动保存吗？",
-                                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes) {
-            parts.planes[line.currentIndex()]=r.plane;
-            parts.solved(line.currentIndex()?Part::Tracking:Part::Start);
-            updateSummary();
-        }
-    });
+
 }
 
 QString LivePanel::module() const
@@ -1047,6 +983,10 @@ void LivePanel::start(ExperimentMode requested)
             notify("圆弧焊不能按起终点直线判断方向。请取消自动终点，按需手动标记。",Severity::Warning);
             return;
         }
+        if(!usingPath&&settings.outputUser>=0){
+            notify("手动粗点属于基座系。请取消自动终点，或选择基座输出。",Severity::Warning);
+            return;
+        }
         if(usingPath&&settings.outputUser<0){
             notify("导入的粗终点在用户系。请选择用户系输出，核对用户系号，或取消自动终点。",Severity::Warning);
             return;
@@ -1071,7 +1011,7 @@ void LivePanel::start(ExperimentMode requested)
     }
     if(analyze&&!beginBase(settings))return;
     if(requested==ExperimentMode::Track)
-        planner->begin(baseSession?settings.outputUser:-2,settings.importedSeam["seam_id"].toInt(),
+        planner->begin(baseSession&&!cameraDisplay?settings.outputUser:-2,settings.importedSeam.value("seam_id").toInt(),
                       baseSession?robotPanel->toolNumber():-1);
     stopRequested = false;
     markEndRequested = false;
@@ -1099,6 +1039,8 @@ void LivePanel::start(ExperimentMode requested)
             .arg(settings.fit.minPeak)
             .arg(settings.calibration && settings.calibration->plane ? "启用三维换算" : "仅像素"));
     trajectory.setRowCount(0);
+    refreshOutputHint();
+    if(analyze&&cameraDisplay&&!baseSession)baseHint.setText("仅记录相机 · 未启用机器人坐标");
     latest.setText("等待相机首帧");
     entryState.setText(mode == ExperimentMode::FindStart ? "自动判断 · 等待初始参照" : "起点模式 · 自动判断");
     notify(mode == ExperimentMode::FindStart
@@ -1218,11 +1160,13 @@ void LivePanel::showFrame(const ExperimentFrame &frame)
     QStringList fields{QString::number(frame.deviceId), value(frame.elapsedSeconds), {}, {}, {}, {}, fitLabel(frame.status)};
     if (frame.pixel)
         fields[2] = QString("(%1, %2)").arg(value(frame.pixel->u), value(frame.pixel->v));
-    if (frame.position&&!baseSession) {
+    if (frame.position&&(!baseSession||cameraDisplay)) {
         fields[3] = value(frame.position->x);
         fields[4] = value(frame.position->y);
         fields[5] = value(frame.position->z);
         fields[6] += " · " + coordinateLabel(frame.coordinateFrame);
+        pointReadout.setText(QString("相机 · 帧 %1    X %2    Y %3    Z %4 mm")
+            .arg(frame.deviceId).arg(fields[3],fields[4],fields[5]));
     }
     if (trajectory.rowCount() >= visibleResultRows)
         trajectory.removeRow(0);

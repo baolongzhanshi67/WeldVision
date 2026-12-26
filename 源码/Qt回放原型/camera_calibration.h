@@ -1,9 +1,12 @@
 #pragma once
 
-#include "scan_workflow.h"
+#include "weld_start.h"
+#include <optional>
 
 #include <QJsonObject>
 #include <opencv2/core.hpp>
+
+struct ScanPosition { double x, y, z; };
 
 struct HandEye
 {

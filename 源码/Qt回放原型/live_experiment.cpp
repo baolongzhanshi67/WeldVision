@@ -158,6 +158,14 @@ public:
                 {"host_clock","steady_ns"},{"max_pose_interval_ns",alignment::maxSpan},
                 {"max_matrix_rtt_ns",alignment::maxRoundTrip},{"max_age_ns",alignment::maxAge},
                 {"motion_control",false},{"hardware_synced",false}};
+            if(settings.pairedUser>=0){
+                details["display_frame"]=settings.displayCamera?"camera":settings.outputUser<0?"base":"user";
+                details["comparison_file"]="coordinates.csv";
+                details["comparison_user"]=settings.pairedUser;
+                auto other=output;
+                if(settings.outputUser<0)other["user_index"]=settings.pairedUser;
+                details[settings.outputUser<0?"user_output":"base_output"]=other;
+            }
             if(settings.outputUser>=0)output["user_index"]=settings.outputUser;
             details[settings.outputUser<0?"base_output":"user_output"]=output;
         }

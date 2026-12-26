@@ -94,58 +94,6 @@ static void testCalibrationParts()
     require(original.fields()==saved,"failed import changed data");
 }
 
-static void testDualPlanes()
-{
-    CameraCalibration cam{};
-    cam.serial="synthetic";cam.width=960;cam.height=720;
-    cam.intrinsic={1200,0,480,0,1200,360,0,0,1};
-    auto rejects=[](auto f,const char *msg){
-        bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}
-        require(rejected,msg);
-    };
-    std::vector<DualPose> poses;
-    for(int z:{375,400,500,600}){
-        cv::Mat off(720,960,CV_8U,cv::Scalar(170));
-        const int w=1200*20/z;
-        for(int y=0;y<9;++y)for(int x=0;x<12;++x)
-            if((x+y)%2==0)cv::rectangle(off,{480+(x-6)*w,360+y*w-9*w/2,w,w},cv::Scalar(25),cv::FILLED);
-        DualPose pose;
-        pose.board=findBoardPose(off,cam,{11,8},20);
-        auto doubleOn=off.clone();
-        for(int i=0;i<2;++i){
-            int u=cvRound(480+(i?1:-1)*1200*(60./z-.05));
-            auto on=off.clone();
-            for(auto &m:{&on,&doubleOn})cv::line(*m,{u,0},{u,719},cv::Scalar(255),3);
-            pose.stripes[i]=measureStripe(off,on,cam,pose.board);
-        }
-        if(poses.empty()){
-            rejects([&]{measureStripe(off,off,cam,pose.board);},"empty line accepted");
-            rejects([&]{measureStripe(off,doubleOn,cam,pose.board);},"two lines accepted");
-            cv::Mat shifted;
-            cv::warpAffine(off,shifted,cv::Mat(cv::Matx23d(1,0,5,0,1,0)),off.size());
-            cv::line(shifted,{535,0},{535,719},cv::Scalar(255),3);
-            rejects([&]{measureStripe(off,shifted,cam,pose.board);},"motion accepted");
-            auto bad=pose;bad.stripes[1]=bad.stripes[0];
-            rejects([&]{checkDistinctLasers(bad);},"same laser accepted");
-        }
-        poses.push_back(pose);
-    }
-    rejects([&]{solveDualPlanes({poses[0],poses[1],poses[2]});},"three poses accepted");
-    rejects([&]{solveDualPlanes({poses[0],poses[1],poses[0],poses[1]});},"repeated boards accepted");
-    auto swapped=poses;
-    std::swap(swapped.back().stripes[0],swapped.back().stripes[1]);
-    rejects([&]{solveDualPlanes(swapped);},"role swap accepted");
-    auto r=solveDualPlanes(poses);
-    const auto fields=dualPlaneFields(cam,r);
-    auto restored=parseCameraCalibration(fields);
-    for(int i=0;i<2;++i){
-        restored.plane=parseLaserPlane(fields[i?"tracking_laser_plane":"start_laser_plane"]);
-        auto p=projectLaserPixel(restored,{i?600.:360.,360.});
-        require(p&&std::abs(p->z-400)<1 && r[i].depthRms.size()==4,"dual depth or role");
-    }
-    QTextStream(stdout)<<"Dual planes: both roles, depth, no light, double, movement, duplicate laser, insufficient/repeated poses and switched roles OK"<<Qt::endl;
-}
-
 static void testTrajectoryLink()
 {
     using wire::Link;
@@ -393,6 +341,41 @@ static void testBaseSync()
         Session base(hand);base.ingest(inUser(first),t+ms);
         require(base.lastFault=="frame_identity","no user matrix for base");
     }
+    for(int mainFrame:{-1,1}){
+        QTemporaryDir pairedDir;
+        Session paired(hand,mainFrame);paired.enableComparison(1);paired.open(pairedDir.path());
+        auto both=[&](int seq,int msBase){
+            auto base=sample(seq,msBase,0);
+            auto user=sample(seq,msBase+10,0);
+            user["active_tool"]=7;user["matrix_user"]=1;
+            user["user_from_tool"]=eye::rows(pose(0,1000+(msBase+10)*.1));
+            user.remove("base_from_tool");user["base_sample"]=base;
+            return user;
+        };
+        paired.ingest(both(1,0),t+12*ms);paired.ingest(both(2,200),t+212*ms);
+        paired.submit(observation(1,100));paired.submit(observation(2,205));
+        std::vector<Output> current;
+        auto collect=[&](const Output &o){current.push_back(o);};
+        paired.poll(t+250*ms,collect);
+        require(paired.pending()&&current.size()==(mainFrame<0?1:2),"separate read timestamps");
+        paired.ingest(both(3,400),t+412*ms);
+        paired.poll(t+412*ms,collect);
+        require(!paired.pending()&&current.size()==2&&paired.accepted==2&&paired.companion()->accepted==2,"paired flush");
+        require(bool(current[0].base)==(mainFrame<0)&&bool(current[0].user)==(mainFrame>=0),"no secondary output to sender");
+        auto wrong=both(4,600);wrong["active_tool"]=8;
+        paired.ingest(wrong,t+612*ms);
+        paired.submit(observation(3,500));paired.poll(t+615*ms,collect);
+        QFile csv(pairedDir.filePath("coordinates.csv"));
+        require(csv.open(QIODevice::ReadOnly),"comparison file");
+        auto lines=csv.readAll().trimmed().split('\n');
+        require(lines.size()==4&&lines[1].contains(",3.000000,0.000000,400.000000,15.000000,0.000000,400.000000,1,1015.000000,0.000000,400.000000,ok,ok")
+            &&lines[2].contains(",25.500000,0.000000,400.000000,1,1025.500000,")
+            &&lines[3].endsWith(",1,,,,ok,frame_identity"),"comparison timestamps, offsets and blank invalid user");
+        for(auto name:{"base_points.csv","user_points.csv"}){
+            QFile f(pairedDir.filePath(name));
+            require(f.open(QIODevice::ReadOnly)&&f.readAll().count('\n')==(name[0]=='b'?4:3),"separate valid points");
+        }
+    }
     auto probe=observation(3,180);probe.probe=true;probe.event="end_probe";
     s.submit(probe);s.poll(t+203*ms,receiver);
     require(events.back().pose&&!events.back().base&&s.accepted==2&&s.skipped==0,"probe has pose only");
@@ -416,7 +399,7 @@ static void testBaseSync()
     auto wrong=second;wrong["tool"]=5;rejection(wrong,202,100,"identity");
     auto broken=second;broken.remove("base_from_tool");rejection(broken,202,100,"no_matrix");
     auto late=second;late["matrix_begin_ns"]=t+110*ms;rejection(late,202,100,"late_pose");
-    QTextStream(stdout)<<"Motion sync: clock, compensation, 180 wrap, queue, CSV, disconnect and rejections OK"<<Qt::endl;
+    QTextStream(stdout)<<"Motion sync: paired camera/base/user, clock, compensation, 180 wrap, queue, CSV, disconnect and rejections OK"<<Qt::endl;
 }
 
 static void testHandEye()
@@ -573,52 +556,6 @@ static void testSplitPlane()
     list.pop_back();
     require(rejects({}),"few groups");
     QTextStream(stdout)<<"Split plane: dual exposure, blur, saturation, duplicate, insufficient, absent and two stripes OK"<<Qt::endl;
-}
-
-static void testPlane()
-{
-    // A known board and one projected stripe from the plane X + 0.1 Z = 45 mm.
-    CameraCalibration camera{};
-    camera.width=960;camera.height=720;
-    camera.intrinsic={1200,0,480,0,1200,360,0,0,1};
-    QTemporaryDir folder;
-    require(folder.isValid(),"temporary calibration path");
-    const auto generate=[&](int i,int z) {
-        cv::Mat board(720,960,CV_8U,cv::Scalar(180));
-        int cell=1200*20/z;
-        for(int row=0;row<9;row++)for(int col=0;col<12;col++)
-            cv::rectangle(board,{480+(col-6)*cell,360+row*cell-9*cell/2,cell,cell},
-                          cv::Scalar((row+col)%2?180:20),cv::FILLED);
-        for(int on:{0,1}){
-            const int u=cvRound(480+1200*(45./z-.1));
-            if(on)cv::line(board,{u,10},{u,705},cv::Scalar(255),3);
-            std::vector<uchar> data;
-            cv::imencode(".bmp",board,data);
-            QFile file(folder.filePath(QString::number(i)+(on?"_on.bmp":"_off.bmp")));
-            require(file.open(QIODevice::WriteOnly)&&file.write(reinterpret_cast<const char*>(data.data()),data.size())==qint64(data.size()),"pair write");
-        }
-    };
-    int i=0;
-    for(int z:{375,400,500,600})generate(++i,z);
-    const auto r=fitLightPlane(folder.path(),camera,{11,8},20);
-    QTextStream(stdout)<<"Known plane "<<r.plane[0]<<" "<<r.plane[1]<<" "<<r.plane[2]<<" "<<r.plane[3]<<" residual="<<r.rms<<" heldOut="<<r.heldOutMax<<Qt::endl;
-    require(r.heldOutMax<.2 && std::abs(r.plane[0]-.995)<.01 && std::abs(r.plane[3]+44.78)<1,"known plane");
-    camera.plane=r.plane;
-    auto p=projectLaserPixel(camera,{495,360});
-    require(p && std::abs(p->z-400)<2,"known depth");
-    // One stripe center lies half-way between pixels. Check projection with raster rounding too.
-    generate(3,480);
-    const auto rounded=fitLightPlane(folder.path(),camera,{11,8},20);
-    camera.plane=rounded.plane;
-    auto projected=projectLaserPixel(camera,{495,360});
-    require(rounded.heldOutMax<.5 && projected && std::abs(projected->z-400)<2,"quantized pair set");
-    QTextStream(stdout)<<"Raster holdout RMS "<<rounded.heldOutMax<<" z="<<projected->z<<Qt::endl;
-    for(int j=1;j<=4;j++)generate(j,400);
-    bool rejected=false;
-    try {fitLightPlane(folder.path(),camera,{11,8},20);}
-    catch(const std::exception&){rejected=true;}
-    require(rejected,"reject identical board depth");
-    QTextStream(stdout)<<"Synthetic plane RMS="<<r.rms<<" holdout="<<r.heldOutMax<<" reconstructed z="<<p->z<<Qt::endl;
 }
 
 // Reposition real pixels inside a same-size test frame. No depth model and
@@ -861,12 +798,10 @@ int main(int argc, char **argv)
     testIntrinsics();
     testSplitPlane();
     log<<"Calibration screening and trial checks passed"<<Qt::endl;
-    testPlane();
     try{testVertical();}catch(const std::exception &e){
         log << "Vertical test failed " << e.what() << Qt::endl;return 1;
     }
-    log << "Vertical cloud checks passed: bottom scallop, solid, crop, gap, XYZ, 192 vertical BMPs, user frame guards" << Qt::endl;
-    testDualPlanes();
+    log << "Vertical cloud checks passed: bottom scallop, solid, crop, gap, XYZ, 192 vertical BMPs, user frame guards, pose vs stripe errors" << Qt::endl;
     testHandEye();
     testBaseSync();
     testWeldingPath();

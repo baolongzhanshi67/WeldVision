@@ -258,7 +258,7 @@ Import discover(const QString &dir,const CameraCalibration &cam,int role,cv::Siz
         const bool known=root.exists("session.json");
         if(known){
             auto o=metadata(root.filePath("session.json"));
-            demand(o["format"]=="WeldVision/split-1","此目录不属于独立双曝光标定。旧三张图请用旧版入口。");
+            demand(o["format"]=="WeldVision/split-1","请选择对应激光的独立光平面采集目录，包含同组关光图和开光图。");
             demand(o["camera_serial"]==cam.serial,"拍摄相机与内参不符。");
             demand(o["role"].toInt(-1)==role,"该目录是另一路激光，请切换标定对象。");
             demand(o["columns"].toInt()==grid.width&&o["rows"].toInt()==grid.height&&

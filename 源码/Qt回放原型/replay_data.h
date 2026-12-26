@@ -16,10 +16,8 @@ struct RecordedFrame
     double elapsedSeconds;
     QString imagePath;
     int ordinal;
-    QString trackingImagePath;
 };
 
-QString sampleRecordingFolder();
 QString defaultExperimentFolder();
 std::vector<RecordedFrame> loadRecordedFrames(const QString &folder);
 QString recordedAnalysisPath(const QString &folder);
@@ -50,7 +48,6 @@ inline QString regionLabel(const QString &mode) {
     return {};
 }
 QRect recordedAnalysisRegion(const QString &folder);
-weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options,
-                                bool trackingSide = false);
+weld::JointFit fitRecordedFrame(const RecordedFrame &frame, const weld::FitOptions &options);
 QJsonObject replayFrames(const std::vector<RecordedFrame> &frames, int first, int last,
                          const weld::FitOptions &options);

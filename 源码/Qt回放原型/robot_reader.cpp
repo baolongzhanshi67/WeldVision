@@ -167,7 +167,8 @@ int runReader()
         char command[32];
         while(std::fgets(command,sizeof command,stdin)){
             const auto fields=QByteArray(command).trimmed().split(' ');
-            const bool eye=fields.first()=="eye";
+            const bool both=fields.first()=="both";
+            const bool eye=both||fields.first()=="eye";
             const bool matrix=fields.first()=="matrix"||eye;
             if(!matrix&&fields.first()!="read")break;
             const auto display=fields.size()>1?fields.at(1):QByteArray("base");
@@ -204,6 +205,27 @@ int runReader()
             QJsonObject result{{"kind","sample"},{"bits",qint64(status)},{"pose",values},{"mword",r.mWord},
                    {"request",started},{"statusTime",statusTime},{"poseStart",poseStart},{"poseTime",poseTime},
                    {"statusUs",statusUs},{"totalUs",totalUs}};
+            if(both){
+                // Independent read intervals: never apply the user timestamp to the base matrix.
+                QJsonObject base=result;
+                float n[3]{},o[3]{},a[3]{},p[3]{},ext[6]{};
+                int word=0;
+                base["matrixStart"]=utc();
+                const auto begin=alignment::nanos();
+                const int code=sdk.noap?sdk.noap(n,o,a,p,ext,word,1,tool,0,sdk.id):-15;
+                base["matrix_end_ns"]=alignment::nanos();
+                base["matrix_begin_ns"]=begin;
+                base["matrixEnd"]=utc();
+                base["totalUs"]=clock.nsecsElapsed()/1000;
+                if(code)base["matrixError"]=QString("ReadPOSE2 返回 %1").arg(code);
+                else{
+                    QJsonArray rows;
+                    for(int i=0;i<3;++i)rows.append(QJsonArray{double(n[i]),double(o[i]),double(a[i]),double(p[i])});
+                    rows.append(QJsonArray{0,0,0,1});
+                    base["base_from_tool"]=rows;
+                }
+                result["base_sample"]=base;
+            }
             if(matrix){
                 // §4.3.15–16. A user-frame query uses the active tool, regardless
                 // of TOOLNUM. Verify it around the two independent readings.

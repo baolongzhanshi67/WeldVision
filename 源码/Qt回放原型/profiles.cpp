@@ -32,7 +32,7 @@ void LivePanel::setupProfiles(QHBoxLayout *bar)
     });
     for(auto *box : {&fps,&exposure,&gain,&rough[0],&rough[1],&rough[2],&roughEnd[0],&roughEnd[1],&roughEnd[2]})
         connect(box,&QDoubleSpinBox::valueChanged,this,[this]{scheduleSave();});
-    for(auto *box : {&trackingLimit,&imageCount})
+    for(auto *box : {&trackingLimit,&imageCount,&pathUser})
         connect(box,&QSpinBox::valueChanged,this,[this]{scheduleSave();});
     for(auto *box : {&trackingImages,&manualExposure,&autoEnd})
         connect(box,&QCheckBox::toggled,this,[this]{scheduleSave();});
@@ -62,7 +62,8 @@ QJsonObject LivePanel::snapshot() const
         {"rough",origin},{"end",end},{"lines",lines},{"roiSerial",regionCameraSerial},
         {"width",regionImageSize.width()},{"height",regionImageSize.height()},{"calibration",QJsonValue::Null}};
     data["autoEnd"]=usingPath?manualAutoEnd:autoEnd.isChecked();data["endRadiusMm"]=endRadius.value();
-    data["outputMode"]=usingPath?manualOutput:outputMode.currentIndex();
+    data["outputMode"]=outputMode.currentIndex();
+    data["measurementUser"]=pathUser.value();
     data["timeAdvanceMs"]=advance.value();
     if(parts.has(CalibrationParts::All))data["calibration"]=parts.fields();
     return data;
@@ -116,7 +117,8 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
         check(d["camera"].isString() && d["roiSerial"].isString());
         if(d.contains("autoEnd"))check(d["autoEnd"].isBool());
         if(d.contains("endRadiusMm"))number(d["endRadiusMm"],1,100);
-        if(d.contains("outputMode"))number(d["outputMode"],0,2,true);
+        if(d.contains("outputMode"))number(d["outputMode"],0,4,true);
+        if(d.contains("measurementUser"))number(d["measurementUser"],0,128,true);
         if(d.contains("timeAdvanceMs"))number(d["timeAdvanceMs"],-250,250);
         number(d["fps"],1,23.5);number(d["gain"],0,24);number(d["exposure"],1,1000000);
         number(d["imageCount"],1,5000,true);number(d["limit"],0,100000,true);
@@ -150,12 +152,15 @@ bool LivePanel::loadProfile(const QString &path,bool automatic)
             throw std::runtime_error("当前相机与文件中的选区或标定序列号不符，未导入");
         QScopedValueRollback<bool> guard(restoring,true);
         if (d["fixed"].toBool() || d["trial"].toBool() || d["calibration"].toObject()["fixed_base_from_camera"].isArray())
-            log->add("参数","已忽略旧版固定基座和手动模式设置，起点将自动判断。");
+            log->add("参数","已忽略不适用的固定基座和手动设置，起点将自动判断。");
         preferredCamera=selected.isEmpty()?d["camera"].toString():selected;
         parts=std::move(loaded);fit=options;
         seamChoice.setCurrentIndex(0);
         autoEnd.setChecked(d["autoEnd"].toBool());endRadius.setValue(d["endRadiusMm"].toDouble(10));
-        outputMode.setCurrentIndex(d["outputMode"].toInt());
+        pathUser.setValue(d["measurementUser"].toInt(1));
+        // Old settings only exposed camera/base without a JSON. Start in user mode.
+        outputMode.setCurrentIndex(d.contains("measurementUser")?d["outputMode"].toInt(3):3);
+        if(outputMode.currentIndex()>=3)autoEnd.setChecked(false);
         advance.setValue(d["timeAdvanceMs"].toDouble());
         regionCameraSerial=d["roiSerial"].toString();regionImageSize=size;
         fps.setValue(d["fps"].toDouble());gain.setValue(d["gain"].toDouble());

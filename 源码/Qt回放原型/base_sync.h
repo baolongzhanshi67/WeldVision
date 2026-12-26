@@ -2,6 +2,7 @@
 #include "hand_eye.h"
 #include <QFile>
 #include <deque>
+#include <memory>
 #include <functional>
 #include <chrono>
 
@@ -62,7 +63,13 @@ class Session {
     std::deque<Observation> queue;
     QString ended;
     qint64 lastTarget=0;
-    QFile matches,points,poses;
+    QFile matches,points,poses,comparison;
+    std::unique_ptr<Session> other;
+    bool secondary=false;
+    std::deque<Output> primaryRows,secondaryRows;
+    void ingestOne(const QJsonObject &raw,qint64 now);
+    void pollOne(qint64 now,const std::function<void(const Output&)> &receive);
+    void writePair(const Output &base,const Output &user);
     std::deque<QByteArray> preRoll;
     bool opened=false;
     void write(const Output &out);
@@ -71,12 +78,15 @@ public:
     const int userIndex;
     QString frameName() const {return userIndex<0?QString("基座"):QString("用户系 %1").arg(userIndex);}
     explicit Session(const HandEye &v,int user=-1):hand(v),userIndex(user){}
+    // Only the selected session drives the UI, planner, end detector and optional base link.
+    void enableComparison(int user);
+    const Session *companion() const {return other.get();}
     void open(const QString &dir);
     void ingest(const QJsonObject &raw,qint64 now);
     void disconnect(QString why="disconnected");
     void submit(Observation point);
     void poll(qint64 now,const std::function<void(const Output&)> &receive);
-    bool pending() const {return !queue.empty();}
+    bool pending() const {return !queue.empty()||(other&&other->pending());}
     int accepted=0,skipped=0;
     QString ioError,lastFault;
 };

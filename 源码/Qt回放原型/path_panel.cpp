@@ -34,7 +34,7 @@ void LivePanel::setupPath(QGridLayout *grid){
     });
     bar->addWidget(load);
     seamChoice.setObjectName("roughSeam");
-    seamChoice.addItem("手动输入 · 基座系");
+    seamChoice.addItem("手动粗点（基座系）");
     seamChoice.setMinimumContentsLength(20);
     seamChoice.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     seamChoice.setMaxVisibleItems(14);
@@ -72,7 +72,7 @@ QString LivePanel::importPath(const QString &file){
     {
         QSignalBlocker block(seamChoice);
         seamChoice.clear();
-        seamChoice.addItem("手动输入 · 基座系");
+        seamChoice.addItem("手动粗点（基座系）");
         for(int i=0;i<paths.size();++i){
             const auto row=paths.at(i).toObject();
             const int id=row["seam_id"].toInt();
@@ -81,7 +81,7 @@ QString LivePanel::importPath(const QString &file){
         seamChoice.setCurrentIndex(1);
     }
     selectPath(1);
-    notify(QString("已导入 %1 条用户系焊道。按文件顺序切换，选「手动输入」可恢复基座系粗点。").arg(paths.size()));
+    notify(QString("已导入 %1 条用户系焊道。按文件顺序切换，选「手动粗点」可恢复基座系粗点。").arg(paths.size()));
     return {};
 }
 
@@ -95,20 +95,13 @@ void LivePanel::selectPath(int index){
             manualDraft[i]=rough[i].value();
             manualDraft[i+3]=roughEnd[i].value();
         }
-        manualOutput=outputMode.currentIndex();
         manualAutoEnd=autoEnd.isChecked();
         usingPath=true;
-        pathUser.setValue(robotPanel->userNumber());
-        outputMode.addItems({"用户系 · 相机时钟","用户系 · 收帧估算"});
-        // A base-frame measurement must never silently become a user-frame measurement.
         autoEnd.setChecked(false);
-        outputMode.setCurrentIndex(0);
     }
     if(index==0){
         usingPath=false;
-        outputMode.setCurrentIndex(manualOutput);
-        while(outputMode.count()>3)outputMode.removeItem(outputMode.count()-1);
-        autoEnd.setChecked(manualAutoEnd);
+        autoEnd.setChecked(manualAutoEnd&&outputMode.currentIndex()<3);
     }
     const auto row=usingPath?paths.at(index-1).toObject():QJsonObject{};
     const auto start=row["start_point"].toArray(),end=row["end_point"].toArray();
@@ -121,12 +114,12 @@ void LivePanel::selectPath(int index){
         rough[i].setValue(usingPath?start.at(i).toDouble():manualDraft[i]);
         roughEnd[i].setValue(usingPath?end.at(i).toDouble():manualDraft[i+3]);
     }
-    seamChoice.setToolTip(usingPath?description(row):QString());
-    if(outputMode.currentIndex()==0)
-        baseHint.setText(usingPath?"粗点为用户系 · 自动终点需选用户系输出":"不需要连接机械臂");
+    seamChoice.setToolTip(usingPath?description(row):"手动粗点仅供基座系参考，测量坐标由上方「折点显示」单独选择。");
+    refreshOutputHint();
 }
 
 void LivePanel::applyRough(ExperimentSettings &cfg) const{
+    if(outputMode.currentIndex()>=3)cfg.outputUser=pathUser.value();
     if(!usingPath){
         cfg.rough={rough[0].value(),rough[1].value(),rough[2].value()};
         cfg.roughEnd={roughEnd[0].value(),roughEnd[1].value(),roughEnd[2].value()};
@@ -139,5 +132,4 @@ void LivePanel::applyRough(ExperimentSettings &cfg) const{
     };
     cfg.rough=read("start_point");
     cfg.roughEnd=read("end_point");
-    if(outputMode.currentIndex()>=3)cfg.outputUser=pathUser.value();
 }
