@@ -1,6 +1,7 @@
 #include "replay_data.h"
 #include "laser_regions.h"
 #include "base_sync.h"
+#include "vertical_cloud.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -523,31 +524,93 @@ ReplayMeasurement ReplayCoordinates::at(const QJsonObject &row,int choice) const
         for(int i=0;i<2;++i){
             auto &point=i?result.user:result.base;
             if(point||!cal||!cal->eye||target<=0||(i&&result.userIndex<0))continue;
-            const auto &history=poses[i];
-            auto right=history.lowerBound(target);
-            if(right==history.end()||(right==history.begin()&&right.key()!=target))continue;
-            auto left=right.key()==target?right:std::prev(right);
-            // Reuse the live transform and bounds. Never extrapolate across missing samples.
-            alignment::Session sync(*cal->eye,i?result.userIndex:-1);
-            auto feed=[&](const QJsonObject &raw){
-                const auto status=raw["match_status"].toString();
-                if(status!="ok"&&status!="state")return false;
-                sync.ingest(raw,raw["matrix_end_ns"].toInteger());return true;
-            };
-            if(!feed(*left)||(left!=right&&!feed(*right)))continue;
-            alignment::Observation obs;
-            obs.time.target=obs.time.host=target;
-            obs.camera=*result.camera;
-            sync.submit(obs);
-            sync.poll(right->value("matrix_end_ns").toInteger(),[&](const alignment::Output &out){
-                if(!out.point())return;
-                const auto p=*out.point();
-                point=ScanPosition{p[0],p[1],p[2]};computed=true;
-            });
+            const auto pose=poseFor(f,i?result.userIndex:-1,*cal->eye);
+            if(!pose)continue;
+            const auto &v=*result.camera;
+            const auto p=eye::toReference(*cal->eye,*pose,cal->eye->tool,cal->eye->controller,{v.x,v.y,v.z});
+            point=ScanPosition{p[0],p[1],p[2]};computed=true;
         }
         if(computed)notes<<(f.target?"位姿补算":"收帧估算");
         if(!result.base&&!result.user)notes<<"无匹配位姿";
     }catch(const std::exception &){notes<<"换算失败";}
     result.info=notes.join(" · ");
     return result;
+}
+
+std::optional<eye::Pose> ReplayCoordinates::poseFor(const Frame &f,int index,const HandEye &hand) const
+{
+    const qint64 target=f.target?f.target:f.arrival;
+    if(target<=0)return {};
+    const auto &history=poses[index>=0];
+    auto right=history.lowerBound(target);
+    if(right==history.end()||(right==history.begin()&&right.key()!=target))return {};
+    auto left=right.key()==target?right:std::prev(right);
+    // Reuse the live transform and bounds. Never extrapolate across missing samples.
+    alignment::Session sync(hand,index);
+    auto feed=[&](const QJsonObject &raw){
+        const auto status=raw["match_status"].toString();
+        if(status!="ok"&&status!="state")return false;
+        sync.ingest(raw,raw["matrix_end_ns"].toInteger());return true;
+    };
+    if(!feed(*left)||(left!=right&&!feed(*right)))return {};
+    alignment::Observation obs;
+    obs.time.target=obs.time.host=target;
+    obs.probe=true;
+    sync.submit(obs);
+    std::optional<eye::Pose> result;
+    sync.poll(right->value("matrix_end_ns").toInteger(),[&](const alignment::Output &out){result=out.pose;});
+    return result;
+}
+
+corner::Scan corner::loadAnalysis(const QString &folder){
+    QDir dir(folder);
+    if(dir.exists("corner_profiles.jsonl"))return recorded(folder);
+    Scan scan;
+    auto fail=[&](QString why){scan.error=why;return scan;};
+    try{
+        if(!dir.exists("path_points.csv"))return fail("请选择平焊跟踪目录。起点和立焊采集不用于端板分析。");
+        QFile setup(dir.filePath("experiment.json"));
+        if(!setup.open(QIODevice::ReadOnly))return fail("缺少采集参数。");
+        const auto cfg=QJsonDocument::fromJson(setup.readAll()).object();
+        if(cfg["measurement_plane"].toInt(1)!=1)return fail("当前记录选用起点光面，请使用跟踪光面的实验。");
+        const auto rows=loadRecordedAnalysis(dir.filePath("path_points.csv"));
+        ReplayCoordinates reader;reader.load(folder,cfg,rows,{});
+        if(!reader.camera||!reader.camera->eye||!reader.camera->plane)return fail("缺少随录光面、手眼或位姿。请用墙角模式重新记录。");
+        auto &cam=*reader.camera;
+        const int user=cfg["display_frame"]=="user"||!cfg.contains("base_output")?reader.user:-1;
+        scan.frame=user<0?"基座系":QString("用户系 %1").arg(user);
+        scan.source="历史原图重算 · 原跟踪选区";
+        scan.mode=Auto;
+        const auto box=recordedAnalysisRegion(folder);
+        if(box.isEmpty())return fail("原跟踪选区无效。");
+        const auto frames=loadRecordedFrames(folder);
+        int matched=0;
+        for(auto &raw:frames){
+            auto it=reader.frames.constFind(raw.number);
+            if(it==reader.frames.cend()||it->original["device_id"].toInteger()!=raw.deviceId)continue;
+            Slice slice;slice.index=raw.number;slice.id=raw.deviceId;
+            auto pose=reader.poseFor(*it,user,*cam.eye);
+            if(!pose)slice.issue="无匹配位姿";
+            else{
+                const auto row=it->original;
+                const auto image=readGray(raw);
+                if(image.cols!=cam.width||image.rows!=cam.height)return fail("图像尺寸与随录标定不一致。");
+                weld::FitOptions roi{row["top"].toInt(box.top()),row["bottom"].toInt(box.bottom()+1),0,
+                    cfg["minimum_peak"].toDouble(24),row["left"].toInt(box.left()),row["right"].toInt(box.right()+1)};
+                if(roi.firstRow>=box.top()&&roi.endRow<=box.bottom()+1){
+                    roi.firstRow=box.top();roi.endRow=box.bottom()+1;
+                }
+                slice.points=vertical::project(ridges(image,roi),cam,*pose);
+                slice.arrival=!it->target;
+                if(row["track_stable"].toBool()&&it->camera){
+                    const auto p=*it->camera;
+                    slice.joint=eye::toReference(*cam.eye,*pose,cam.eye->tool,cam.eye->controller,{p.x,p.y,p.z});
+                }
+                ++matched;
+            }
+            scan.frames.push_back(std::move(slice));
+        }
+        if(!matched)return fail("没有可配对的原图和位姿。");
+    }catch(const std::exception &e){return fail(QString::fromUtf8(e.what()));}
+    return scan;
 }

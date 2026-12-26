@@ -3,6 +3,7 @@
 #include "live_panel.h"
 #include "tracking_report.h"
 #include "seam_end.h"
+#include "corner_panel.h"
 
 #include <QtWidgets>
 #include <QFutureWatcher>
@@ -175,6 +176,8 @@ public:
         trackRegionAction=menu->addAction("跟踪线选区与分析",this,[this]{configureLaser(false);});
         startRegionAction->setEnabled(false);
         trackRegionAction->setEnabled(false);
+        menu->addAction("墙角与过焊孔分析…",this,[this]{corner::review(this,activeFolder);});
+        menu->addAction("终点模拟…",this,[this]{corner::review(this);});
         reportAction=menu->addAction("导出跟踪报告",this,[this] {
             const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");
             if(path.isEmpty())return;

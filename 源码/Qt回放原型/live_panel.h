@@ -53,6 +53,10 @@ private:
     void finishExperiment();
     void endBase(ExperimentSummary &result);
     QCheckBox autoEnd;
+    QComboBox endMode;
+    QLabel cornerStatus;
+    std::unique_ptr<corner::Monitor> monitor;
+    void updateEndMode();
     QDoubleSpinBox endRadius;
     std::unique_ptr<seam::EndDetector> endDetector;
     int receivedIndex=0;

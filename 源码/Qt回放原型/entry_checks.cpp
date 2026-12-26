@@ -820,6 +820,7 @@ int main(int argc, char **argv)
     log << "Vertical cloud checks passed: bottom scallop, solid, crop, gap, XYZ, 192 vertical BMPs, user frame guards, pose vs stripe errors" << Qt::endl;
     testHandEye();
     testBaseSync();
+    extern void checkCorners();checkCorners();
     testWeldingPath();
     testSeamEnd();
     log << "Welding path, user frame and end checks passed" << Qt::endl;

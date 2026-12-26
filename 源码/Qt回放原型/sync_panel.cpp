@@ -143,6 +143,14 @@ void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
         }
         status.setText("自动终点 · "+endDetector->state());
     }
+    if(monitor){
+        monitor->add(f.resultFolder,f.index,f.contour);
+        if(!f.position){
+            baseSession->submit({f.time,f.index,f.deviceId,"corner_profile",{},0,true});
+            pollBase();
+            return;
+        }
+    }
     if(!f.position)return;
     const bool preview=!candidate&&(mode==ExperimentMode::FindStart||!f.stable);
     trajectory.item(row,0)->setData(Qt::UserRole+1,preview);
@@ -161,6 +169,11 @@ void LivePanel::pollBase()
         if(f.event=="cloud_profile"){
             cloud->matched(o);
             return;
+        }
+        if(monitor){
+            monitor->matched(o);
+            const auto txt=monitor->summary();
+            cornerStatus.setText(txt);cornerStatus.setToolTip(txt);
         }
         const QString note=o.stateNote();
         if(!note.isEmpty()){
@@ -236,6 +249,15 @@ void LivePanel::endBase(ExperimentSummary &result)
         baseSession.reset();
         baseHint.setText("立焊采集已结束 · 查看立焊点云页");
         return;
+    }
+    if(monitor){
+        const bool saved=monitor->save(result.folder);
+        const auto txt=monitor->summary()+(saved?" · 已保存":" · 记录不完整");
+        cornerStatus.setText(txt);cornerStatus.setToolTip(txt);
+        log->add("墙角分析",txt,saved?Severity::Info:Severity::Warning);
+        result.message+=saved?" 终点分析见实验回放。":" 墙角记录不完整。";
+        if(!saved&&result.outcome==ExperimentSummary::Success)result.outcome=ExperimentSummary::Notice;
+        monitor.reset();
     }
     QString summary=QString("%3输出 %1 点，未匹配 %2 点").arg(s.accepted).arg(s.skipped).arg(s.frameName());
     if(s.previews)summary+=QString(" · 另试算 %1 帧").arg(s.previews);

@@ -114,6 +114,7 @@ void LivePanel::selectPath(int index){
         rough[i].setValue(usingPath?start.at(i).toDouble():manualDraft[i]);
         roughEnd[i].setValue(usingPath?end.at(i).toDouble():manualDraft[i+3]);
     }
+    updateEndMode();
     seamChoice.setToolTip(usingPath?description(row):"手动粗点仅供基座系参考，测量坐标由上方「折点显示」单独选择。");
     refreshOutputHint();
 }

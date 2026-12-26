@@ -40,6 +40,8 @@ add_executable(WeldReplay WIN32
     hand_eye.cpp
     base_sync.cpp
     seam_end.cpp
+    corner_end.cpp
+    corner_panel.cpp
     sync_panel.cpp
     eye_dialog.cpp
     tracking_report.cpp
@@ -60,7 +62,7 @@ option(WELD_BUILD_CHECKS "Build offline entry checks" OFF)
 if(WELD_BUILD_CHECKS)
     add_executable(EntryChecks entry_checks.cpp replay_data.cpp weld_start.cpp laser_regions.cpp plane_fit.cpp camera_calibration.cpp hand_eye.cpp base_sync.cpp seam_end.cpp tracking_report.cpp trajectory_link.cpp)
     target_compile_features(EntryChecks PRIVATE cxx_std_17)
-    target_sources(EntryChecks PRIVATE trajectory_plan.cpp plan_checks.cpp calibration_parts.cpp vertical_cloud.cpp vertical_checks.cpp intrinsic_fit.cpp split_plane.cpp)
+    target_sources(EntryChecks PRIVATE corner_end.cpp corner_checks.cpp trajectory_plan.cpp plan_checks.cpp calibration_parts.cpp vertical_cloud.cpp vertical_checks.cpp intrinsic_fit.cpp split_plane.cpp)
     target_compile_options(EntryChecks PRIVATE /utf-8 /Zc:__cplusplus /permissive-)
     target_include_directories(EntryChecks PRIVATE "${OPENCV_SDK}/include")
     target_link_libraries(EntryChecks PRIVATE Qt6::Core Qt6::Network "${OPENCV_SDK}/x64/vc15/lib/opencv_world450.lib")

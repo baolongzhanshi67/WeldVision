@@ -2,6 +2,7 @@
 
 #include "camera_calibration.h"
 #include "seam_end.h"
+#include "corner_end.h"
 
 #include <QImage>
 #include <QString>
@@ -41,6 +42,7 @@ struct ExperimentSettings
     int outputUser=-1,pairedUser=-1;
     bool displayCamera=false;
     std::optional<seam::EndConfig> automaticEnd;
+    corner::Mode endMode=corner::Free;
 };
 
 struct ExperimentFrame
@@ -62,6 +64,7 @@ struct ExperimentFrame
     alignment::FrameStamp time;
     qint64 deadlineNs=0;
     QString resultFolder;
+    std::vector<cv::Point2d> contour;
 };
 
 struct ExperimentSummary

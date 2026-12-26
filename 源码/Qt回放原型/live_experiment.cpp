@@ -150,6 +150,7 @@ public:
             details["rough_seam"]=settings.importedSeam;
         }else if(tracking||settings.mode==ExperimentMode::FindStart)details["rough_coordinate_frame"]="base";
         if(settings.mode==ExperimentMode::Cloud)details["mode"]="vertical_tracking_laser";
+        if(settings.endMode>=corner::Wall)details["corner_mode"]=int(settings.endMode);
         if(settings.automaticEnd)details["automatic_end"]=settings.automaticEnd->json();
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
         if (tracking || settings.mode==ExperimentMode::FindStart)
@@ -240,6 +241,16 @@ void applyFit(const ExperimentSettings &settings, const CapturedFrame &frame, Ex
     const cv::Mat gray(frame.height, frame.width, CV_8UC1, const_cast<std::uint8_t *>(frame.pixels.data()));
     const bool findStart=settings.mode==ExperimentMode::FindStart;
     auto result=tracker.push(gray,settings.fit,adjacent,record.elapsedSeconds,findStart);
+    if(settings.endMode>=corner::Wall){
+        auto roi=result.primary.searched;
+        if(roi.endColumn<=roi.firstColumn)roi=settings.fit;
+        // The fast joint search can crop the upper branch on the end plate.
+        // Keep its lateral stripe selection and restore the configured height.
+        if(roi.firstRow>=settings.fit.firstRow&&roi.endRow<=settings.fit.endRow){
+            roi.firstRow=settings.fit.firstRow;roi.endRow=settings.fit.endRow;
+        }
+        record.contour=corner::ridges(gray,roi);
+    }
     record.fit=std::move(result.primary.fit);
     record.searched=result.primary.searched;
     record.regionMode=result.regions;

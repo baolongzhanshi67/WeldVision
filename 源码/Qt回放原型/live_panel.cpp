@@ -3,6 +3,7 @@
 #include "robot_panel.h"
 #include "transfer_panel.h"
 #include "cloud_panel.h"
+#include "corner_panel.h"
 #include "laser_regions.h"
 #include "replay_data.h"
 #include "split_dialog.h"
@@ -306,7 +307,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     entryState.setToolTip("连续 5 帧有条纹但无折点，等待折点出现。已有连续 3 帧稳定折点，等待位置变化。");
     grid->addWidget(&entryState,0,7);
     auto *endBar=new QHBoxLayout;
-    autoEnd.setText("自动终点");
+    autoEnd.setText("自由端自动终点");
     autoEnd.setToolTip("仅实时跟踪使用。手动输入用基座输出，导入直线焊道用用户系输出。进入半径且向前扫描，条纹可见但连续 5 帧无折点，确认后结束采集。");
     endRadius.setRange(1,100);endRadius.setDecimals(1);endRadius.setValue(10);endRadius.setSuffix(" mm");
     endRadius.setToolTip("最后稳定点与粗终点的三维距离上限。按粗定位误差设置。");
@@ -316,7 +317,24 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     endBar->addWidget(&autoEnd);endBar->addWidget(new QLabel("半径"));endBar->addWidget(&endRadius);
     grid->addLayout(endBar,1,7);
     setupSync(grid);
+    auto *cornerBar=new QHBoxLayout;
+    cornerBar->addWidget(new QLabel("跟踪终点"));
+    endMode.setObjectName("cornerMode");
+    endMode.addItems({"按粗焊道","自由端","板面相接","板面相接＋查孔","自动识别（试验）"});
+    endMode.setToolTip("按粗焊道时，平焊 end_angle=1 自动查孔。手动粗点沿用自由端。墙角分析仅在本机给出候选，需手动停止采集。");
+    cornerBar->addWidget(&endMode);
+    auto *demo=new QPushButton("终点模拟");
+    demo->setObjectName("cornerDemo");
+    connect(demo,&QPushButton::clicked,this,[this]{corner::review(this);});
+    cornerBar->addWidget(demo);
+    cornerStatus.setObjectName("cornerStatus");
+    cornerStatus.setStyleSheet("color:#145d75;font-weight:600;");
+    cornerStatus.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    cornerBar->addWidget(&cornerStatus,1);
+    grid->addLayout(cornerBar,4,0,1,8);
+    connect(&endMode,&QComboBox::currentIndexChanged,this,[this]{updateEndMode();});
     setupPath(grid);
+    updateEndMode();
     run->addWidget(taskInputs);
     auto *actions = new QHBoxLayout;
     seek.setText("起点精定位（5 秒）");
@@ -935,6 +953,17 @@ void LivePanel::updateReadiness()
         latest.setText(regionState.text());
 }
 
+void LivePanel::updateEndMode(){
+    const auto path=usingPath?paths.at(seamChoice.currentIndex()-1).toObject():QJsonObject{};
+    auto chosen=corner::selectMode(endMode.currentIndex(),path);
+    autoEnd.setEnabled(chosen==corner::Free);
+    endRadius.setEnabled(autoEnd.isEnabled()&&autoEnd.isChecked());
+    QString note=chosen==corner::Free?QString("自由端 · 勾选上方自动终点后按连续失点复核"):
+        QString("%1 · 需跟踪光面和只读位姿，手动停止，仅记录候选")
+            .arg(chosen==corner::Wall?"端板求交":chosen==corner::Inspect?"端板求交及查孔":"自由端或墙角");
+    cornerStatus.setText(note);cornerStatus.setToolTip(note);
+}
+
 void LivePanel::start(ExperimentMode requested)
 {
     if (worker.isRunning() || !taskInputs->isEnabled())
@@ -986,7 +1015,21 @@ void LivePanel::start(ExperimentMode requested)
         if(!beginBase(settings))return;
         cloud->started();
     }
-    if(requested==ExperimentMode::Track&&autoEnd.isChecked()){
+    if(requested==ExperimentMode::Track){
+        settings.endMode=corner::selectMode(endMode.currentIndex(),settings.importedSeam);
+        if(settings.endMode>=corner::Wall){
+            if(usingPath&&settings.importedSeam["weld_position"].toArray().first().toInt()!=0){
+                notify("墙角分析仅用于直线平焊。",Severity::Warning);return;
+            }
+            if(settings.measurementPlane!=1||!transfer->canRun(0)){
+                notify("墙角试验请使用跟踪光面，关闭轨迹发送。",Severity::Warning);return;
+            }
+            if(outputMode.currentIndex()==0&&(!robotPanel->online()||!settings.calibration||!settings.calibration->eye||!settings.calibration->plane)){
+                notify("墙角分析需要已连接的只读位姿和完整标定。只看图像可选择自由端。",Severity::Warning);return;
+            }
+        }
+    }
+    if(requested==ExperimentMode::Track&&settings.endMode==corner::Free&&autoEnd.isChecked()){
         if(usingPath&&settings.importedSeam["weld_position"].toArray().first().toInt()==2){
             notify("圆弧焊不能按起终点直线判断方向。请取消自动终点，按需手动标记。",Severity::Warning);
             return;
@@ -1022,6 +1065,16 @@ void LivePanel::start(ExperimentMode requested)
         return;
     }
     if(analyze&&!beginBase(settings))return;
+    if(settings.endMode>=corner::Wall){
+        if(!baseSession){notify("请核对只读连接及工具号，再开始墙角分析。",Severity::Warning);return;}
+        std::optional<corner::P> goal;
+        auto &p=settings.roughEnd;
+        if(usingPath&&settings.outputUser>=0)goal=corner::P(p.x,p.y,p.z);
+        monitor=std::make_unique<corner::Monitor>(*settings.calibration,settings.outputUser,settings.endMode,goal,
+                                                settings.timeSource==alignment::Source::Arrival);
+        cornerStatus.setText("等待轮廓 · 仅记录候选，采集结束请手动停止");
+        log->add("墙角分析",goal?"粗终点附近 50 mm 分析 · 仅测量":"按当前扫描段分析 · 未使用粗终点约束");
+    }
     if(requested==ExperimentMode::Track)
         planner->begin(baseSession&&!cameraDisplay?settings.outputUser:-2,settings.importedSeam.value("seam_id").toInt(),
                       baseSession?robotPanel->toolNumber():-1);
