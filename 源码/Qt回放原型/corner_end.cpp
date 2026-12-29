@@ -328,12 +328,16 @@ QJsonObject report(const Scan &s,const Result &r,int through){
     QJsonArray rim;
     for(auto p:r.rim)rim.append(asJson(p));
     QJsonArray selected;
+    int stableIndex=r.selected.empty()?r.lastIndex:0;
+    std::optional<P> stable=r.selected.empty()?r.last:std::nullopt;
+    for(const auto &p:r.selected)if(!p.recovered){stableIndex=p.index;stable=p.point;}
     for(const auto &p:r.selected)selected.append(QJsonObject{{"index",p.index},{"xyz_mm",asJson(p.point)},
         {"source",p.recovered?"profile_bend":"stable_joint"}});
     return {{"source",s.source},{"simulated",s.demo},{"frame",s.frame},{"mode",int(s.mode)},
         {"line_picks",selected},{"confirmation_index",r.confirmationIndex?QJsonValue(r.confirmationIndex):QJsonValue()},
         {"status",r.kind},{"summary",r.message},{"analysis_only",true},{"motion_control",false},
-        {"through_index",through},{"last_stable_index",r.lastIndex},{"last_stable_mm",asJson(r.last)},
+        {"through_index",through},{"last_stable_index",stableIndex},{"last_stable_mm",asJson(stable)},
+        {"last_selected_index",r.lastIndex},{"last_selected_mm",asJson(r.last)},
         {"wall_intersection_mm",asJson(r.wall)},{"candidate_mm",asJson(r.end)},
         {"normal",r.wall?asJson(r.normal):QJsonArray{}},{"wall_frames",r.wallFrames},
         {"wall_axial_rms_mm",r.rms},{"profiles",r.matched},{"arrival_estimates",r.estimated},

@@ -65,6 +65,9 @@ class ReplayCoordinates {
         QJsonObject original;
         std::optional<ScanPosition> camera,base,user;
         qint64 target=0,arrival=0;
+        // Only for offline profile reconstruction when no measured point was recorded.
+        alignment::Anchor anchor{};
+        quint64 tick=0,hz=0;
         int userIndex=-1;
     };
     QHash<int,Frame> frames;

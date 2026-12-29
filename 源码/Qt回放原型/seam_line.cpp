@@ -21,8 +21,7 @@ bool adjacent(const Slice &a,const Slice &b){
     return b.index==a.index+1 && (b.id==a.id+1||(a.id==65535&&b.id==1));
 }
 
-// Establish direction BEFORE a bend or a rising rim. Do not let a long
-// run on a different seam rotate the reference at the corner.
+// Establish the initial direction before a bend or a rising rim.
 std::optional<Basis> seed(const Scan &s,int &first,int end,int &ready){
     Points a;
     std::vector<int> indices;
@@ -34,8 +33,12 @@ std::optional<Basis> seed(const Scan &s,int &first,int end,int &ready){
         indices.push_back(i);
         while(a.size()>=6&&cv::norm(a.back()-a.front())>=6){
             cv::Vec6d line;
-            cv::fitLine(a,line,cv::DIST_HUBER,0,.01,.01);
-            P d(line[0],line[1],line[2]),c(line[3],line[4],line[5]);
+            // OpenCV's 3D fit uses floats. Centre first to avoid subtracting
+            // metre-scale second moments on a millimetre-scale seed.
+            Points relative;
+            for(P p:a)relative.push_back(p-a.front());
+            cv::fitLine(relative,line,cv::DIST_HUBER,0,.01,.01);
+            P d(line[0],line[1],line[2]),c=a.front()+P(line[3],line[4],line[5]);
             if(d.dot(a.back()-a.front())<0)d=-d;
             bool good=std::abs(d[2])<=.26;
             for(size_t k=0;good&&k<a.size();++k)
@@ -52,6 +55,28 @@ std::optional<Basis> seed(const Scan &s,int &first,int end,int &ready){
     }
     return {};
 }
+
+// Incremental linear regression against travel along the initial axis.
+// Only independent, gated measurements may refine it. A recovered point
+// must never steer the line that was used to recover that point.
+struct Trend {
+    P origin,axis,sum{},moment{},previous{};
+    double tSum=0,t2=0;
+    int n=0;
+    void add(P p,Basis &b,bool update){
+        if(n&&(p-previous).dot(axis)<.15)return;
+        previous=p;
+        P q=p-origin;
+        double t=q.dot(axis);
+        sum+=q;moment+=q*t;tSum+=t;t2+=t*t;++n;
+        if(!update||n<6||n*t2-tSum*tSum<1e-6)return;
+        P d=moment*n-sum*tSum;
+        d*=1./cv::norm(d);
+        if(d.dot(axis)<.99||std::abs(d[2])>.26)return;
+        P side=P(0,0,1).cross(d);side*=1./cv::norm(side);
+        b={origin+sum*(1./n),d,side,d.cross(side)};
+    }
+};
 
 // A light sheet crossing a straight fillet gives two rays. In local
 // coordinates their axial positions are linear in height / lateral distance.
@@ -80,8 +105,34 @@ std::vector<Ray> rays(Points pts,int axis){
         for(size_t k=i;k<j;++k){
             double e=pts[k][0]-b-m*offset(pts[k]);err+=e*e;
         }
+        size_t first=i,last=j-1;
+        if(err/n>.09&&n>=10){
+            // One isolated bright sample must not discard an otherwise
+            // continuous arm. Remove at most one outlier and refit.
+            size_t worst=i;
+            double peak=0;
+            for(size_t k=i;k<j;++k){
+                double e=std::abs(pts[k][0]-b-m*offset(pts[k]));
+                if(e>peak){worst=k;peak=e;}
+            }
+            bool connected=worst==i||worst==j-1||offset(pts[worst+1])-offset(pts[worst-1])<.95;
+            if(connected&&peak*peak>err*.65){
+                first+=worst==i;last-=worst==j-1;
+                if(offset(pts[last])-offset(pts[first])<1.25)continue;
+                double u=offset(pts[worst]),v=pts[worst][0];
+                x-=u;y-=v;xx-=u*u;xy-=u*v;
+                det=(n-1)*xx-x*x;
+                if(det<1e-6)continue;
+                m=((n-1)*xy-x*y)/det;b=(y-m*x)/(n-1);
+                err=0;
+                for(size_t k=i;k<j;++k)if(k!=worst){
+                    double e=pts[k][0]-b-m*offset(pts[k]);err+=e*e;
+                }
+                err*=n/(n-1);
+            }
+        }
         if(err/n>.09||std::abs(m)>4)continue;
-        result.push_back({b,offset(pts[i]),offset(pts[j-1]),pts[i],pts[j-1]});
+        result.push_back({b,offset(pts[first]),offset(pts[last]),pts[first],pts[last]});
     }
     return result;
 }
@@ -110,7 +161,8 @@ struct Profile {
         int count=0;
         for(auto p:local){
             double off=axis==1?p[2]:std::abs(p[1]);
-            if(off>.48&&off<3&&std::abs(p[0]-r.tip[0])<.55&&
+            // The other arm of the original joint is not an outgoing stripe.
+            if(std::abs(p[1])>.48&&p[2]>.48&&off<3&&std::abs(p[0]-r.tip[0])<.55&&
                std::abs(p[axis]-r.tip[axis])<3.5&&++count>=3)return true;
         }
         return false;
@@ -120,49 +172,106 @@ struct Profile {
 // Cross-seam turns on successive slices should lie on one transverse
 // line. Intersect that line with the seam; no third plane is fitted.
 struct Turns {
-    std::vector<cv::Point2d> observations;
-    void add(double offset,double x){
-        if(!observations.empty()&&std::abs(observations.back().x-offset)<.12)return;
-        observations.emplace_back(offset,x);
-        if(observations.size()>12)observations.erase(observations.begin());
+    int axis;
+    Points observations;
+    void add(P p,const Basis &b){
+        if(!observations.empty()&&std::abs(b.local(observations.back())[axis]-p[axis])<.12)return;
+        observations.push_back(b.world(p));
+        if(observations.size()>20)observations.erase(observations.begin());
     }
-    std::optional<double> crossing()const{
+    std::optional<double> crossing(const Basis &basis,bool stripe=false)const{
         if(observations.size()<3)return {};
+        std::vector<cv::Point2d> local;
+        for(P p:observations){
+            P q=basis.local(p);
+            local.emplace_back(q[axis],q[0]);
+        }
         double lo=1e9,hi=-1e9;
         cv::Vec4d l;
-        cv::fitLine(observations,l,cv::DIST_L2,0,.01,.01);
+        cv::fitLine(local,l,cv::DIST_L2,0,.01,.01);
+        if(local.size()>=8){
+            auto residual=[&](cv::Point2d p){return std::abs((p.y-l[3])*l[0]-(p.x-l[2])*l[1]);};
+            auto worst=std::max_element(local.begin(),local.end(),[&](auto a,auto b){return residual(a)<residual(b);});
+            if(residual(*worst)>.45){
+                local.erase(worst);
+                cv::fitLine(local,l,cv::DIST_L2,0,.01,.01);
+            }
+        }
         if(std::abs(l[0])<.94)return {};
         const double m=l[1]/l[0],b=l[3]-m*l[2];
-        for(auto p:observations){
+        for(auto p:local){
             if(std::abs(p.y-m*p.x-b)>.45)return {};
             lo=std::min(lo,p.x);hi=std::max(hi,p.x);
         }
-        if(hi-lo<1.5||lo>6||hi<-6)return {};
+        const double span=hi-lo;
+        if(stripe){
+            // The final transverse segment must sweep monotonically, with
+            // enough height coverage to constrain extrapolation to z=0.
+            if(span<6||lo>span*.5||std::abs(m)>.15)return {};
+            double sign=local.back().x-local.front().x;
+            for(size_t i=1;i<local.size();++i)
+                if((local[i].x-local[i-1].x)*sign<=0)return {};
+        }else if(span<1.5||lo>6||hi<-6){
+            // A rear-plate opening can hide the lowest part of the turn.
+            // Extrapolate only a long, nearly transverse upper segment.
+            if(axis!=2||span<4||lo>9||std::abs(m)>.08)return {};
+        }
         return b;
     }
 };
+
+// At a grazing view the tip on the upright can disappear before the
+// transverse stripe does. Follow its intersection with a narrow strip
+// parallel to the upright. A single reflection or cropped ray is not
+// evidence: require a dense cluster with a span across the strip.
+std::optional<P> transverseSample(const Slice &f,const Basis &b,double back){
+    Points points;
+    for(P world:f.points){
+        P q=b.local(world);
+        if(std::abs(q[1])>=4&&std::abs(q[1])<=7&&q[2]>1.2&&q[2]<32&&
+           std::abs(q[0]-back)<5)points.push_back(q);
+    }
+    if(points.size()<6)return {};
+    auto mid=points.begin()+points.size()/2;
+    std::nth_element(points.begin(),mid,points.end(),[](P a,P b){return a[0]<b[0];});
+    double lo=7,hi=4;
+    P sum{};
+    int count=0;
+    for(P q:points){
+        if(std::abs(q[0]-(*mid)[0])>.32||std::abs(q[1]-(*mid)[1])>3||
+           std::abs(q[2]-(*mid)[2])>6)continue;
+        lo=std::min(lo,std::abs(q[1]));hi=std::max(hi,std::abs(q[1]));
+        sum+=q;++count;
+    }
+    if(count<6||count*2<int(points.size())||hi-lo<1)return {};
+    return sum*(1./count);
+}
 }
 
-Result analyzeSeamLine(const Scan &scan,int begin,int end){
+static Result analyzeSegment(const Scan &scan,int begin,int end){
     Result r;
     auto pending=[&](QString text){r.message=std::move(text);return r;};
-    for(int i=begin;i<end;++i){
-        const Slice &f=scan.frames[i];
-        if(i>begin&&!adjacent(scan.frames[i-1],f))begin=i;
-        if(!f.issue.isEmpty()||f.points.empty())begin=i+1;
-        else {++r.matched;r.estimated+=f.arrival;}
-    }
     if(begin==end)return pending("轮廓或位姿中断，等待重新建立直线");
     int ready=0;
     auto basis=seed(scan,begin,end,ready);
     if(!basis)return pending("T 型 · 等待至少 6 个连续稳定折点，直线段需覆盖 6 mm");
-    const Basis &b=*basis;
+    Basis &b=*basis;
+    Trend trend{b.center,b.along};
     r.along=b.along;r.lateral=b.side;r.up=b.up;
-    Turns floorTurns,sideTurns,branch;
+    Turns floorTurns{1},sideTurns{2},branch{1},trace{2};
     int last=-1;
     double back=0,step=0,firstGap=0;
     for(int i=begin;i<end;++i){
         const Slice &f=scan.frames[i];
+        ++r.matched;r.estimated+=f.arrival;
+        if(f.joint){
+            const P q=b.local(*f.joint);
+            if(i<=ready||(last==i-1&&std::hypot(q[1],q[2])<.45&&q[0]-back<=6&&q[0]-back>=-.6)){
+                trend.add(*f.joint,b,i>ready);
+                r.along=b.along;r.lateral=b.side;r.up=b.up;
+                if(r.last)back=b.local(*r.last)[0];
+            }
+        }
         Profile profile(f,b);
         const auto joint=f.joint?std::optional<P>(b.local(*f.joint)):std::nullopt;
         std::optional<P> best;
@@ -187,7 +296,10 @@ Result analyzeSeamLine(const Scan &scan,int begin,int end){
             }
         }
         if(best){
-            if(last>=0&&(*best)[0]-back>.1)step=(*best)[0]-back;
+            if(last>=0&&(*best)[0]-back>.1){
+                double travel=((*best)[0]-back)/(i-last);
+                step=step>0?.65*step+.35*travel:travel;
+            }
             back=(*best)[0];last=i;
             r.last=b.world(*best);r.lastIndex=f.index;
             r.selected.push_back({f.index,*r.last,recovered});++r.accepted;
@@ -195,6 +307,15 @@ Result analyzeSeamLine(const Scan &scan,int begin,int end){
         }
         if(i<ready||last<0)continue;
         if(scan.target&&cv::norm(*r.last-*scan.target)>50)continue;
+        if(auto p=transverseSample(f,b,back)){
+            if(!trace.observations.empty()){
+                auto prev=b.local(trace.observations.back());
+                if(prev[1]*(*p)[1]<0||std::abs(prev[0]-(*p)[0])>1.)
+                    trace.observations.clear();
+            }
+            trace.add(*p,b);
+            if(trace.observations.size()>4)trace.observations.erase(trace.observations.begin());
+        }else trace.observations.clear();
         auto finish=[&](double x,bool hole){
             P candidate=b.onLine(x);
             if(scan.target&&cv::norm(candidate-*scan.target)>25)return false;
@@ -204,14 +325,14 @@ Result analyzeSeamLine(const Scan &scan,int begin,int end){
             return true;
         };
         for(auto &v:profile.vertical)if(v.hi<15&&profile.turns(v,2)){
-            sideTurns.add(v.hi,v.tip[0]);break;
+            sideTurns.add(v.tip,b);break;
         }
         for(auto &h:profile.floor)if(h.hi<15&&profile.turns(h,1)){
-            floorTurns.add(h.tip[1],h.tip[0]);break;
+            floorTurns.add(h.tip,b);break;
         }
         if(!best){
             if(joint&&std::abs((*joint)[2])<.45&&std::abs((*joint)[1])>.65&&
-                std::abs((*joint)[0]-back)<3)branch.add((*joint)[1],(*joint)[0]);
+                std::abs((*joint)[0]-back)<3)branch.add(*joint,b);
             else branch.observations.clear();
             // A visible floor plus the lower end of a rising upright.
             // A detached patch or a single high bend is insufficient.
@@ -256,16 +377,42 @@ Result analyzeSeamLine(const Scan &scan,int begin,int end){
             }else r.rim.clear();
         }
         if(r.rim.empty()&&i-last<=5){
-            auto floor=floorTurns.crossing(),side=sideTurns.crossing(),turn=branch.crossing();
+            auto floor=floorTurns.crossing(b),side=sideTurns.crossing(b),turn=branch.crossing(b);
             if((floor&&side&&std::abs(*floor-*side)>.85)||
                (turn&&side&&std::abs(*turn-*side)>.85)||
                (turn&&floor&&std::abs(*turn-*floor)>.85))continue;
             auto x=turn?turn:floor?floor:side;
-            if(x&&*x>=back-.55&&*x<=back+std::clamp(step*1.6,.85,2.2)&&finish(*x,false))return r;
+            // Past the last supported joint allow one more sampling interval
+            // for a short arm that could not be reconstructed.
+            double ahead=std::clamp(step*(best?1.6:2.5),.85,2.2);
+            if(x&&*x>=back-.55&&*x<=back+ahead&&finish(*x,false))return r;
+            if(!best&&i-last>=2){
+                auto t=trace.crossing(b,true);
+                if(t&&*t>=back-.55&&*t<=back+ahead&&finish(*t,false)){
+                    r.message="B 点候选 · 端板光条横向轨迹与焊缝求交";
+                    return r;
+                }
+            }
         }
     }
     if(!r.rim.empty())return pending("疑似孔边 · 等待连续抬升和底板支持");
     if(scan.target&&r.last&&cv::norm(*r.last-*scan.target)>50)return pending("尚未进入粗终点 50 mm 范围");
     return pending(QString("直线筛选 %1 点 · 横向转折或孔边证据不足").arg(r.accepted));
+}
+
+Result analyzeSeamLine(const Scan &scan,int begin,int end){
+    // Process in acquisition order, just like Monitor. Never bridge a
+    // missing pose or let empty frames after hand-stop erase a decision.
+    for(int i=begin;i<end;++i){
+        const auto &f=scan.frames[i];
+        bool missing=!f.issue.isEmpty()||f.points.empty();
+        if(!missing&&(i==begin||adjacent(scan.frames[i-1],f)))continue;
+        if(i-begin>=6){
+            auto r=analyzeSegment(scan,begin,i);
+            if(r.end)return r;
+        }
+        begin=i+int(missing);
+    }
+    return analyzeSegment(scan,begin,end);
 }
 }

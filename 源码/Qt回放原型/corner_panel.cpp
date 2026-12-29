@@ -94,7 +94,8 @@ public:
             if(!p)return;
             auto pos=screen(*p);g.setPen(QPen(c,2.5));g.drawEllipse(pos,radius,radius);
         };
-        marker(r.last,Qt::white,5);marker(r.wall,QColor("#54d9c1"),8);marker(r.end,QColor("#ff8967"),12);
+        marker(r.last,!r.selected.empty()&&r.selected.back().recovered?QColor("#78f2b3"):Qt::white,5);
+        marker(r.wall,QColor("#54d9c1"),8);marker(r.end,QColor("#ff8967"),12);
         g.setPen(QColor("#c6dce5"));
         g.drawText(16,26,points?QString("近端 %1 帧   /   %2 点   ·   拖动旋转，滚轮缩放").arg(count-begin).arg(points):"无有效三维轮廓");
         g.drawText(16,height()-16,scan->mode==SeamLine?"灰 原折点   白 选中   绿 轮廓补选   橙 孔边   红 候选":
@@ -170,7 +171,10 @@ void review(QWidget *parent,const QString &folder){
         pos.setText(n?QString("第 %1 / %2 帧").arg(scan.frames[n-1].index).arg(scan.frames.back().index):"无数据");
         frameName.setText(scan.frame+"  ·  X    Y    Z  (mm)");
         auto row=[](QString label,QString s){return "<span style='color:#637987'>"+label+"</span><br><b>"+s.toHtmlEscaped().replace(" ","&nbsp;")+"</b><br>";};
-        QString text=row(QString("末个稳定点%1").arg(r.last?QString(" · 第 %1 帧").arg(r.lastIndex):QString()),xyz(r.last));
+        const bool recovered=!r.selected.empty()&&r.selected.back().recovered;
+        QString label=recovered?"末个选点（轮廓补选）":"末个稳定点";
+        if(r.last)label+=QString(" · 第 %1 帧").arg(r.lastIndex);
+        QString text=row(label,xyz(r.last));
         if(scan.mode==SeamLine){
             text+=row("候选判定帧",r.confirmationIndex?QString::number(r.confirmationIndex):"—");
         }else text+=row("端板与焊缝延长线交点",xyz(r.wall));

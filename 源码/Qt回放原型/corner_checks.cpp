@@ -49,6 +49,50 @@ Scan imageScan(Shape shape){
 void checkCorners(){
     using namespace corner;
     QTextStream out(stdout);
+    for(double step:{.25,.5,1.,1.5,2.})for(auto shape:{Plain,SideHole,EndHole,Open,Blind,Incomplete}){
+        auto line=simulate(shape,10,5,step);
+        line.mode=SeamLine;
+        auto result=analyze(line);
+        if(shape==Open||shape==Blind||shape==Incomplete){
+            check(!result.end,"no T endpoint on free, occluded or incomplete run");
+            continue;
+        }
+        check(result.kind==(shape==SideHole?"side_hole":"line_corner")&&result.end&&
+              cv::norm(*result.end-*line.truth)<.1+step*.6,"T endpoint kind and position");
+        int at=result.confirmationIndex;
+        check(at>=result.lastIndex&&!analyze(line,at-1).end,"T endpoint must not use future frames");
+        line.frames.push_back({});
+        auto stopped=analyze(line);
+        check(stopped.end&&stopped.confirmationIndex==at&&cv::norm(*stopped.end-*result.end)<1e-5,
+              "T endpoint lost on hand stop");
+    }
+    // A short last arm, followed by transverse strips. The apparent
+    // direction of the first six observations is biased by startup jitter.
+    Scan grazing;grazing.mode=SeamLine;
+    P origin(800,-3400,-2000),axis(0,1,0),side(-1,0,0),up(0,0,1);
+    for(int n=0;n<=36;++n){
+        Slice f;f.id=f.index=n+1;
+        P p=origin+axis*(1.25*n);
+        if(n<33)f.joint=p+side*std::max(0.,.24-.04*n);
+        if(n<=33){
+            for(int j=0;j<=40;++j){
+                f.points.push_back(p+side*(.1*j));
+                if(n<33||j<21)f.points.push_back(p+up*(.1*j));
+            }
+        }else for(int j=0;j<=30;++j)
+            f.points.push_back(origin+axis*(42.-.04*(4+7*(n-34)))+side*(4+.1*j)+up*(4+7*(n-34)));
+        grazing.frames.push_back(std::move(f));
+    }
+    auto end=analyze(grazing);
+    check(end.end&&end.lastIndex==34&&end.selected.back().recovered&&end.confirmationIndex==37&&
+          cv::norm(*end.end-origin-42*axis)<.2,"grazing sweep and last short joint");
+    const auto summary=report(grazing,end,37);
+    check(summary["last_stable_index"].toInt()==33&&summary["last_selected_index"].toInt()==34&&
+          summary["confirmation_index"].toInt()==37,"separate original, recovered and confirmation frames");
+    check(!analyze(grazing,36).end,"two transverse slices insufficient");
+    grazing.frames[35].issue="missing pose";
+    check(!analyze(grazing).end,"do not bridge lost pose at T endpoint");
+    out<<"T seam: 30 shape/step cases, short arm, transverse sweep and interruption passed"<<Qt::endl;
     for(auto shape:{Plain,SideHole,EndHole,Open,Blind,Incomplete}){
         Scan s=simulate(shape);Result r=analyze(s);
         QString want=QStringList{"solid","side_hole","end_hole","free","unknown","unknown"}[int(shape)];

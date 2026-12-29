@@ -459,6 +459,8 @@ void ReplayCoordinates::load(const QString &folder,const QJsonObject &details,co
                     if(x&&y&&z&&std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z))point=p;
                 };
                 if(name=="frames.csv"){
+                    f.tick=field("camera_ticks").toULongLong();
+                    f.hz=field("camera_tick_hz").toULongLong();
                     if(field("host_tick_hz").toLongLong()==1000000000)
                         f.arrival=field("host_receive_ticks").toLongLong();
                     continue;
@@ -467,6 +469,9 @@ void ReplayCoordinates::load(const QString &folder,const QJsonObject &details,co
                 if(!field("user_index").isEmpty())f.userIndex=field("user_index").toInt();
                 const auto target=field("target_ns").toLongLong();
                 if(target>0)f.target=target;
+                if(target>0&&field("status")=="ok"&&field("anchor_tick").toULongLong())
+                    f.anchor={field("anchor_tick").toULongLong(),field("anchor_begin_ns").toLongLong(),
+                              field("anchor_end_ns").toLongLong()};
             }
         }catch(const std::exception &){continue;} // A damaged optional log must not block image playback.
     }
@@ -609,12 +614,36 @@ corner::Scan corner::loadAnalysis(const QString &folder){
         const auto box=recordedAnalysisRegion(folder);
         if(box.isEmpty())return fail("原跟踪选区无效。");
         const auto frames=loadRecordedFrames(folder);
-        int matched=0;
+        int matched=0,reconstructed=0;
+        auto clockConfig=cfg[user<0?"base_output":"user_output"].toObject();
+        const auto advance=clockConfig["advance_ns"].toInteger();
+        alignment::Clock clock;
+        quint64 hz=0;
+        int previous=0;
         for(auto &raw:frames){
             auto it=reader.frames.constFind(raw.number);
             if(it==reader.frames.cend()||it->original["device_id"].toInteger()!=raw.deviceId)continue;
             Slice slice;slice.index=raw.number;slice.id=raw.deviceId;
-            auto pose=reader.poseFor(*it,user,*cam.eye);
+            auto timing=*it;
+            // Reuse only an earlier, verified latch from this uninterrupted sequence.
+            // Missing joints have no time_match row. Arrival can lag by a full exposure
+            // and transfer interval, which shifts the apparent end along the seam.
+            if(previous+1!=raw.number||hz!=timing.hz)hz=0;
+            previous=raw.number;
+            if(timing.target){
+                hz=0;
+                clock={};
+                if(clockConfig["frame_clock"]=="timestamp_latch"&&timing.arrival>0&&
+                   clock.sample(timing.anchor,timing.hz)){
+                    auto stamp=clock.frame(timing.tick,timing.hz,timing.arrival,alignment::Source::CameraClock,advance);
+                    if(stamp.error.isEmpty()&&std::abs(stamp.target-timing.target)<=1)hz=timing.hz;
+                }
+            }else if(hz){
+                auto stamp=clock.frame(timing.tick,hz,timing.arrival,alignment::Source::CameraClock,advance);
+                if(stamp.error.isEmpty()){timing.target=stamp.target;++reconstructed;}
+                else hz=0;
+            }
+            auto pose=reader.poseFor(timing,user,*cam.eye);
             if(!pose)slice.issue="无匹配位姿";
             else{
                 const auto row=it->original;
@@ -626,7 +655,7 @@ corner::Scan corner::loadAnalysis(const QString &folder){
                     roi.firstRow=box.top();roi.endRow=box.bottom()+1;
                 }
                 slice.points=vertical::project(ridges(image,roi),cam,*pose);
-                slice.arrival=!it->target;
+                slice.arrival=!timing.target;
                 if(row["track_stable"].toBool()&&it->camera){
                     const auto p=*it->camera;
                     slice.joint=eye::toReference(*cam.eye,*pose,cam.eye->tool,cam.eye->controller,{p.x,p.y,p.z});
@@ -635,6 +664,7 @@ corner::Scan corner::loadAnalysis(const QString &folder){
             }
             scan.frames.push_back(std::move(slice));
         }
+        if(reconstructed)scan.source+=QString(" · 相机时钟补算 %1 帧").arg(reconstructed);
         if(!matched)return fail("没有可配对的原图和位姿。");
     }catch(const std::exception &e){return fail(QString::fromUtf8(e.what()));}
     return scan;
