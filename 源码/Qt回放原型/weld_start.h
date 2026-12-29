@@ -44,7 +44,9 @@ struct JointFit
     std::vector<PixelPoint> samples;
 };
 
-JointFit detectJoint(const cv::Mat &gray, const FitOptions &options = {});
+JointFit detectJoint(const cv::Mat &gray, const FitOptions &options = {},bool startScan=false);
+// Start scan only. Read extra rows for fitting, but seed only inside the box.
+JointFit crossAxisStart(const cv::Mat &gray,const FitOptions &box);
 
 struct Observation
 {
@@ -85,7 +87,7 @@ struct TrackingSample {
 class AdaptiveTracker {
 public:
     TrackingSample push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds,
-                        bool allowLocal = true);
+                        bool allowLocal = true, std::optional<PixelPoint> startHint = {});
     TrackingSample missing(const FitOptions &box, bool adjacent, double seconds);
 private:
     int lockedDirection = 0, previousDirection = 0, lockedUpper = 0;
@@ -148,6 +150,7 @@ private:
 class AutoEntryDetector
 {
 public:
+    static constexpr int confirmationFrames=4;
     bool push(const Observation &frame, bool backgroundStripe);
     EntryResult result() const { return outcome; }
 private:
@@ -157,6 +160,8 @@ private:
     double lastTime = 0, ready = 0;
     bool ended = false, sawPoint = false;
     std::deque<Observation> points;
+    std::deque<Observation> shiftHistory;
+    bool smallShift(const Observation &frame);
 };
 
 }  // namespace weld

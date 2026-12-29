@@ -521,35 +521,56 @@ ReplayMeasurement ReplayCoordinates::at(const QJsonObject &row,int choice) const
         }
         const qint64 target=f.target?f.target:f.arrival;
         bool computed=false;
+        QStringList missing;
         for(int i=0;i<2;++i){
             auto &point=i?result.user:result.base;
             if(point||!cal||!cal->eye||target<=0||(i&&result.userIndex<0))continue;
-            const auto pose=poseFor(f,i?result.userIndex:-1,*cal->eye);
-            if(!pose)continue;
+            QString reason;
+            const auto pose=poseFor(f,i?result.userIndex:-1,*cal->eye,&reason);
+            if(!pose){
+                missing<<(i?QString("用户系 %1 ").arg(result.userIndex):QString("基座系 "))+reason;
+                continue;
+            }
             const auto &v=*result.camera;
             const auto p=eye::toReference(*cal->eye,*pose,cal->eye->tool,cal->eye->controller,{v.x,v.y,v.z});
             point=ScanPosition{p[0],p[1],p[2]};computed=true;
         }
         if(computed)notes<<(f.target?"位姿补算":"收帧估算");
-        if(!result.base&&!result.user)notes<<"无匹配位姿";
+        if(!missing.isEmpty()){
+            if(!computed)notes<<(f.target?"按记录时刻":"按收帧时刻估算");
+            notes<<missing;
+        }else if(!result.base&&!result.user){
+            notes<<(!cal||!cal->eye?"缺少匹配的手眼标定":"缺少图像时刻");
+        }
     }catch(const std::exception &){notes<<"换算失败";}
     result.info=notes.join(" · ");
     return result;
 }
 
-std::optional<eye::Pose> ReplayCoordinates::poseFor(const Frame &f,int index,const HandEye &hand) const
+std::optional<eye::Pose> ReplayCoordinates::poseFor(const Frame &f,int index,const HandEye &hand,QString *reason) const
 {
+    auto fail=[&](const QString &why)->std::optional<eye::Pose>{
+        if(reason)*reason=why;
+        return {};
+    };
     const qint64 target=f.target?f.target:f.arrival;
-    if(target<=0)return {};
+    if(target<=0)return fail("缺少图像时刻");
     const auto &history=poses[index>=0];
+    if(history.isEmpty())return fail("无位姿记录");
     auto right=history.lowerBound(target);
-    if(right==history.end()||(right==history.begin()&&right.key()!=target))return {};
+    if(right==history.end())
+        return fail(QString("缺后一条位姿（比末条晚 %1 ms）").arg((target-history.lastKey())/1e6,0,'f',2));
+    if(right==history.begin()&&right.key()!=target)
+        return fail(QString("缺前一条位姿（比首条早 %1 ms）").arg((right.key()-target)/1e6,0,'f',2));
     auto left=right.key()==target?right:std::prev(right);
     // Reuse the live transform and bounds. Never extrapolate across missing samples.
     alignment::Session sync(hand,index);
     auto feed=[&](const QJsonObject &raw){
         const auto status=raw["match_status"].toString();
-        if(status!="ok"&&status!="state")return false;
+        if(status!="ok"&&status!="state"){
+            if(reason)*reason=status.isEmpty()?"缺少位姿状态":alignment::explanation(status);
+            return false;
+        }
         sync.ingest(raw,raw["matrix_end_ns"].toInteger());return true;
     };
     if(!feed(*left)||(left!=right&&!feed(*right)))return {};
@@ -558,7 +579,11 @@ std::optional<eye::Pose> ReplayCoordinates::poseFor(const Frame &f,int index,con
     obs.probe=true;
     sync.submit(obs);
     std::optional<eye::Pose> result;
-    sync.poll(right->value("matrix_end_ns").toInteger(),[&](const alignment::Output &out){result=out.pose;});
+    QString status;
+    sync.poll(right->value("matrix_end_ns").toInteger(),[&](const alignment::Output &out){
+        result=out.pose;status=out.status;
+    });
+    if(!result)return fail(status.isEmpty()?"无匹配位姿":alignment::explanation(status));
     return result;
 }
 

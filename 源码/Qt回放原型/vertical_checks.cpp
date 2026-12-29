@@ -67,6 +67,16 @@ void testVertical(){
     check(stripe(test.t(),80,0).size()==pts.size(),"horizontal stripe");
     cv::line(test,{50,5},{50,210},cv::Scalar(240),3);
     check(stripe(test,80,1).empty(),"ambiguous stripe");
+    const QRect box(125,20,60,160);
+    for(int direction:{0,1}){
+        const auto only=stripe(test,80,direction,box);
+        check(only.size()==158&&only.front()==cv::Point2d(150,21)&&only.back()==cv::Point2d(150,178),
+              "tracking ROI in original sensor coordinates");
+    }
+    auto transposed=stripe(test.t(),80,2,QRect(20,125,160,60));
+    check(transposed.size()==158&&transposed.front()==cv::Point2d(21,150),"horizontal ROI offsets");
+    check(stripe(test,80,1,QRect(150,20,60,160)).empty(),"clipped stripe rejected");
+    check(stripe(test,80,1,QRect(70,20,60,160)).empty(),"never search outside ROI");
     CameraCalibration c{"mock",300,220,cv::Matx33d(700,0,150,0,700,100,0,0,1),{},cv::Vec4d(0,0,1,-400),HandEye{}};
     c.eye->toolFromCamera(0,3)=9;
     auto pose=eye::Pose::eye();pose(2,3)=20;
@@ -118,7 +128,7 @@ void testVertical(){
         check(std::hypot(s.point[0],s.point[1])<.25&&(s.point[2]<36||s.point[2]>45),"simulated known V");
     // Rebuild two overlapping user-frame scans from vertical stripes and
     // per-exposure poses. No coordinates from the expected output are imported.
-    auto layerImages=[&](QString prefix,int user,int low){
+    auto layerImages=[&](QString prefix,int user,int low,bool dual=false){
         QString path=dir.filePath(prefix);
         check(QDir().mkpath(path),"test folder");
         auto config=setup;config["user_index"]=user;
@@ -127,6 +137,7 @@ void testVertical(){
         QByteArray rows="index,file,frame_id,camera_ticks,camera_tick_hz\n",poses;
         cv::Mat stripeImage(220,300,CV_8UC1,cv::Scalar(8));
         cv::line(stripeImage,{150,10},{150,190},cv::Scalar(225),3);
+        if(dual)cv::line(stripeImage,{45,10},{45,190},cv::Scalar(255),3);
         cv::imencode(".bmp",stripeImage,bmp);
         for(int i=1;i<=96;++i){
             const QString name=QString("frame_%1.bmp").arg(i,6,10,QChar('0'));
@@ -146,6 +157,28 @@ void testVertical(){
     auto joined=combine({second,first},80,1);
     check(joined.frame=="user_1"&&joined.used==192&&joined.segments==1&&joined.count>=24&&!joined.notch,
           "vertical BMPs to overlapped user cloud");
+    auto dual=layerImages("dual",1,0,true);
+    const TrackingRegion manual{{300,220},{105,5,95,200},"mock"};
+    auto cropped=combine({second,dual},80,1,manual);
+    check(cropped.points==joined.points && cropped.count==joined.count,"dual laser manual ROI matches single laser XYZ");
+    auto wrong=manual;wrong.image.setWidth(301);
+    check(combine({dual},80,1,wrong).points.empty(),"reject ROI from resized image");
+    wrong=manual;wrong.camera="other";
+    check(combine({dual},80,1,wrong).points.empty(),"reject mismatched ROI camera");
+    auto metadata=readCameraCalibrationFile(dual+"/experiment.json");
+    metadata["mode"]="vertical_tracking_roi";
+    put("dual/experiment.json",QJsonDocument(metadata).toJson());
+    check(process(dual,80,1).points.empty(),"missing saved ROI cannot default to full frame");
+    metadata["roi_image_width"]=300;metadata["roi_image_height"]=220;
+    metadata["roi_first_column"]=105;metadata["roi_end_column"]=200;
+    metadata["roi_first_row"]=5;metadata["roi_end_row"]=205;
+    put("dual/experiment.json",QJsonDocument(metadata).toJson());
+    auto replayed=combine({second,dual},80,1);
+    check(replayed.points==joined.points&&replayed.used==192&&replayed.regionNotes.size()==2,
+          "per-layer saved ROI preserves XYZ and single-laser compatibility");
+    metadata["roi_end_column"]=305;
+    put("dual/experiment.json",QJsonDocument(metadata).toJson());
+    check(process(dual,80,1).points.empty(),"reject saved ROI outside calibrated image");
     check(combine({first,dir.path()},80,1).points.empty(),"base vs user");
     setup["user_index"]=2;
     put("high/experiment.json",QJsonDocument(QJsonObject{{"camera_serial","mock"},

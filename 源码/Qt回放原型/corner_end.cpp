@@ -11,8 +11,8 @@
 
 namespace corner {
 Mode selectMode(int choice,const QJsonObject &seam){
-    if(choice>=Free&&choice<=Auto)return Mode(choice);
-    if(seam["weld_position"].toArray().first().toInt(-1)==0&&seam["end_angle"].toArray().first().toInt()==1)return Inspect;
+    if(choice>=Free&&choice<=SeamLine)return Mode(choice);
+    if(seam["weld_position"].toArray().first().toInt(-1)==0&&seam["end_angle"].toArray().first().toInt()==1)return SeamLine;
     return Free;
 }
 
@@ -210,6 +210,7 @@ Result analyze(const Scan &scan,int through){
     int end=through<0?int(scan.frames.size()):std::min(through,int(scan.frames.size()));
     int begin=std::max(0,end-160);
     if(end<=begin)return finish("等待扫描轮廓");
+    if(scan.mode==SeamLine)return analyzeSeamLine(scan,begin,end);
     Points anchors;
     int last=-1;
     for(int i=begin;i<end;i++){
@@ -326,7 +327,11 @@ static QJsonArray asJson(const std::optional<P> &p){
 QJsonObject report(const Scan &s,const Result &r,int through){
     QJsonArray rim;
     for(auto p:r.rim)rim.append(asJson(p));
+    QJsonArray selected;
+    for(const auto &p:r.selected)selected.append(QJsonObject{{"index",p.index},{"xyz_mm",asJson(p.point)},
+        {"source",p.recovered?"profile_bend":"stable_joint"}});
     return {{"source",s.source},{"simulated",s.demo},{"frame",s.frame},{"mode",int(s.mode)},
+        {"line_picks",selected},{"confirmation_index",r.confirmationIndex?QJsonValue(r.confirmationIndex):QJsonValue()},
         {"status",r.kind},{"summary",r.message},{"analysis_only",true},{"motion_control",false},
         {"through_index",through},{"last_stable_index",r.lastIndex},{"last_stable_mm",asJson(r.last)},
         {"wall_intersection_mm",asJson(r.wall)},{"candidate_mm",asJson(r.end)},
@@ -371,14 +376,24 @@ void Monitor::matched(const alignment::Output &o){
         if(s.points.empty()&&s.issue.isEmpty())s.issue="未提取到光条";
     }else s.issue=alignment::explanation(o.status);
     pending.erase(i);store(s);++total;
+    // Keep recording raw profiles after a decision; later hand-stop frames
+    // (including a missing final pose) must not erase its evidence window.
+    if(scan.mode==SeamLine&&result.end)return;
     if(scan.frames.size()>=160)scan.frames.erase(scan.frames.begin());
     scan.frames.push_back(std::move(s));
-    if(total%3==0||result.end||!scan.frames.back().issue.isEmpty())result=analyze(scan);
+    if(scan.mode==SeamLine||total%3==0||result.end||!scan.frames.back().issue.isEmpty())result=analyze(scan);
 }
 QString Monitor::summary()const{
     QString title=QString("轮廓 %1 / %2 · ").arg(result.matched).arg(scan.frames.size());
     if(failed)title="记录失败 · "+title;
     if(!scan.frames.empty()&&!scan.frames.back().issue.isEmpty())return title+scan.frames.back().issue;
+    if(scan.mode==SeamLine&&result.end)
+        return result.message+QString(" · 第 %1 帧判定 · XYZ ").arg(result.confirmationIndex)+xyz(result.end)+
+            (failed?" · 记录失败":"");
+    if(scan.mode==SeamLine&&!result.selected.empty()&&result.selected.back().index==scan.frames.back().index){
+        const auto &pick=result.selected.back();
+        return title+(pick.recovered?"轮廓补选":"直线筛选")+QString(" · XYZ ")+xyz(pick.point);
+    }
     return title+(result.message.isEmpty()?QString("等待稳定点"):result.message)+
         (result.end?" · XYZ "+xyz(result.end):QString());
 }
@@ -401,7 +416,7 @@ Scan recorded(const QString &folder){
     if(!in.open(QIODevice::ReadOnly)){scan.error="未找到墙角轮廓记录";return scan;}
     const auto header=QJsonDocument::fromJson(in.readLine()).object();
     int mode=header["mode"].toInt();
-    if(header["schema"]!="corner_1"||mode<Wall||mode>Auto){scan.error="轮廓格式无效";return scan;}
+    if(header["schema"]!="corner_1"||mode<Wall||mode>SeamLine){scan.error="轮廓格式无效";return scan;}
     scan.frame=header["frame"].toString();scan.source="实拍轮廓回放";scan.mode=Mode(mode);
     scan.target=parse(header["target"]);
     while(!in.atEnd()){
@@ -415,6 +430,14 @@ Scan recorded(const QString &folder){
         scan.frames.push_back(std::move(s));
     }
     if(scan.frames.empty())scan.error="无轮廓记录";
+    if(scan.mode==SeamLine){
+        QFile summary(QDir(folder).filePath("corner_result.json"));
+        if(summary.open(QIODevice::ReadOnly)){
+            const auto o=QJsonDocument::fromJson(summary.readAll()).object();
+            if(o["mode"].toInt()==SeamLine&&o["frame"].toString()==scan.frame)
+                scan.reviewIndex=o["confirmation_index"].toInt();
+        }
+    }
     return scan;
 }
 }

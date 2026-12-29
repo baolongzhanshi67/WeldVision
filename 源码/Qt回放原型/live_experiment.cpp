@@ -149,7 +149,15 @@ public:
             details["seam_id"]=settings.importedSeam["seam_id"];
             details["rough_seam"]=settings.importedSeam;
         }else if(tracking||settings.mode==ExperimentMode::FindStart)details["rough_coordinate_frame"]="base";
-        if(settings.mode==ExperimentMode::Cloud)details["mode"]="vertical_tracking_laser";
+        if(settings.mode==ExperimentMode::Cloud){
+            // Old readers must not silently project both lasers using one plane.
+            const bool boxed=settings.fitImageSize.isValid();
+            details["mode"]=boxed?"vertical_tracking_roi":"vertical_tracking_laser";
+            if(boxed){
+                details["roi_image_width"]=settings.fitImageSize.width();
+                details["roi_image_height"]=settings.fitImageSize.height();
+            }
+        }
         if(settings.endMode>=corner::Wall)details["corner_mode"]=int(settings.endMode);
         if(settings.automaticEnd)details["automatic_end"]=settings.automaticEnd->json();
         if (settings.mode == ExperimentMode::FindStart) details["entry_selection"] = "auto";
@@ -449,7 +457,7 @@ ExperimentSummary runLiveExperiment(const ExperimentSettings &settings, const st
                 auto candidateFrame = record;
                 candidateFrame.image = raw.copy();
                 recent.emplace_back(sequence, std::move(candidateFrame));
-                if (recent.size() > 3)
+                if (recent.size() > weld::AutoEntryDetector::confirmationFrames)
                     recent.pop_front();
             }
             const bool manualEnd = settings.mode == ExperimentMode::Track && markEnd && record.stable;

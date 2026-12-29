@@ -132,6 +132,7 @@ public:
         coordChoice.setToolTip("默认显示原采集结果并补算缺项。选择光面后按当前图像上的折点试算，不写回实验。");
         sourceBar->addWidget(&coordChoice);
         coordInfo.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        coordInfo.setWordWrap(true);
         sourceBar->addWidget(&coordInfo,1);
         imageArea->addLayout(sourceBar);
         auto *numbers=new QGridLayout;

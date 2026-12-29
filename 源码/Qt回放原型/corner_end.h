@@ -6,7 +6,8 @@
 namespace corner {
 using P=cv::Vec3d;
 using Points=std::vector<P>;
-enum Mode { Default, Free, Wall, Inspect, Auto };
+// Values are persisted in corner_profiles.jsonl. Keep the older modes readable.
+enum Mode { Default, Free, Wall, Inspect, Auto, SeamLine };
 enum Shape { Plain, SideHole, EndHole, Open, Blind, Incomplete };
 struct Slice {
     int index=0;
@@ -23,6 +24,7 @@ struct Scan {
     Mode mode=Inspect;
     std::optional<P> truth;
     bool demo=false;
+    int reviewIndex=0; // saved decision frame for the initial replay view only
 };
 struct Result {
     QString kind="unknown",message;
@@ -31,11 +33,15 @@ struct Result {
     double height=0,width=0,rms=0;
     int accepted=0,wallFrames=0,matched=0,estimated=0,lastIndex=0;
     Points rim;
+    struct Pick { int index; P point; bool recovered; };
+    std::vector<Pick> selected;
+    int confirmationIndex=0;
 };
 Mode selectMode(int selection,const QJsonObject &seam);
 std::vector<cv::Point2d> ridges(const cv::Mat &gray,const weld::FitOptions &roi);
 Scan simulate(Shape shape,double width=10,double height=5,double step=.5,bool disturbed=true);
 Result analyze(const Scan &scan,int through=-1);
+Result analyzeSeamLine(const Scan &scan,int begin,int end);
 QString xyz(const std::optional<P> &p);
 QJsonObject report(const Scan &scan,const Result &r,int through);
 Scan recorded(const QString &folder);

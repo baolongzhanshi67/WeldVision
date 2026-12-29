@@ -374,12 +374,18 @@ Points sweep(double low,double high,bool hole){
     return p;
 }
 // One independently calibrated laser only. Reject competing bright peaks per scan line.
-std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction){
+std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction,QRect box){
     require(gray.type()==CV_8UC1&&!gray.empty(),"需要灰度图像。");
+    const QRect full(0,0,gray.cols,gray.rows);
+    if(box==QRect())box=full;
+    require(box.isValid()&&full.contains(box),"跟踪激光选区超出原图，请重新框选。");
+    const auto crop=gray(cv::Rect(box.x(),box.y(),box.width(),box.height()));
     auto scan=[&](bool transpose){
         cv::Mat image;
-        if(transpose)cv::transpose(gray,image);
-        else image=gray;
+        if(transpose)cv::transpose(crop,image);
+        else image=crop;
+        // Changing the box must not change the allowed physical stripe width.
+        const int maxWidth=std::clamp((transpose?gray.rows:gray.cols)/20,12,112);
         std::vector<cv::Point2d> pixels;
         for(int y=0;y<image.rows;++y){
             auto *p=image.ptr<uchar>(y);
@@ -388,7 +394,6 @@ std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction)
             int peak=*std::max_element(p,p+image.cols);
             if(peak<threshold)continue;
             int cut=std::max(threshold,peak*3/5);
-            int maxWidth=std::clamp(image.cols/20,12,112);
             double first=0,second=0,center=0;
             for(int x=0;x<image.cols;){
                 if(p[x]<cut){++x;continue;}
@@ -398,7 +403,9 @@ std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction)
                 if(sum>first){second=first;first=sum;center=sx/sum;}
                 else second=std::max(second,sum);
             }
-            if(first>0&&second<first*.48)pixels.emplace_back(center,y);
+            // Return sensor coordinates before undistortion and triangulation.
+            if(first>0&&second<first*.48)
+                pixels.emplace_back(center+(transpose?box.y():box.x()),y+(transpose?box.x():box.y()));
         }
         std::vector<cv::Point2d> valid;
         for(size_t i=1;i+1<pixels.size();++i){
@@ -435,7 +442,8 @@ Points project(const std::vector<cv::Point2d> &pixels,const CameraCalibration &c
 
 
 namespace {
-void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &identity){
+void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &identity,
+                 const std::optional<TrackingRegion> &manual){
     QDir d(dir);
     auto obj=readCameraCalibrationFile(d.filePath("experiment.json"));
     const bool user=obj.contains("user_output");
@@ -447,10 +455,32 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
     QJsonObject key{{"frame",frame},{"calibration",setup["calibration"]}};
     require(identity.isEmpty()||identity==key,"各层的坐标系、工具或标定不一致，请分开分析。");
     identity=key;r.frame=frame;
-    require(obj["mode"]=="vertical_tracking_laser"&&setup["frame_clock"]=="timestamp_latch",
+    const bool boxed=obj["mode"]=="vertical_tracking_roi";
+    require((boxed||obj["mode"]=="vertical_tracking_laser")&&setup["frame_clock"]=="timestamp_latch",
             "请选择新版「立焊点云」采集目录。普通原图缺少逐帧同步位姿。");
     auto cal=parseCameraCalibration(setup["calibration"].toObject());
     require(cal.eye&&cal.plane&&cal.serial==obj["camera_serial"].toString(),"采集标定信息不完整或相机不符。");
+    QRect box;
+    if(manual||boxed){
+        const QSize size(cal.width,cal.height);
+        if(manual){
+            require(manual->image==size && (manual->camera.isEmpty()||manual->camera==cal.serial),
+                    "选区来源相机或分辨率与采集目录不一致。");
+            box=manual->box;
+        }else{
+            require(obj["roi_image_width"].toInt()==size.width()&&obj["roi_image_height"].toInt()==size.height(),
+                    "采集选区与标定分辨率不一致，请核对原图。");
+            const int x=obj["roi_first_column"].toInt(-1),y=obj["roi_first_row"].toInt(-1);
+            const int endX=obj["roi_end_column"].toInt(-1),endY=obj["roi_end_row"].toInt(-1);
+            require(x>=0&&y>=0&&endX>x&&endY>y&&endX<=cal.width&&endY<=cal.height,
+                    "跟踪激光选区记录无效，已停止分析。");
+            box=QRect(x,y,endX-x,endY-y);
+        }
+        require(box.isValid() && QRect(QPoint(),size).contains(box),"跟踪激光选区无效，请重新框选。");
+    }
+    r.regionNotes<<QString("第 %1 层 · ").arg(r.passes+1)+(box.isEmpty()?QString("全图单线"):
+        QString("%1跟踪选区 (%2, %3)  %4 × %5 px").arg(manual?"手动":"采集时").arg(box.x()).arg(box.y())
+            .arg(box.width()).arg(box.height()));
     r.tool=cal.eye->tool;
     int before=r.used;
     PoseStats layer;
@@ -476,7 +506,7 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
         auto bytes=bmp.readAll();
         cv::Mat gray=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8U,bytes.data()),cv::IMREAD_GRAYSCALE);
         require(gray.cols==cal.width&&gray.rows==cal.height,"原图与标定分辨率不一致。");
-        auto xyz=project(stripe(gray,threshold,direction),cal,m);
+        auto xyz=project(stripe(gray,threshold,direction,box),cal,m);
         if(xyz.size()<30){++r.skipped;++r.shortProfiles;continue;}
         require(r.points.size()+xyz.size()<=maxPoints,"点数超出 300 万，请缩短采集。");
         r.points.insert(r.points.end(),xyz.begin(),xyz.end());++r.used;
@@ -507,7 +537,7 @@ void readText(Result &r,QString path){
 Result process(QString file,int threshold,int direction){
     return combine(file.isEmpty()?QStringList{}:QStringList{file},threshold,direction);
 }
-Result combine(QStringList paths,int threshold,int direction){
+Result combine(QStringList paths,int threshold,int direction,std::optional<TrackingRegion> manual){
     Result r;
     try{
         if(paths.isEmpty()){
@@ -526,7 +556,7 @@ Result combine(QStringList paths,int threshold,int direction){
                 require(!key.isEmpty()&&!seen.contains(key),"文件或目录不存在，或已追加过该层。");
                 seen.insert(key);
                 require(sessions==f.isDir(),"请分别处理采集目录和外部 XYZ 文件。");
-                if(sessions)readSession(r,path,threshold,direction,identity);
+                if(sessions)readSession(r,path,threshold,direction,identity,manual);
                 else{
                     auto n=r.points.size();readText(r,path);
                     require(r.points.size()>n,"有一层为空，请检查输入文件。");r.frame="file";
@@ -575,6 +605,7 @@ void save(const Result &r,const QString &root,int threshold,int direction,QStrin
         for(auto v:r.edge)s<<"edge,"<<v[0]<<','<<v[1]<<','<<v[2]<<'\n';
     });
     write("复核说明.txt",[&](QTextStream &s){
+        for(const auto &note:r.regionNotes)s<<note<<'\n';
         if(r.poses.total)s<<r.poses.summary()<<"  "<<r.poses.advice()<<'\n';
         s<<r.source<<"\n毫米，假定 Z 轴竖直。截面间隔 3 mm。segment=0 表示无有效交点，禁止跨段连接。\n"
          <<"点数 "<<r.points.size()<<"，有效截面 "<<r.count<<"，分段 "<<r.segments

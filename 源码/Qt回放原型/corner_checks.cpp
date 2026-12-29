@@ -85,7 +85,8 @@ void checkCorners(){
     broken.frames.back().id+=2;
     check(!analyze(broken).end,"free end after frame gap");
     QJsonObject path{{"weld_position",QJsonArray{0}},{"end_angle",QJsonArray{1}}};
-    check(selectMode(0,path)==Inspect&&selectMode(1,path)==Free&&selectMode(0,{})==Free,"endpoint selection");
+    check(selectMode(0,path)==SeamLine&&selectMode(1,path)==Free&&selectMode(0,{})==Free&&
+        selectMode(3,path)==Inspect&&selectMode(5,{})==SeamLine,"endpoint selection");
     auto s=simulate(SideHole);
     s.mode=Wall;
     auto result=analyze(s);

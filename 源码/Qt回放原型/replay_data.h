@@ -72,7 +72,7 @@ class ReplayCoordinates {
     CalibrationParts recorded,local;
     std::optional<CameraCalibration> camera;
     int user=-1,plane=-1;
-    std::optional<eye::Pose> poseFor(const Frame &f,int index,const HandEye &hand) const;
+    std::optional<eye::Pose> poseFor(const Frame &f,int index,const HandEye &hand,QString *reason=nullptr) const;
     friend corner::Scan corner::loadAnalysis(const QString &folder);
 public:
     void load(const QString &folder,const QJsonObject &details,const QJsonArray &rows,CalibrationParts current);

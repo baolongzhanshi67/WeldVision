@@ -9,7 +9,7 @@ struct LaserCandidate {
 };
 
 // Setup only. Each candidate stands on its own, with no required count or order.
-std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPeak=24);
+std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPeak=24,bool findStart=false);
 
 struct FrameSearch {
     TrackingSample primary;
@@ -28,6 +28,7 @@ private:
     std::optional<double> stripeX;
     int direction=0;
     double lastSlope=0;
+    double lastJointTime=0;
 };
 
 } // namespace weld

@@ -309,6 +309,39 @@ static void testBaseSync()
     std::vector<Output> events;
     auto receiver=[&](const Output &r){events.push_back(r);};
     auto first=sample(1,0,179),second=sample(2,200,-179);
+    {
+        QTemporaryDir tmp;
+        require(tmp.isValid(),"pose replay temp");
+        CameraCalibration cam{};
+        cam.serial="sample";cam.width=640;cam.height=480;cam.eye=hand;
+        cam.intrinsic={700,0,320,0,700,240,0,0,1};
+        QJsonObject cfg{{"camera_serial",cam.serial},{"comparison_user",1},
+            {"base_output",QJsonObject{{"calibration",calibrationOutputFields(cam)}}}};
+        QJsonArray rows;
+        QFile frames(tmp.filePath("frames.csv"));
+        require(frames.open(QIODevice::WriteOnly),"pose replay frames");
+        frames.write("index,frame_id,host_tick_hz,host_receive_ticks\n");
+        int i=0;
+        for(int offset:{-5,0,100,200,210}){
+            ++i;
+            rows.append(QJsonObject{{"pair",i},{"device_id",i},{"x_mm",3},{"y_mm",0},{"z_mm",400}});
+            frames.write(QString("%1,%1,1000000000,%2\n").arg(i).arg(t+offset*ms).toUtf8());
+        }
+        frames.close();
+        QFile poses(tmp.filePath("robot_sync.jsonl"));
+        require(poses.open(QIODevice::WriteOnly),"pose replay samples");
+        for(auto raw:{first,second}){
+            raw["midpoint_ns"]=raw["matrix_begin_ns"].toInteger()+ms;
+            raw["match_status"]="ok";
+            poses.write(QJsonDocument(raw).toJson(QJsonDocument::Compact)+"\n");
+        }
+        poses.close();
+        ReplayCoordinates replay;replay.load(tmp.path(),cfg,rows,{});
+        auto at=[&](int index){return replay.at(rows[index].toObject(),0);};
+        require(!at(0).base&&at(0).info.contains("缺前一条位姿")&&at(0).info.contains("5.00 ms"),"before first pose");
+        for(int j:{1,2,3})require(at(j).base&&!at(j).user&&at(j).info.contains("用户系 1 无位姿记录"),"inclusive endpoints and absent user poses");
+        require(!at(4).base&&at(4).info.contains("缺后一条位姿")&&at(4).info.contains("10.00 ms"),"after last pose");
+    }
     Session s(hand);
     QTemporaryDir dir;
     require(dir.isValid(),"sync temp");s.open(dir.path());
@@ -753,6 +786,77 @@ static void testTiltedStripe()
     }
 }
 
+static void testGranularStripe()
+{
+    using namespace weld;
+    const FitOptions box{0,640,0,24,0,900};
+    for(int sign:{-1,1})for(int width:{15,29}){
+        cv::Mat im(640,900,CV_8UC1,cv::Scalar(7));
+        cv::RNG rng(437);
+        for(int y=0;y<im.rows;++y){
+            int x=450+sign*cvRound((y-320)*(y<320?-.60:.14));
+            auto row=im.ptr<uchar>(y);
+            // Multiple bright islands separated by grain within one strip.
+            for(int k=-width/2;k<=width/2;++k)
+                row[x+k]=uchar((std::abs(k)%6<4?210:99)+rng.uniform(-20,21));
+        }
+        const auto fit=detectJoint(im,box);
+        require(fit.point&&std::hypot(fit.point->u-450,fit.point->v-320)<2,"granular stripe corner");
+        auto choices=laserCandidates(im);
+        require(choices.size()==1&&std::hypot(choices[0].joint.u-450,choices[0].joint.v-320)<2,
+                "automatic granular stripe");
+        // A second, dimmer stripe with a real gap must still veto this fit.
+        auto split=im.clone();
+        for(int y=0;y<320;++y){
+            int x=450+sign*(cvRound((y-320)*-.60)+width/2+14);
+            split.row(y).colRange(x-2,x+3).setTo(180);
+        }
+        require(!detectJoint(split,box).point,"separate ridge beside granular stripe");
+    }
+}
+
+static void testBroadStripe()
+{
+    using namespace weld;
+    const FitOptions box{0,640,0,24,0,900};
+    for(int sign:{-1,1})for(int width:{60,76,104}){
+        const auto stripe=[&](int shift,bool straight=false){
+            cv::Mat im(640,900,CV_8UC1,cv::Scalar(6));
+            for(int y=0;y<im.rows;++y){
+                const int d=y-320;
+                const int x=450+shift+sign*cvRound(d*(d<0&&!straight?1.16:.22));
+                const int half=d<0?width/2:(width==76?20:width/2);
+                // Asymmetric flare shifts the measured center only near the vertex.
+                const int flare=d<0&&d>=-28?20:0;
+                im.row(y).colRange(x-half-(sign<0?flare:0),x+half+1+(sign>0?flare:0)).setTo(255);
+            }
+            return im;
+        };
+        auto image=stripe(0);
+        auto choices=laserCandidates(image);
+        require(choices.size()==1 && std::hypot(choices[0].joint.u-450,choices[0].joint.v-320)<2,
+                "automatic broad stripe");
+        for(bool start:{false,true}){
+            LaserTracker tracker;
+            for(int i=0;i<5;++i){
+                const auto r=tracker.push(stripe(i*2),choices.front().box,i>0,i*.1,start);
+                auto p=r.primary.fit.point;
+                require(p && std::hypot(p->u-450-2*i,p->v-320)<2 && r.primary.stable==(i>=2),
+                        "broad stripe moving start and track");
+            }
+        }
+        auto wrong=box;
+        wrong.lowerSlopeSign=-sign;
+        require(!detectJoint(image,wrong).point,"broad stripe wrong direction");
+        auto gap=image.clone(),fork=image.clone();
+        gap.rowRange(306,335).setTo(6);
+        cv::line(fork,{450,320},{450-sign*190,639},cv::Scalar(221),7);
+        require(!detectJoint(stripe(0,true),box).point,"broad straight stripe");
+        require(!detectJoint(gap,box).point && laserCandidates(gap).empty(),"broad interrupted stripe");
+        require(!detectJoint(fork,box).point && laserCandidates(fork).empty(),"broad fork");
+    }
+}
+
 static void testUprightArm()
 {
     using namespace weld;
@@ -797,15 +901,151 @@ static void testUprightArm()
     }
 }
 
+// Local BMPs are intentionally kept outside the source and release trees.
+// These coordinates detect regressions, they are not metrology references.
+static void checkFieldStripes(const QDir &folder)
+{
+    using namespace weld;
+    for(int i=1;i<=3;++i){
+        QFile file(folder.filePath(QString("stripe%1.bmp").arg(i)));
+        require(file.open(QIODevice::ReadOnly),"field stripe BMP missing");
+        auto bytes=file.readAll();
+        auto image=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,bytes.data()),cv::IMREAD_GRAYSCALE);
+        require(!image.empty(),"field stripe BMP unreadable");
+        for(double peak:{24.,45.,80.}){
+            const auto choices=laserCandidates(image,peak);
+            require(choices.size()==(i==3?2:1),"field stripe count");
+            for(size_t j=0;j<choices.size();++j){
+                const bool start=i==3 && j==0;
+                const PixelPoint ref=i<3?PixelPoint{2276,547}:
+                                     start?PixelPoint{178,701}:PixelPoint{2186,367};
+                const auto close=[&](PixelPoint p){return std::hypot(p.u-ref.u,p.v-ref.v)<2;};
+                require(close(choices[j].joint),"field automatic joint");
+                LaserTracker tracker;
+                const auto r=tracker.push(image,choices[j].box,false,0,start);
+                require(r.primary.fit.point && close(*r.primary.fit.point),"field selection refit");
+                QTextStream(stdout)<<"BMP "<<i<<" minPeak "<<peak<<(start?" start ":" track ")
+                                   <<choices[j].joint.u<<", "<<choices[j].joint.v<<Qt::endl;
+            }
+        }
+    }
+}
+
+static void checkSmallEntry()
+{
+    using namespace weld;
+    for(int sign:{-1,1}){
+        for(int mode=0;mode<6;++mode){
+            AutoEntryDetector detector;
+            for(int i=1;i<=9;++i){
+                double d=i<=5?0:i==6?2.5:5.5;
+                if(mode==1 && i>6)d=0;       // isolated spike
+                if(mode==2)d=.8*i;           // slow continuous drift
+                if(mode==3 && i==8)d=-5.5;   // alternating reflections
+                std::optional<PixelPoint> p=PixelPoint{80+(mode==4?0:.24*d),150+sign*d};
+                if(mode==5 && i==7)p.reset();
+                detector.push({i,i*.1,p},false);
+                if(i<9)require(!detector.result().candidate,"early small shift");
+            }
+            const auto r=detector.result();
+            if(!mode)require(r.candidate && r.candidate->sequence==6 &&
+                r.confirmationSequence==9 && r.candidate->point->v==150+sign*2.5,
+                "small shift must return the original onset");
+            else require(!r.candidate,"false small shift");
+        }
+    }
+}
+
+static void checkStartRecordings(const QDir &root)
+{
+    using namespace weld;
+    for(auto stamp:{"155807","160800","161001"}){
+        const auto folders=root.entryList({QString("20261229_%1_*").arg(stamp)},QDir::Dirs);
+        require(folders.size()==1,"missing or ambiguous start recording");
+        const auto dir=root.filePath(folders.front());
+        const auto frames=loadRecordedFrames(dir);
+        const auto box=recordedAnalysisRegion(dir);
+        require(frames.size()==50 && !box.isEmpty(),"start replay inputs");
+        const FitOptions seed{box.top(),box.bottom()+1,0,24,box.left(),box.right()+1};
+        const auto rows=analyzeTracks(frames,seed,true);
+        const auto entry=replayStart(rows);
+        const bool flat=QString(stamp)=="155807",slow=QString(stamp)=="160800";
+        const int onset=flat?0:slow?16:15;
+        int visible=0;
+        double maxJump=0;
+        std::optional<PixelPoint> prev;
+        for(int i=0;i<rows.size();++i){
+            const auto row=rows[i].toObject();
+            if(!row["u"].isDouble()){prev.reset();continue;}
+            ++visible;
+            const PixelPoint p{row["u"].toDouble(),row["v"].toDouble()};
+            require(flat ? (std::abs(p.u-253)<8 && std::abs(p.v-1324)<12) :
+                           (std::abs(p.u-191)<8 && std::abs(p.v-876)<12),"wrong stripe or jump");
+            if(prev)maxJump=std::max(maxJump,std::hypot(p.u-prev->u,p.v-prev->v));
+            prev=p;
+        }
+        QTextStream(stdout)<<stamp<<" joints "<<visible<<" max jump "<<maxJump
+            <<" candidate "<<(entry.candidate?entry.candidate->sequence:0)
+            <<" confirmed "<<entry.confirmationSequence<<Qt::endl;
+        require(visible==(flat?35:slow?50:33) && maxJump<11,"start detection regression");
+        if(!onset)require(!entry.candidate,"loss alone must not confirm");
+        else require(entry.candidate && entry.candidate->sequence==onset &&
+                     entry.confirmationSequence==onset+3,"start candidate and confirmation");
+        QFile in(frames.front().imagePath);
+        require(in.open(QIODevice::ReadOnly),"first frame missing");
+        auto bytes=in.readAll();
+        const auto im=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,bytes.data()),cv::IMREAD_GRAYSCALE);
+        auto choices=laserCandidates(im,24,true);
+        require(!choices.empty() && std::hypot(choices[0].joint.u-rows.first().toObject()["u"].toDouble(),
+                choices[0].joint.v-rows.first().toObject()["v"].toDouble())<5,"automatic start setup");
+        if(slow){
+            QFile single(frames[17].imagePath);
+            require(single.open(QIODevice::ReadOnly),"isolated jump input");
+            bytes=single.readAll();
+            auto frame=cv::imdecode(cv::Mat(1,int(bytes.size()),CV_8UC1,bytes.data()),cv::IMREAD_GRAYSCALE);
+            auto isolated=laserCandidates(frame,24,true);
+            require(!isolated.empty() && std::hypot(isolated.front().joint.u-191,
+                    isolated.front().joint.v-877)<4,"isolated clipped stripe selected");
+        }
+    }
+}
+
 void checkPlanning();
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     QTextStream log(stdout);
+    if(argc==3 && app.arguments()[1]=="--field-start"){
+        checkStartRecordings(QDir(app.arguments()[2]));
+        return 0;
+    }
+    if(argc==3 && app.arguments()[1]=="--field-stripes"){
+        checkFieldStripes(QDir(app.arguments()[2]));
+        return 0;
+    }
+    if (argc == 2 || argc > 4) {
+        log << "Usage: EntryChecks [recordings_dir legacy_scan_dir [output_dir]]" << Qt::endl;
+        log << "       EntryChecks --field-stripes bmp_dir" << Qt::endl;
+        log << "       EntryChecks --field-start recordings_dir" << Qt::endl;
+        return 2;
+    }
+    if (argc >= 3) {
+        const QDir recordings(app.arguments().at(1)), legacy(app.arguments().at(2));
+        if (!recordings.exists() || !legacy.exists("frames.csv")) {
+            log << "Check recordings directory and legacy scan frames.csv: "
+                << recordings.absolutePath() << " | " << legacy.absolutePath() << Qt::endl;
+            return 2;
+        }
+    }
     using namespace weld;
+    checkSmallEntry();
     testDoubleBend();
     log << "Double bend: plate edge, two directions, three scales, manual and auto OK" << Qt::endl;
     testTiltedStripe();
+    testGranularStripe();
+    testBroadStripe();
+    log << "Broad stripe: variable widths, flare, mirrored motion, auto, straight, gap and fork OK" << Qt::endl;
+    log << "Granular stripe: independent bright islands, mirrored bends and separated ridge rejection OK" << Qt::endl;
     testUprightArm();
     log << "Upright arms: thin, mirrored, independent brightness, motion, gaps and minimum peak OK" << Qt::endl;
     log << "Tilted stripes: mirrored selection, moving start/track, direction, straight, shallow, gap, fork OK" << Qt::endl;
@@ -931,8 +1171,10 @@ int main(int argc, char **argv)
     for(int i=25;i<29;++i)push(i,false,false);
     require(push(29,false,false)=="end_review" && push(30,false,false).isEmpty(),"single end review");
     log << "Synthetic checks passed" << Qt::endl;
-    if (argc < 2)
+    if (argc == 1) {
+        log << "Recorded and legacy replay checks skipped (no data paths supplied)." << Qt::endl;
         return 0;
+    }
     QDir root(app.arguments().at(1));
     int cases = 0;
     int dualFrames=0, singleFrames=0;

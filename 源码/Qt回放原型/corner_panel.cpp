@@ -82,7 +82,11 @@ public:
             g.setPen(QPen(QColor("#ecf6fa"),1.5,Qt::DashLine));g.drawLine(screen(*r.last),screen(*r.wall));
         }
         for(int i=begin;i<count;i++)if(scan->frames[i].joint){
-            g.setPen(QPen(QColor("#eef9ff"),4,Qt::SolidLine,Qt::RoundCap));g.drawPoint(screen(*scan->frames[i].joint));
+            g.setPen(QPen(scan->mode==SeamLine?QColor("#83909f"):QColor("#eef9ff"),4,Qt::SolidLine,Qt::RoundCap));g.drawPoint(screen(*scan->frames[i].joint));
+        }
+        for(const auto &pick:r.selected){
+            g.setPen(QPen(pick.recovered?QColor("#78f2b3"):Qt::white,5,Qt::SolidLine,Qt::RoundCap));
+            g.drawPoint(screen(pick.point));
         }
         QPolygonF rim;for(auto p:r.rim)rim<<screen(p);
         g.setPen(QPen(QColor("#ffad60"),3.5));g.drawPolyline(rim);
@@ -93,7 +97,8 @@ public:
         marker(r.last,Qt::white,5);marker(r.wall,QColor("#54d9c1"),8);marker(r.end,QColor("#ff8967"),12);
         g.setPen(QColor("#c6dce5"));
         g.drawText(16,26,points?QString("近端 %1 帧   /   %2 点   ·   拖动旋转，滚轮缩放").arg(count-begin).arg(points):"无有效三维轮廓");
-        g.drawText(16,height()-16,width()<530?"白 折点   黄 光条   青 端板   橙 孔边   红 终点候选":
+        g.drawText(16,height()-16,scan->mode==SeamLine?"灰 原折点   白 选中   绿 轮廓补选   橙 孔边   红 候选":
+            width()<530?"白 折点   黄 光条   青 端板   橙 孔边   红 终点候选":
             "白色  折点   ·   黄色  当前光条   ·   青色  端板   ·   橙色  孔边   ·   红圈  终点候选");
     }
 };
@@ -113,7 +118,8 @@ void review(QWidget *parent,const QString &folder){
     model.setObjectName("endShape");mode.setObjectName("analysisMode");
     model.addItems({"无孔墙角","当前立板开孔","后方端板开孔","自由端","下缘遮挡","扫描不足"});
     model.setCurrentIndex(1);
-    mode.addItems({"自动识别","板面相接 · 仅求交","板面相接＋查孔"});
+    mode.addItems({"自动识别","板面相接 · 仅求交","板面相接＋查孔","T 型 · 焊缝直线＋孔边（试验）"});
+    const auto chosenMode=[&]{return mode.currentIndex()==3?SeamLine:mode.currentIndex()==1?Wall:mode.currentIndex()==2?Inspect:Auto;};
     QLabel title,notice;
     title.setStyleSheet("font-size:19px;font-weight:bold;");
     QPushButton open("打开跟踪目录"),demo("模拟扫描"),reset("复位视角"),save("导出分析 JSON"),close("关闭");
@@ -156,7 +162,7 @@ void review(QWidget *parent,const QString &folder){
     QTimer timer;timer.setInterval(85);
     auto pause=[&]{timer.stop();play.setText("播放");};
     auto refresh=[&]{
-        scan.mode=mode.currentIndex()==1?Wall:mode.currentIndex()==2?Inspect:Auto;
+        scan.mode=chosenMode();
         int n=std::min(slider.value(),int(scan.frames.size()));
         view.scan=&scan;view.count=n;view.result=analyze(scan,n);view.update();
         const auto &r=view.result;
@@ -165,13 +171,18 @@ void review(QWidget *parent,const QString &folder){
         frameName.setText(scan.frame+"  ·  X    Y    Z  (mm)");
         auto row=[](QString label,QString s){return "<span style='color:#637987'>"+label+"</span><br><b>"+s.toHtmlEscaped().replace(" ","&nbsp;")+"</b><br>";};
         QString text=row(QString("末个稳定点%1").arg(r.last?QString(" · 第 %1 帧").arg(r.lastIndex):QString()),xyz(r.last));
-        text+=row("端板与焊缝延长线交点",xyz(r.wall));
+        if(scan.mode==SeamLine){
+            text+=row("候选判定帧",r.confirmationIndex?QString::number(r.confirmationIndex):"—");
+        }else text+=row("端板与焊缝延长线交点",xyz(r.wall));
         text+=row("几何终点候选",xyz(r.end));
-        text+=row("过焊孔估算",r.width>0?QString("宽 %1 mm　高 %2 mm").arg(r.width,0,'f',2).arg(r.height,0,'f',2):
+        if(scan.mode==SeamLine)text+=row("端点依据",r.kind=="side_hole"?"A · 回溯孔边起始位置":r.kind=="line_corner"?"B · 横向折线交点":"等待证据");
+        else text+=row("过焊孔估算",r.width>0?QString("宽 %1 mm　高 %2 mm").arg(r.width,0,'f',2).arg(r.height,0,'f',2):
             r.kind=="solid"?"未见孔口":r.kind=="wall"?"未检查":r.kind=="free"?"自由端":"待确认");
         if(scan.demo)text+=row("模拟真值",xyz(scan.truth));
         values.setText(text);
         QString diag=QString("有效轮廓 %1 帧　端板支持 %2 帧").arg(r.matched).arg(r.wallFrames);
+        if(scan.mode==SeamLine)diag=QString("有效轮廓 %1 帧　选中 %2 点\n其中轮廓补选 %3 点").arg(r.matched).arg(r.accepted)
+            .arg(std::count_if(r.selected.begin(),r.selected.end(),[](const auto &p){return p.recovered;}));
         if(r.wall)diag+=QString("\n端板沿缝拟合 RMS %1 mm").arg(r.rms,0,'f',3);
         if(r.estimated)diag+=QString("\n其中 %1 帧按收帧时刻估算").arg(r.estimated);
         if(n&&!scan.frames[n-1].issue.isEmpty())diag+="\n当前帧 · "+scan.frames[n-1].issue;
@@ -183,10 +194,17 @@ void review(QWidget *parent,const QString &folder){
         title.setText(scan.source.isEmpty()?"墙角与过焊孔分析":scan.source);
         controls.setVisible(scan.demo);
         view.reset();
-        {QSignalBlocker guard(&mode);mode.setCurrentIndex(scan.mode==Wall?1:scan.mode==Inspect?2:0);}
+        {QSignalBlocker guard(&mode);mode.setCurrentIndex(scan.mode==SeamLine?3:scan.mode==Wall?1:scan.mode==Inspect?2:0);}
         bool valid=scan.error.isEmpty()&&!scan.frames.empty();
         if(!valid)scan.frames.clear();
-        {QSignalBlocker guard(&slider);slider.setRange(valid?1:0,int(scan.frames.size()));slider.setValue(slider.maximum());}
+        {
+            QSignalBlocker guard(&slider);
+            slider.setRange(valid?1:0,int(scan.frames.size()));
+            int initial=slider.maximum();
+            if(scan.reviewIndex>0)for(int i=0;i<slider.maximum();++i)
+                if(scan.frames[i].index==scan.reviewIndex){initial=i+1;break;}
+            slider.setValue(initial);
+        }
         play.setEnabled(valid);slider.setEnabled(valid);save.setEnabled(valid);
         notice.setText(scan.demo?"合成三维轮廓 · 未模拟全部光学反射。候选仅用于算法试验，未连接机器人。":
             "仅作离线复核 · 默认 Z 轴向上，使用原跟踪选区或已存轮廓。候选不发送，不写入轨迹。");
@@ -195,9 +213,8 @@ void review(QWidget *parent,const QString &folder){
     auto generate=[&]{
         bool hole=model.currentIndex()==1||model.currentIndex()==2;
         width.setEnabled(hole);height.setEnabled(hole);
-        auto selected=mode.currentIndex();
         auto data=simulate(Shape(model.currentIndex()),width.value(),height.value(),step.value(),noise.isChecked());
-        if(scan.demo)data.mode=selected==1?Wall:selected==2?Inspect:Auto;
+        data.mode=scan.demo?chosenMode():SeamLine;
         display(std::move(data));
     };
     QFutureWatcher<Scan> worker;

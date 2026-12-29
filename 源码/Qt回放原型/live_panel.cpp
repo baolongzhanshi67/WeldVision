@@ -165,6 +165,11 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     transfer=new TransferPanel(log,deliveryState);
     tabs->addTab(transfer,"轨迹发送");
     cloud=new CloudPanel([this]{start(ExperimentMode::Cloud);},[this]{return experimentRoot();});
+    cloud->cameraFrame=[this](QString &serial){
+        if(imageCameraSerial.isEmpty()||imageCameraSerial!=camera.currentData().toString())return QImage{};
+        serial=imageCameraSerial;
+        return sensorView.currentImage();
+    };
     tabs->addTab(cloud,"立焊点云");
     planner=new PlanPanel([this]{
         if(usingPath)return paths.at(seamChoice.currentIndex()-1).toObject();
@@ -304,7 +309,7 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     }
     entryState.setText("起点模式 · 自动判断");
     entryState.setObjectName("entryState");
-    entryState.setToolTip("连续 5 帧有条纹但无折点，等待折点出现。已有连续 3 帧稳定折点，等待位置变化。");
+    entryState.setToolTip("连续 5 帧有条纹但无折点，等待折点出现。已有稳定折点时检查位置变化。小幅变化需要前 5 帧作参照、后 3 帧复核，确认后回取候选帧。");
     grid->addWidget(&entryState,0,7);
     auto *endBar=new QHBoxLayout;
     autoEnd.setText("自由端自动终点");
@@ -320,8 +325,8 @@ LivePanel::LivePanel(QWidget *replayPage, RunLog *logger, const std::function<vo
     auto *cornerBar=new QHBoxLayout;
     cornerBar->addWidget(new QLabel("跟踪终点"));
     endMode.setObjectName("cornerMode");
-    endMode.addItems({"按粗焊道","自由端","板面相接","板面相接＋查孔","自动识别（试验）"});
-    endMode.setToolTip("按粗焊道时，平焊 end_angle=1 自动查孔。手动粗点沿用自由端。墙角分析仅在本机给出候选，需手动停止采集。");
+    endMode.addItems({"按粗焊道","自由端","板面相接","板面相接＋查孔","自动识别（试验）","T 型 · 焊缝直线＋孔边（试验）"});
+    endMode.setToolTip("平焊粗终点与板面相接时默认按焊缝直线筛选，手填粗点需手选 T 型。原端板拟合仍可选。仅记录候选，手动停止。");
     cornerBar->addWidget(&endMode);
     auto *demo=new QPushButton("终点模拟");
     demo->setObjectName("cornerDemo");
@@ -631,7 +636,7 @@ bool editLaserRegion(QWidget *parent,const QImage &image,weld::FitOptions &fit,i
     const cv::Mat input(gray.height(),gray.width(),CV_8UC1,const_cast<uchar*>(gray.constBits()),gray.bytesPerLine());
     const auto scan=[&]{
         choices.clear();
-        try {choices=weld::laserCandidates(input,peak.value());}
+        try {choices=weld::laserCandidates(input,peak.value(),line==0);}
         catch(const std::exception &){return false;}
         index=0;
         return true;
@@ -960,7 +965,7 @@ void LivePanel::updateEndMode(){
     endRadius.setEnabled(autoEnd.isEnabled()&&autoEnd.isChecked());
     QString note=chosen==corner::Free?QString("自由端 · 勾选上方自动终点后按连续失点复核"):
         QString("%1 · 需跟踪光面和只读位姿，手动停止，仅记录候选")
-            .arg(chosen==corner::Wall?"端板求交":chosen==corner::Inspect?"端板求交及查孔":"自由端或墙角");
+            .arg(chosen==corner::SeamLine?"T 型 · 先扫直线段，Z 轴向上":chosen==corner::Wall?"端板求交":chosen==corner::Inspect?"端板求交及查孔":"自由端或墙角");
     cornerStatus.setText(note);cornerStatus.setToolTip(note);
 }
 
@@ -1012,6 +1017,8 @@ void LivePanel::start(ExperimentMode requested)
         settings.outputUser=cloud->outputUser();
         settings.calibration=parts.camera;
         if(settings.calibration)settings.calibration->plane=parts.planes[1];
+        const auto issue=cloud->prepareCapture(settings);
+        if(!issue.isEmpty()){notify(issue,Severity::Warning);return;}
         if(!beginBase(settings))return;
         cloud->started();
     }

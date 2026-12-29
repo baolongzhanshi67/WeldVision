@@ -8,6 +8,8 @@ class CloudPanel final : public QWidget {
 public:
     CloudPanel(std::function<void()> start,std::function<QString()> root);
     std::function<void(const vertical::Result &,bool)> preview;
+    std::function<QImage(QString &)> cameraFrame;
+    QString prepareCapture(ExperimentSettings &settings)const;
     int outputUser()const{return reference.value();}
     int frameLimit()const{return limit.value();}
     void setCapturing(bool busy);
@@ -18,7 +20,7 @@ public:
     void finished(QString dir,QString message,bool success);
 private:
     friend struct WorkbenchTests;
-    void run(QStringList paths);
+    void run(QStringList paths,bool useBox=false);
     void add(QStringList paths);
     QStringList layers,pending;
     QSpinBox reference;
@@ -27,6 +29,12 @@ private:
     QComboBox order;
     QLabel layerInfo;
     void showStripe(const QImage &image);
+    void selectRegion();
+    QImage openImage();
+    std::optional<vertical::TrackingRegion> region;
+    bool regionReady=false;
+    QPushButton clearBox,refitBox;
+    QString stillCamera;
     void refresh();
     std::function<QString()> output;
     QFutureWatcher<vertical::Result> job;

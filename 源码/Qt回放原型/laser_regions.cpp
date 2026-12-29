@@ -18,7 +18,7 @@ struct Stripe {
 // Estimate the lower end of the bright upper stripe. The diagonal and its
 // reflection below the seam are weaker and should not determine the split.
 std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *bends=nullptr,
-                                  const cv::Mat &seedMask={})
+                                  const cv::Mat &seedMask={},std::vector<cv::Point> *wideBends=nullptr)
 {
     cv::Mat mask=seedMask;
     if(mask.empty()){
@@ -38,7 +38,7 @@ std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *
         if (bends) {
             // Specular glare can turn a single vertex into several tiny
             // contour edges. Also seed the search along the stripe midline.
-            std::vector<cv::Point> mid;
+            std::vector<cv::Point> mid,wideMid;
             std::vector<int> low(r.height,r.br().x),high(r.height,-1);
             for(size_t k=0;k<c.size();++k){
                 auto a=c[k],b=c[(k+1)%c.size()];
@@ -49,20 +49,27 @@ std::vector<Stripe> brightStripes(const cv::Mat &image, std::vector<cv::Point> *
                     high[y-r.y]=std::max(high[y-r.y],x);
                 }
             }
-            for(int i=0;i<r.height;++i)
-                if(high[i]>=low[i] && high[i]-low[i]<50)
-                    mid.emplace_back((low[i]+high[i])/2,i+r.y);
+            for(int i=0;i<r.height;++i){
+                const int w=high[i]-low[i]+1;
+                if(w<=0)continue;
+                const cv::Point p((low[i]+high[i])/2,i+r.y);
+                if(w<=50)mid.push_back(p);
+                if(wideBends && w<=144)wideMid.push_back(p);
+            }
             std::vector<cv::Point> poly;
-            if(mid.size()>150){
-                cv::approxPolyDP(mid,poly,6,false);
+            const auto addBends=[&](const std::vector<cv::Point> &centers,std::vector<cv::Point> &out){
+                if(centers.size()<=150)return;
+                cv::approxPolyDP(centers,poly,6,false);
                 for(size_t k=1;k+1<poly.size();++k){
                     const auto p=poly[k];
                     if(p.y-r.y<72 || r.br().y-p.y<72)continue;
-                    if(std::none_of(bends->begin(),bends->end(),[p](cv::Point q){
+                    if(std::none_of(out.begin(),out.end(),[p](cv::Point q){
                         return std::abs(p.x-q.x)<48 && std::abs(p.y-q.y)<48;
-                    }))bends->push_back(p);
+                    }))out.push_back(p);
                 }
-            }
+            };
+            addBends(mid,*bends);
+            if(wideBends && wideMid.size()>=mid.size()+30)addBends(wideMid,*wideBends);
             cv::approxPolyDP(c,poly,10,true);
             for (size_t i=0;i<poly.size();++i) {
                 const auto p=poly[i];
@@ -136,23 +143,23 @@ bool competing(const std::vector<Stripe> &lines)
 }
 } // namespace
 
-std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPeak)
+std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPeak,bool findStart)
 {
     std::vector<LaserCandidate> candidates;
     if(gray.empty() || gray.type()!=CV_8UC1)return candidates;
-    std::vector<cv::Point> bends;
-    const auto stripes=brightStripes(gray,&bends);
+    std::vector<cv::Point> bends,wideBends;
+    const auto stripes=brightStripes(gray,&bends,{},&wideBends);
     const auto propose=[&](int x,int y,bool bend,int halfWidth=320){
         const int radius=bend?std::clamp(gray.rows/6,200,320):360;
         FitOptions b{std::max(0,y-(bend?radius:540)),std::min(gray.rows,y+radius),0,minimumPeak,
                      std::max(0,x-halfWidth),std::min(gray.cols,x+halfWidth)};
-        const auto fit=detectJoint(gray,b);
+        const auto fit=detectJoint(gray,b,findStart);
         if(!fit.point || std::abs(fit.point->u-x)>(bend?radius/4:190) ||
            std::abs(fit.point->v-y)>(bend?radius/4:360))return;
         b=centered(gray,b,*fit.point);
         b.firstRow=std::max(0,cvRound(fit.point->v)-368);
         b.endRow=std::min(gray.rows,cvRound(fit.point->v)+368);
-        const auto check=detectJoint(gray,b);
+        const auto check=detectJoint(gray,b,findStart);
         if(!check.point || std::abs(check.point->u-fit.point->u)>8 ||
            std::abs(check.point->v-fit.point->v)>8)return;
         const bool vertical=std::max(std::abs(check.lowerSlope),std::abs(fit.lowerSlope))<verticalSlopeTolerance;
@@ -175,10 +182,38 @@ std::vector<LaserCandidate> laserCandidates(const cv::Mat &gray,double minimumPe
       }
     };
     searchBends(bends);
+    // Proposals only. A wide contour still needs two independent fits
+    // on the raw pixels, including the recentered verification.
+    searchBends(wideBends);
     if(candidates.size()<2){
         std::vector<cv::Point> weakBends;
         brightStripes(gray,&weakBends,ridgeSeeds(gray,minimumPeak));
         searchBends(weakBends);
+        // A high peak setting may fragment the proposal mask before it
+        // reaches the bend. Use the default contrast to locate it only.
+        // Both raw-image fits must still meet the requested minimumPeak.
+        if(minimumPeak>24 && candidates.size()<2){
+            std::vector<cv::Point> hints;
+            brightStripes(gray,&hints,ridgeSeeds(gray,24));
+            searchBends(hints);
+        }
+    }
+    if(findStart && candidates.size()<2){
+        // A nearly horizontal arm may never seed a row-wise search. Check
+        // each image half independently, then verify in the displayed box.
+        for(int half:{0,1}){
+            FitOptions area{0,gray.rows,0,minimumPeak,half*gray.cols/2,(half+1)*gray.cols/2};
+            if(std::any_of(candidates.begin(),candidates.end(),[&](const auto &c){
+                return c.joint.u>=area.firstColumn && c.joint.u<area.endColumn;
+            }))continue;
+            const auto seed=crossAxisStart(gray,area);
+            if(!seed.point)continue;
+            const auto b=centered(gray,area,*seed.point);
+            const auto check=LaserTracker{}.push(gray,b,false,0,true);
+            const auto &pt=check.primary.fit.point;
+            if(pt && std::hypot(pt->u-seed.point->u,pt->v-seed.point->v)<8)
+                candidates.push_back({b,*pt});
+        }
     }
     std::sort(candidates.begin(),candidates.end(),[](const auto &a,const auto &b){return a.joint.u<b.joint.u;});
     return candidates;
@@ -221,7 +256,8 @@ FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,bool a
         // Trial searches cannot advance stability, loss counters or direction twice.
         auto trial=primary;
         TrackingSample sample;
-        if(!ambiguous)sample=trial.push(gray,box,adjacent,seconds,!findStart);
+        const bool fresh=findStart && adjacent && seconds>lastJointTime && seconds-lastJointTime<=.35;
+        if(!ambiguous)sample=trial.push(gray,box,adjacent,seconds,!findStart,fresh?lastJoint:std::nullopt);
         // Reacquire a large displacement only from a verified direction and
         // geometry. Never assign a distant lone line by its order in the image.
         if(lastJoint && direction && !sample.fit.point && stripes.empty() && adjacent){
@@ -259,6 +295,7 @@ FrameSearch LaserTracker::push(const cv::Mat &gray,const FitOptions &seed,bool a
                     result.regions="outside";
                 window=centered(gray,seed,p);
                 lastJoint=p;
+                lastJointTime=seconds;
                 stripeX.reset();
                 if(result.primary.stable){direction=fit.lockedDirection;lastSlope=fit.upperSlope;}
             }else if(!lastJoint && stripes.size()==1){

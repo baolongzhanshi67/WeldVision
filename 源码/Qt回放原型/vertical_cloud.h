@@ -3,11 +3,17 @@
 #include <opencv2/core.hpp>
 #include <QStringList>
 #include <QMap>
+#include <QRect>
 #include <optional>
 
 namespace vertical {
 using Point=cv::Vec3d;
 using Points=std::vector<Point>;
+struct TrackingRegion {
+    QSize image;
+    QRect box;
+    QString camera;
+};
 struct Section {
     Point point;
     int a=0,b=0,segment=0;
@@ -34,13 +40,14 @@ struct Result {
     Points edge;
     double height=0,width=0;
     bool floorFound=false;
+    QStringList regionNotes;
 };
 Points example();
 Points sweep(double low,double high,bool hole=true);
-Result combine(QStringList paths,int threshold,int direction);
+Result combine(QStringList paths,int threshold,int direction,std::optional<TrackingRegion> manual={});
 std::vector<Points> tracks(const Result &r,bool descending);
 void extract(Result &r);
-std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction);
+std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction,QRect box={});
 Points project(const std::vector<cv::Point2d> &pixels,const CameraCalibration &camera,const eye::Pose &pose);
 Result process(QString file,int threshold,int direction);
 void save(const Result &r,const QString &root,int threshold,int direction,QString &folder);

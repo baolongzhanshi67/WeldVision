@@ -8,6 +8,7 @@
 #include <chrono>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace weld {
@@ -31,11 +32,35 @@ double median(std::vector<double> values)
     return (*middle + *std::max_element(values.begin(), middle)) / 2;
 }
 
-std::vector<PixelPoint> stripeProfile(const cv::Mat &gray, const FitOptions &options)
+// Keep the original profile intact. A second profile includes broad, fully
+// visible runs, but is considered only after the normal fit has failed.
+struct WideProfile {
+    std::vector<PixelPoint> points;
+    std::vector<int> widths;
+    int broadRows=0;
+
+    // Measure each arm independently outside the vertex. A reflection on
+    // just a few rows must not enable the wide-stripe fit.
+    int armWidth(int y,int side) const {
+        std::array<int,61> values;
+        int n=0;
+        for(int d=40;d<=100;++d){
+            const int row=y+side*d;
+            if(row>=0 && row<int(widths.size()) && widths[row])values[n++]=widths[row];
+        }
+        if(n<45)return 0;
+        std::nth_element(values.begin(),values.begin()+n/2,values.begin()+n);
+        return values[n/2];
+    }
+};
+
+std::vector<PixelPoint> stripeProfile(const cv::Mat &gray, const FitOptions &options,WideProfile &wide)
 {
     cv::Mat blurred;
     cv::GaussianBlur(gray, blurred, {3, 3}, 0);
     std::vector<PixelPoint> points;
+    const int maxWidth=options.endColumn?std::clamp(gray.cols/3,50,144):50;
+    if(maxWidth>50)wide.widths.resize(options.endRow);
     for (int y = options.firstRow; y < options.endRow; ++y) {
         const auto *row = blurred.ptr<unsigned char>(y);
         const auto *maximum = std::max_element(row, row + gray.cols);
@@ -49,7 +74,8 @@ std::vector<PixelPoint> stripeProfile(const cv::Mat &gray, const FitOptions &opt
             --left;
         while (right < gray.cols && row[right] >= threshold)
             ++right;
-        if (right - left > 50 || right - left < 2 || left <= 1 || right >= gray.cols - 1)
+        const int width=right-left;
+        if (width > maxWidth || width < 2 || left <= 1 || right >= gray.cols - 1)
             continue;
         double weightedX = 0;
         double weightSum = 0;
@@ -59,8 +85,15 @@ std::vector<PixelPoint> stripeProfile(const cv::Mat &gray, const FitOptions &opt
             weightedX += weight * column;
             weightSum += weight;
         }
-        if (weightSum > 0)
-            points.push_back({weightedX / weightSum, static_cast<double>(y)});
+        if (weightSum > 0) {
+            const PixelPoint p{weightedX / weightSum, static_cast<double>(y)};
+            if(width<=50)points.push_back(p);
+            if(maxWidth>50){
+                wide.points.push_back(p);
+                wide.widths[y]=width;
+                wide.broadRows+=width>50;
+            }
+        }
     }
     return points;
 }
@@ -164,34 +197,104 @@ double meanAt(const unsigned char *row, int x)
     return (row[x - 1] + row[x] + row[x + 1]) / 3.0;
 }
 
+// Bright speckles inside one stripe often break the high threshold into
+// several runs. A second ridge needs a dark valley AND its own bright core.
+struct BranchEvidence {
+    int lastRow=0, lastX=0, hits=0;
+    bool add(int row,int x){
+        const int step=row-lastRow;
+        if(step>2 || std::abs(x-lastX)>4*step+2)hits=0;
+        lastRow=row;
+        lastX=x;
+        return ++hits>=12;
+    }
+};
+
+struct RidgeCheck {
+    bool mergeGrain=false;
+    bool retry=false;
+};
+
+int brightRuns(const uchar *row,int first,int end,double cut)
+{
+    int runs=0,width=0;
+    for(int i=first;i<end;++i){
+        width=row[i]>=cut?width+1:0;
+        if(width==3)++runs;
+    }
+    return runs;
+}
+
+bool separateBranch(const uchar *row,int cols,int peak,int x,int d,double bright,
+                    BranchEvidence (&branches)[2],int &grainRows)
+{
+    const double dark=std::max(6.,row[peak]*.30);
+    // Estimate the envelope at a lower threshold, as in stripeProfile.
+    // Smooth only the gap test; the fit continues to use the original data.
+    int left=peak,right=peak;
+    while(left>1&&peak-left<50&&meanAt(row,left-1)>=dark)--left;
+    while(right<cols-2&&right-peak<50&&meanAt(row,right+1)>=dark)++right;
+    if(right-left+1>=10&&brightRuns(row,left,right+1,bright)>1)++grainRows;
+    const int gap=std::clamp((right-left+1)/7,2,5);
+    for(int side:{0,1}){
+        const int step=side?1:-1;
+        int valley=0,core=0;
+        bool separated=false;
+        for(int i=(side?right:left)+step;i>0&&i<cols-1&&std::abs(i-x)<=150;i+=step){
+            if(!separated){
+                valley=meanAt(row,i)<dark?valley+1:0;
+                if(valley>=gap)separated=true;
+                continue;
+            }
+            core=row[i]>=bright?core+1:0;
+            if(core==3){
+                if(branches[side].add(d,i-step))return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 // A steep stripe can turn towards vertical without changing the sign of dx/dy.
 // Demand a continuous single ridge through the joint. A fork can otherwise
 // look like a perfectly fitted pair when the brightest pixel picks one arm.
 bool clearTiltedJoint(const cv::Mat &image, const FitOptions &box,
-                      const Line &upper, const Line &lower, double v, int glare=0)
+                      const Line &upper, const Line &lower, double v, RidgeCheck &check,
+                      int glare=0,bool broad=false)
 {
-    int near[2]{}, supported[2]{}, competing[2]{};
+    int near[2]{}, supported[2]{};
     for (int side : {0,1}) {
+        BranchEvidence branches[2]{};
+        int competing=0,grainRows=0;
         const Line &line = side ? lower : upper;
-        for (int d=1; d<=64+glare; ++d) {
+        // Two wide rays may still be touching at row 64. Look farther for
+        // a separate ridge without demanding extra length at a frame edge.
+        for (int d=1; d<=(broad?144:64+glare); ++d) {
             const int y=cvRound(v)+(side ? d : -d);
             if (y<box.firstRow || y>=box.endRow) continue;
             const int x=cvRound(line.slope*y+line.intercept);
             if (x<4 || x+4>=image.cols) continue;
             const auto row=image.ptr<unsigned char>(y);
-            const int level=*std::max_element(row+x-4,row+x+5);
-            if (level<box.minPeak) continue;
+            const int peak=int(std::max_element(row+x-4,row+x+5)-row);
+            if (row[peak]<box.minPeak) continue;
+            if(broad && d>64){
+                const double cut=std::max(box.minPeak,row[peak]*.65);
+                if(separateBranch(row,image.cols,peak,x,d,cut,branches,grainRows))return false;
+                continue;
+            }
             ++supported[side];
             if (d<=16) ++near[side];
-            const double cut=std::max(box.minPeak,level*.65);
-            int runs=0, width=0;
-            for (int i=std::max(0,x-150); i<std::min(image.cols,x+151); ++i) {
-                width=row[i]>=cut ? width+1 : 0;
-                if (width==3) ++runs;
-            }
-            if (d>glare && runs>1) ++competing[side];
+            if(d<=glare)continue;
+            const double bright=std::max(box.minPeak,row[peak]*.65);
+            if(brightRuns(row,std::max(0,x-150),std::min(image.cols,x+151),bright)>1)++competing;
+            if(check.mergeGrain&&separateBranch(row,image.cols,peak,x,d,bright,branches,grainRows))return false;
         }
-        if (near[side]<12 || supported[side]<55+glare || competing[side]>=12) return false;
+        if (near[side]<12 || supported[side]<55+glare) return false;
+        if(competing>=12){
+            if(!check.mergeGrain){check.retry=true;return false;}
+            if(grainRows<8||grainRows*2<competing)return false;
+        }
     }
     return true;
 }
@@ -225,7 +328,7 @@ bool secondTurn(const cv::Mat &gray, PixelPoint p, double slope, double minPeak)
 // Near a vertical lower arm the sign of dx/dy is not a useful constraint.
 // Verify the inclined upper arm in both the profile and the intensity data.
 JointFit inclinedCorner(const cv::Mat &gray, const cv::Mat &image, const FitOptions &box,
-                        const std::vector<PixelPoint> &points)
+                        const std::vector<PixelPoint> &points, RidgeCheck &check)
 {
     JointFit best;
     if(!box.endColumn || points.size()<130)return best;
@@ -270,7 +373,7 @@ JointFit inclinedCorner(const cv::Mat &gray, const cv::Mat &image, const FitOpti
             // check both arms for branching over 64 rows outside it.
             const int margin=std::min(cvRound(v)-box.firstRow,box.endRow-1-cvRound(v));
             const int glare=std::clamp(gray.rows/22,0,std::max(0,margin-64));
-            if(std::min(above,below)<25 || !clearTiltedJoint(image,box,*top,*bottom,v,glare))continue;
+            if(std::min(above,below)<25 || !clearTiltedJoint(image,box,*top,*bottom,v,check,glare))continue;
             if(secondTurn(gray,{u+box.firstColumn,v},n,box.minPeak))continue;
             // The arm on the base should continue beyond the fitting window.
             // An upper-edge fit usually runs into a second bend below it.
@@ -487,9 +590,11 @@ double verticalSpread(const std::deque<Observation> &frames, double v)
     return high - low;
 }
 
+JointFit fitProfile(const cv::Mat &gray,const FitOptions &options,const cv::Mat &stripeImage,
+                    const std::vector<PixelPoint> &points,RidgeCheck &check,const WideProfile *wide=nullptr);
 }  // namespace
 
-JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
+JointFit detectJoint(const cv::Mat &gray, const FitOptions &options,bool startScan)
 {
     if (gray.empty() || gray.type() != CV_8UC1)
         throw std::invalid_argument("Expected a Mono8 image.");
@@ -503,7 +608,56 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
 
     const auto stripeImage = options.firstColumn == 0 && endColumn == gray.cols
         ? gray : gray.colRange(options.firstColumn, endColumn);
-    const auto points = stripeProfile(stripeImage, options);
+    WideProfile wide;
+    const auto points = stripeProfile(stripeImage, options,wide);
+    // A cropped bright core can imitate a short upright arm at the sensor
+    // edge. Check the original band, not just its high-threshold core.
+    const auto clipped=[&](const JointFit &fit){
+        if(!startScan || !fit.point || fit.nearSupport<0 ||
+           std::min(fit.point->u,gray.cols-1-fit.point->u)>64)return false;
+        int cut=0;
+        for(int d=15;d<=85;++d){
+            const int y=cvRound(fit.point->v)-d;
+            const int x=cvRound(fit.point->u-d*fit.upperSlope);
+            if(y<options.firstRow || x<0 || x>=gray.cols)continue;
+            auto row=gray.ptr<uchar>(y);
+            const auto peak=*std::max_element(row+std::max(x-3,0),row+std::min(x+4,gray.cols));
+            if(peak<options.minPeak)continue;
+            const int edge=fit.point->u<gray.cols*.5?0:gray.cols-1;
+            if(meanAt(row,edge?edge-1:1)>=peak*.30)++cut;
+        }
+        return cut>=24;
+    };
+    RidgeCheck check;
+    auto original=fitProfile(gray,options,stripeImage,points,check);
+    const auto vetoed=[](const JointFit &fit){
+        return fit.rejected || std::string_view(fit.reason)=="ambiguous_direction";
+    };
+    if(clipped(original)){
+        original.point.reset();
+        original.samples.clear();
+        original.reason="uncertain_line";
+    }
+    if(original.point || vetoed(original))return original;
+    if(check.retry){
+        check.mergeGrain=true;
+        auto retry=fitProfile(gray,options,stripeImage,points,check);
+        if(retry.point && !clipped(retry))return retry;
+        if(vetoed(retry))return original;
+    }
+    if(wide.broadRows>=30 && wide.points.size()>=120){
+        RidgeCheck broad;
+        broad.mergeGrain=true;
+        auto retry=fitProfile(gray,options,stripeImage,wide.points,broad,&wide);
+        if(retry.point || vetoed(retry))return retry;
+    }
+    return original;
+}
+
+namespace {
+JointFit fitProfile(const cv::Mat &gray,const FitOptions &options,const cv::Mat &stripeImage,
+                    const std::vector<PixelPoint> &points,RidgeCheck &check,const WideProfile *wide)
+{
     JointFit result;
     result.stripeRows = static_cast<int>(points.size());
     const auto rejectFork=[&](JointFit &fit){
@@ -530,14 +684,33 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
     const int lastSplit = options.endColumn == 0 ? std::min(options.endRow - 65, options.firstRow + 330)
                                                 : options.endRow - 65;
     for (int split = options.firstRow + 65; split < lastSplit; split += 4) {
-        const auto topEnd = std::lower_bound(points.begin(), points.end(), split - 12,
-                                             [](const PixelPoint &point, double row) { return point.v < row; });
-        const auto bottomStart = std::upper_bound(points.begin(), points.end(), split + 12,
-                                                  [](double row, const PixelPoint &point) { return row < point.v; });
-        const auto upper = fitLine(points.begin(), topEnd);
-        const auto lower = fitLine(bottomStart, points.end());
+        int topGap=12,bottomGap=12;
+        double bandWidth=0;
+        if(wide){
+            const int a=wide->armWidth(split,-1),b=wide->armWidth(split,1);
+            if(!a || !b || std::max(a,b)<=50)continue;
+            bandWidth=(a+b)*.5;
+            // Skip the flared part of each arm, retaining enough clean rows
+            // for a local fit even when the stripe enters at the image edge.
+            topGap=std::clamp(cvRound(a*.6),15,72);
+            bottomGap=std::clamp(cvRound(b*.6),15,72);
+        }
+        const auto at=[&](int row){
+            return std::lower_bound(points.begin(),points.end(),row,
+                                     [](const PixelPoint &point,int y){return point.v<y;});
+        };
+        const auto first=wide?at(split-topGap-112):points.begin();
+        const auto last=wide?at(split+bottomGap+113):points.end();
+        const auto topEnd=at(split-topGap),bottomStart=at(split+bottomGap+1);
+        if(wide && std::min(topEnd-first,last-bottomStart)<55)continue;
+        const auto upper = fitLine(first, topEnd);
+        const auto lower = fitLine(bottomStart, last);
         if (!upper || !lower)
             continue;
+        // A fading reflection can shift the centroid inside a single wide
+        // band. The fitted rays must separate by at least the sum of their
+        // half widths within the supported sample range.
+        if(wide && std::abs(upper->slope-lower->slope)*116<bandWidth)continue;
         const double slope = options.lowerSlopeSign ? options.lowerSlopeSign * lower->slope : std::abs(lower->slope);
         const bool tilted = std::abs(upper->slope) > 0.18;
         const bool upright=tilted && options.endColumn && std::abs(lower->slope)<=.25;
@@ -556,17 +729,19 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
         const double angle = std::abs(std::atan(lower->slope) - std::atan(upper->slope)) * 180 / CV_PI;
         if (angle <= 15 || angle >= 75)
             continue;
-        const int upperHits = localSupport(points, *upper, v - 60, v - 15);
-        const int lowerHits = localSupport(points, *lower, v + 15, v + 60);
+        if(wide && (std::abs(v-split)>10 || std::min(upper->coverage,lower->coverage)<.83))continue;
+        const int above=wide?topGap:15,below=wide?bottomGap:15;
+        const int upperHits = localSupport(points, *upper, v - above - 45, v - above);
+        const int lowerHits = localSupport(points, *lower, v + below, v + below + 45);
         // Distant pieces of a background stripe may extrapolate to a tilted
         // intersection. They must not interrupt the pre-entry baseline.
-        if (tilted && std::min(upperHits,lowerHits)<36) continue;
+        if ((tilted || wide) && std::min(upperHits,lowerHits)<36) continue;
         ++result.structuralCandidates;
         if (std::min(upperHits, lowerHits) < 22) {
             insufficientLocalSupport = true;
             continue;
         }
-        if (tilted && !clearTiltedJoint(stripeImage,options,*upper,*lower,v)) {
+        if ((tilted || wide) && !clearTiltedJoint(stripeImage,options,*upper,*lower,v,check,0,wide!=nullptr)) {
             insufficientLocalSupport = true;
             continue;
         }
@@ -591,12 +766,12 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
             result.lowerSlope = lower->slope;
         }
     }
-    if(result.point && options.endColumn && (std::abs(result.lowerSlope)<=.25 ||
+    if(result.point && options.endColumn && (wide || std::abs(result.lowerSlope)<=.25 ||
        (result.upperSlope*result.lowerSlope>0 && result.angleDeg<=24)) &&
        secondTurn(gray,*result.point,result.lowerSlope,options.minPeak))
         result.point.reset();
-    if (!result.point && options.endColumn) {
-        auto local=inclinedCorner(gray,stripeImage,options,points);
+    if (!result.point && options.endColumn && !wide) {
+        auto local=inclinedCorner(gray,stripeImage,options,points,check);
         if(local.point)result=std::move(local);
     }
     if (result.point) {
@@ -622,7 +797,111 @@ JointFit detectJoint(const cv::Mat &gray, const FitOptions &options)
         return result;
     }
     result.reason = insufficientLocalSupport ? "junction_local_support_missing" : "no_supported_two_branch_joint";
-    return tryBoxedFit(result);
+    return wide?result:tryBoxedFit(result);
+}
+}  // namespace
+
+namespace {
+std::optional<Line> segment(const std::vector<PixelPoint> &points,int start,int end)
+{
+    const auto at=[&](int row){
+        return std::lower_bound(points.begin(),points.end(),row,
+            [](const PixelPoint &p,int y){return p.v<y;});
+    };
+    const auto first=at(start),last=at(end);
+    if(last-first<(end-start)*3/4)return {};
+    auto line=fitLine(first,last);
+    if(!line || line->coverage<.82 || line->rmse>1.8)return {};
+    return line;
+}
+
+// Confirm both arms actually reach the proposed corner on the raw image.
+// Also reject crossings/T forks which continue through the intersection.
+bool connectedElbow(const cv::Mat &roi,double x,double y,double a,double b,double minPeak)
+{
+    const int side=a>0?1:-1;
+    const auto bright=[&](double u,double v){
+        int col=cvRound(u),row=cvRound(v);
+        if(col<3 || col+3>=roi.cols || row<0 || row>=roi.rows)return false;
+        auto p=roi.ptr<uchar>(row)+col;
+        return *std::max_element(p-3,p+4)>=minPeak;
+    };
+    int up=0,down=0,across=0,beyond=0;
+    for(int d=0;d<64;++d){
+        up+=bright(x-side*d,y-a*side*d);
+        down+=bright(x+b*d,y+d);
+        const int r=d+72;
+        across+=bright(x+side*r,y+a*side*r);
+        beyond+=bright(x-b*r,y-r);
+    }
+    return up>=56 && down>=56 && across<36 && beyond<36;
+}
+}
+
+JointFit crossAxisStart(const cv::Mat &gray,const FitOptions &box)
+{
+    JointFit result;
+    if(!box.endColumn || box.endColumn-box.firstColumn<155)return result;
+    const int top=std::max(0,box.firstRow-160),bottom=std::min(gray.rows,box.endRow+280);
+    const auto roi=gray.rowRange(top,bottom).colRange(box.firstColumn,box.endColumn);
+    if(roi.rows<210)return result;
+    // Horizontal arm is described as y(x), lower arm as x(y). This avoids
+    // measuring an almost horizontal band as a very wide row of glare.
+    cv::Mat transposed;
+    cv::transpose(roi,transposed);
+    WideProfile columns,rows;
+    stripeProfile(transposed,{0,roi.cols,0,box.minPeak,0,roi.rows},columns);
+    if(columns.points.size()<90)return result;
+    stripeProfile(roi,{0,roi.rows,0,box.minPeak,0,roi.cols},rows);
+    double best=1e9;
+    for(int x=60;x<=roi.cols-60;x+=24){
+        auto h=segment(columns.points,x-60,x+60);
+        if(!h || std::abs(h->slope)>.62)continue;
+        const int y=cvRound(h->slope*x+h->intercept);
+        auto l=segment(rows.points,y+115,y+265);
+        if(!l || std::abs(l->slope)>.45 || l->slope*box.lowerSlopeSign<0)continue;
+        double v=(h->intercept+h->slope*l->intercept)/(1-h->slope*l->slope);
+        double u=l->slope*v+l->intercept;
+        const int side=u>x?1:-1;
+        if(std::abs(u-x)<65 || std::abs(u-x)>230 || h->slope*side<-.035)continue;
+        // Refine away from the flare and the far end of the visible stripe.
+        const int center=cvRound(u)-side*123;
+        h=segment(columns.points,center-67,center+67);
+        l=segment(rows.points,cvRound(v)+62,cvRound(v)+242);
+        if(!h || !l || h->slope*side<-.035 || std::abs(h->slope)>.62 ||
+           std::abs(l->slope)>.45 || l->slope*box.lowerSlopeSign<0)continue;
+        const double a=h->slope,b=l->slope;
+        const double py=(h->intercept+a*l->intercept)/(1-a*b),px=b*py+l->intercept;
+        if(std::hypot(px-u,py-v)>9 || px<12 || px>=roi.cols-12 ||
+           py+top<box.firstRow || py+top>=box.endRow)continue;
+        if(!connectedElbow(roi,px,py,a,b,box.minPeak))continue;
+        if(result.point && std::hypot(result.point->u-px-box.firstColumn,result.point->v-py-top)>12){
+            result.point.reset();
+            result.reason="ambiguous_direction";
+            return result;
+        }
+        ++result.structuralCandidates;
+        const double error=h->rmse+l->rmse;
+        if(error>=best)continue;
+        best=error;
+        result.point=PixelPoint{roundPixels(px+box.firstColumn),roundPixels(py+top)};
+        result.reason="";
+        result.upperSlope=side/std::max(.001,std::abs(a));
+        result.lowerSlope=b;
+        result.angleDeg=std::abs(std::atan(result.upperSlope)-std::atan(b))*180/CV_PI;
+        result.maxFitRmse=std::max(h->rmse,l->rmse);
+        result.stripeRows=int(rows.points.size());
+        result.upperSupport=localSupport(columns.points,*h,center-67,center+66);
+        result.lowerSupport=localSupport(rows.points,*l,py+62,py+242);
+        result.samples.clear();
+        for(auto p:columns.points)
+            if(std::abs(p.v-center)<=67 && std::abs(h->residual(p))<=3)
+                result.samples.push_back({p.v+box.firstColumn,p.u+top});
+        for(auto p:rows.points)
+            if(p.v>=py+62 && p.v<=py+242 && std::abs(l->residual(p))<=3)
+                result.samples.push_back({p.u+box.firstColumn,p.v+top});
+    }
+    return result;
 }
 
 bool TrackGate::push(std::optional<PixelPoint> point, bool adjacent, double time)
@@ -680,8 +959,88 @@ TrackingSample AdaptiveTracker::missing(const FitOptions &box, bool adjacent, do
     return result;
 }
 
+namespace {
+// Robust local refit for short losses, using only pixels from this frame.
+// Each window excludes a different amount of glare around the old vertex.
+std::optional<Line> localArm(const std::vector<PixelPoint> &points,int start)
+{
+    std::vector<cv::Point2f> data;
+    for(auto p:points)if(p.v>=start && p.v<start+118)
+        data.emplace_back(float(p.v),float(p.u));
+    if(data.size()<90)return {};
+    cv::Vec4f ray;
+    cv::fitLine(data,ray,cv::DIST_HUBER,0,.001,.001);
+    if(std::abs(ray[0])<.5)return {};
+    const double slope=ray[1]/ray[0];
+    Line l{slope,ray[3]-slope*ray[2]};
+    int hits=0;
+    double sum=0;
+    for(auto p:data){
+        const double d=p.y-l.slope*p.x-l.intercept;
+        if(std::abs(d)<=2.5){++hits;sum+=d*d;}
+    }
+    if(hits<.8*data.size())return {};
+    l.rmse=std::sqrt(sum/hits);
+    l.coverage=double(hits)/data.size();
+    return l;
+}
+
+JointFit refitNear(const cv::Mat &gray,FitOptions box,PixelPoint hint)
+{
+    JointFit result;
+    const auto stripe=gray.colRange(box.firstColumn,box.endColumn);
+    const int row=cvRound(hint.v);
+    box.firstRow=std::max(box.firstRow,row-190);
+    box.endRow=std::min(box.endRow,row+191);
+    if(box.endRow-box.firstRow<270)return result;
+    WideProfile profile;
+    stripeProfile(stripe,box,profile);
+    const auto &points=profile.points;
+    std::vector<JointFit> fits;
+    for(int gap:{42,55,68,30,36}){
+        // Use the nearer pair only if the outer windows did not suffice.
+        if(gap==30 && fits.size()>=2)break;
+        const auto a=localArm(points,row-gap-118),b=localArm(points,row+gap);
+        if(!a || !b || b->slope*box.lowerSlopeSign<0 ||
+           std::abs(a->slope-b->slope)<.25)continue;
+        const double angle=std::abs(std::atan(a->slope)-std::atan(b->slope))*180/CV_PI;
+        if(angle<15 || angle>75)continue;
+        const double v=(b->intercept-a->intercept)/(a->slope-b->slope);
+        const double u=b->slope*v+b->intercept+box.firstColumn;
+        if(std::abs(u-hint.u)>12 || std::abs(v-hint.v)>12 ||
+           u<box.firstColumn+12 || u>=box.endColumn-12)continue;
+        RidgeCheck check;
+        check.mergeGrain=true;
+        if(!clearTiltedJoint(stripe,box,*a,*b,v,check,0,true))continue;
+        JointFit fit;
+        fit.point=PixelPoint{roundPixels(u),roundPixels(v)};
+        fit.reason="";
+        fit.upperSlope=a->slope;
+        fit.lowerSlope=b->slope;
+        fit.upperSupport=localSupport(points,*a,row-gap-118,row-gap-1);
+        fit.lowerSupport=localSupport(points,*b,row+gap,row+gap+117);
+        fit.stripeRows=int(points.size());
+        fit.maxFitRmse=std::max(a->rmse,b->rmse);
+        fit.angleDeg=angle;
+        if(forkBelow(gray,box,fit) || secondTurn(gray,*fit.point,b->slope,box.minPeak))continue;
+        for(auto p:points)
+            if(std::abs(p.v-row)>=gap && std::abs(p.v-row)<=gap+118 &&
+               std::abs((p.v<row?*a:*b).residual(p))<=3)
+                fit.samples.push_back({p.u+box.firstColumn,p.v});
+        fits.push_back(std::move(fit));
+    }
+    if(fits.size()<2)return result;
+    for(const auto &a:fits)for(const auto &b:fits)
+        if(std::hypot(a.point->u-b.point->u,a.point->v-b.point->v)>4)return result;
+    std::sort(fits.begin(),fits.end(),[](const JointFit &a,const JointFit &b){return a.point->v<b.point->v;});
+    result=std::move(fits[fits.size()/2]);
+    result.structuralCandidates=int(fits.size());
+    return result;
+}
+}
+
 TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi, bool adjacent, double seconds,
-                                     bool allowLocal)
+                                     bool allowLocal, std::optional<PixelPoint> startHint)
 {
     const auto start = std::chrono::steady_clock::now();
     TrackingSample result;
@@ -699,7 +1058,40 @@ TrackingSample AdaptiveTracker::push(const cv::Mat &image, const FitOptions &roi
         search.endRow = std::min(roi.endRow, center + 200);
         result.scope = "local";
     }
-    result.fit = detectJoint(image, search);
+    result.fit = detectJoint(image, search,!allowLocal);
+    if(!allowLocal && search.endColumn){
+        const auto veto=[](const JointFit &f){
+            return f.rejected || std::string_view(f.reason)=="ambiguous_direction";
+        };
+        const auto far=[&](const PixelPoint &p){
+            return startHint && std::hypot(p.u-startHint->u,p.v-startHint->v)>48;
+        };
+        if(result.fit.point && far(*result.fit.point)){
+            auto small=search;
+            small.firstRow=std::max(search.firstRow,cvRound(startHint->v)-200);
+            small.endRow=std::min(search.endRow,cvRound(startHint->v)+200);
+            auto retry=detectJoint(image,small,true);
+            if(retry.point && far(*retry.point)){
+                retry.point.reset();
+                retry.reason="uncertain_line";
+            }
+            result.fit=std::move(retry);
+            result.scope="retry";
+        }
+        if(!result.fit.point && !veto(result.fit)){
+            if(startHint){
+                auto retry=refitNear(image,search,*startHint);
+                if(retry.point){result.fit=std::move(retry);result.scope="retry";}
+            }
+            if(!result.fit.point){
+                auto elbow=crossAxisStart(image,search);
+                if(elbow.point && !far(*elbow.point)){
+                    result.fit=std::move(elbow);
+                    result.scope="retry";
+                }
+            }
+        }
+    }
     const auto &p = result.fit.point;
     if (local && (!p || std::abs(p->u - anchor->u) > 8 || std::abs(p->v - anchor->v) > 8)) {
         search = roi;
@@ -837,6 +1229,48 @@ EntryResult EntryDetector::result() const
     return current;
 }
 
+// A small step is meaningful only against a quiet baseline. Require both
+// coordinates to move, then three further measurements on the new side.
+// A lost frame, a slow drift or one isolated spike must not create an entry.
+bool AutoEntryDetector::smallShift(const Observation &frame)
+{
+    constexpr int reference=5;
+    if(!frame.point){
+        shiftHistory.clear();
+        return false;
+    }
+    shiftHistory.push_back(frame);
+    if(shiftHistory.size()>reference+confirmationFrames)shiftHistory.pop_front();
+    if(shiftHistory.size()<reference+confirmationFrames)return false;
+    std::vector<double> us,vs;
+    for(int i=0;i<reference;++i){
+        us.push_back(shiftHistory[i].point->u);
+        vs.push_back(shiftHistory[i].point->v);
+    }
+    const double u=median(us),v=median(vs);
+    for(auto &x:us)x=std::abs(x-u);
+    for(auto &y:vs)y=std::abs(y-v);
+    if(*std::max_element(us.begin(),us.end())>1 ||
+       *std::max_element(vs.begin(),vs.end())>2)return false;
+    const double noiseU=median(us),noiseV=median(vs);
+    const auto &first=shiftHistory[reference];
+    const double du=first.point->u-u,dv=first.point->v-v;
+    if(std::abs(du)<std::max(.5,4*noiseU) || std::abs(du)>6 ||
+       std::abs(dv)<std::max(2.,4*noiseV) || std::abs(dv)>=12)return false;
+    double low=16,high=0;
+    for(int i=reference+1;i<reference+confirmationFrames;++i){
+        const auto &p=*shiftHistory[i].point;
+        const double x=(p.u-u)*(du>0?1:-1),y=(p.v-v)*(dv>0?1:-1);
+        if(x<std::max(.65,6*noiseU) || x>8 || y<std::max(4.,6*noiseV) || y>=12 ||
+           std::abs(x-std::abs(du))>3 || y<std::abs(dv)-2)return false;
+        low=std::min(low,y);
+        high=std::max(high,y);
+    }
+    if(high-low>5)return false;
+    outcome={EntryStatus::Confirmed,first,frame.sequence,v,frame.arrivalSeconds,ready,EntryMode::Shift};
+    return true;
+}
+
 bool AutoEntryDetector::push(const Observation &frame, bool backgroundStripe)
 {
     if (ended)
@@ -878,6 +1312,7 @@ bool AutoEntryDetector::push(const Observation &frame, bool backgroundStripe)
         const bool locked = outcome.mode == EntryMode::Shift || shift.hasBaseline();
         outcome = shift.result();
         outcome.mode = locked ? EntryMode::Shift : EntryMode::Pending;
+        if(!ended)ended=smallShift(frame);
         return ended;
     }
     if (!frame.point) {
