@@ -24,7 +24,7 @@ struct Scan {
     Mode mode=Inspect;
     std::optional<P> truth;
     bool demo=false;
-    int reviewIndex=0; // saved decision frame for the initial replay view only
+    int reviewIndex=0; // saved replay hint; validate against profiles before retaining a decision
 };
 struct Result {
     QString kind="unknown",message;
@@ -36,6 +36,7 @@ struct Result {
     struct Pick { int index; P point; bool recovered; };
     std::vector<Pick> selected;
     int confirmationIndex=0;
+    int evidenceCount=0; // Nonzero only for a revalidated historical decision.
 };
 Mode selectMode(int selection,const QJsonObject &seam);
 std::vector<cv::Point2d> ridges(const cv::Mat &gray,const weld::FitOptions &roi);

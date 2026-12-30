@@ -90,6 +90,28 @@ void checkCorners(){
     check(summary["last_stable_index"].toInt()==33&&summary["last_selected_index"].toInt()==34&&
           summary["confirmation_index"].toInt()==37,"separate original, recovered and confirmation frames");
     check(!analyze(grazing,36).end,"two transverse slices insufficient");
+    // A recorded confirmation must remain reviewable after its evidence
+    // scrolls out of the live window, but cannot manufacture a new point.
+    auto replay=grazing;
+    replay.reviewIndex=end.confirmationIndex;
+    for(int i=38;i<=220;++i){
+        Slice tail;tail.index=i;tail.id=i;tail.issue="no pose";
+        replay.frames.push_back(tail);
+    }
+    check(!analyze(replay,36).end&&!analyze(replay,37).evidenceCount,"replay lookahead");
+    for(int i:{38,160,161,220}){
+        auto held=analyze(replay,i);
+        auto json=report(replay,held,i);
+        check(held.end&&held.evidenceCount==37&&cv::norm(*held.end-*end.end)<1.e-6&&
+              json["historical_review"].toBool()&&json["through_index"].toInt()==i&&
+              json["confirmation_index"].toInt()==37&&json["analysis_only"].toBool()&&
+              !json["motion_control"].toBool(),"historical T review and export");
+    }
+    replay.reviewIndex=38;
+    check(!analyze(replay).end,"incorrect review hint");
+    replay.reviewIndex=37;
+    replay.frames[35].points.clear();
+    check(!analyze(replay).end,"stale review without evidence");
     grazing.frames[35].issue="missing pose";
     check(!analyze(grazing).end,"do not bridge lost pose at T endpoint");
     out<<"T seam: 30 shape/step cases, short arm, transverse sweep and interruption passed"<<Qt::endl;

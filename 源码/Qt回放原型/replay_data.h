@@ -67,6 +67,8 @@ class ReplayCoordinates {
         qint64 target=0,arrival=0;
         // Only for offline profile reconstruction when no measured point was recorded.
         alignment::Anchor anchor{};
+        bool rejectedClock=false;
+        bool conflictingTargets=false;
         quint64 tick=0,hz=0;
         int userIndex=-1;
     };

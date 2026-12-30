@@ -210,7 +210,27 @@ Result analyze(const Scan &scan,int through){
     int end=through<0?int(scan.frames.size()):std::min(through,int(scan.frames.size()));
     int begin=std::max(0,end-160);
     if(end<=begin)return finish("等待扫描轮廓");
-    if(scan.mode==SeamLine)return analyzeSeamLine(scan,begin,end);
+    if(scan.mode==SeamLine){
+        // Monitor freezes its evidence window but continues writing profiles.
+        // A saved index is only a hint: never reuse the stored XYZ. Recompute
+        // the same 160-frame window, bounded by the current playback prefix.
+        if(scan.reviewIndex>0&&scan.reviewIndex<scan.frames[end-1].index){
+            const auto stop=scan.frames.begin()+end;
+            const auto it=std::lower_bound(scan.frames.begin(),stop,scan.reviewIndex,
+                [](const Slice &s,int index){return s.index<index;});
+            if(it!=stop&&it->index==scan.reviewIndex){
+                const int count=int(it-scan.frames.begin())+1;
+                const int start=std::max(0,count-160);
+                auto held=analyzeSeamLine(scan,start,count);
+                if(held.end&&held.confirmationIndex==scan.reviewIndex){
+                    held.evidenceCount=count;
+                    held.message+=QString(" · 回看第 %1 帧判定").arg(scan.reviewIndex);
+                    return held;
+                }
+            }
+        }
+        return analyzeSeamLine(scan,begin,end);
+    }
     Points anchors;
     int last=-1;
     for(int i=begin;i<end;i++){
@@ -336,6 +356,7 @@ QJsonObject report(const Scan &s,const Result &r,int through){
     return {{"source",s.source},{"simulated",s.demo},{"frame",s.frame},{"mode",int(s.mode)},
         {"line_picks",selected},{"confirmation_index",r.confirmationIndex?QJsonValue(r.confirmationIndex):QJsonValue()},
         {"status",r.kind},{"summary",r.message},{"analysis_only",true},{"motion_control",false},
+        {"historical_review",r.evidenceCount>0},
         {"through_index",through},{"last_stable_index",stableIndex},{"last_stable_mm",asJson(stable)},
         {"last_selected_index",r.lastIndex},{"last_selected_mm",asJson(r.last)},
         {"wall_intersection_mm",asJson(r.wall)},{"candidate_mm",asJson(r.end)},

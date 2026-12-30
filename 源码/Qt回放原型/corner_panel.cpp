@@ -30,11 +30,12 @@ public:
                 scan&&!scan->error.isEmpty()?scan->error:"等待轮廓");return;
         }
         const auto &r=result;
-        const int begin=std::max(0,count-160);
+        const int shown=r.evidenceCount?r.evidenceCount:count;
+        const int begin=std::max(0,shown-160);
         P origin{};
         if(r.wall)origin=*r.wall;
         else if(r.last)origin=*r.last;
-        else for(int i=begin;i<count;i++)if(!scan->frames[i].points.empty()){origin=scan->frames[i].points.front();break;}
+        else for(int i=begin;i<shown;i++)if(!scan->frames[i].points.empty()){origin=scan->frames[i].points.front();break;}
         const bool basis=cv::norm(r.along)>.9;
         auto view=[&](P p){
             p-=origin;
@@ -44,7 +45,7 @@ public:
         };
         double xmin=0,xmax=0,ymin=0,ymax=0;
         int points=0;
-        for(int i=begin;i<count;i++)for(auto p:scan->frames[i].points){
+        for(int i=begin;i<shown;i++)for(auto p:scan->frames[i].points){
             if(cv::norm(p-origin)>65)continue;
             auto a=view(p);++points;
             xmin=std::min(xmin,a.x());xmax=std::max(xmax,a.x());
@@ -60,17 +61,17 @@ public:
             auto side=r.lateral-r.along*(r.normal.dot(r.lateral)/r.normal.dot(r.along));
             auto up=r.up-r.along*(r.normal.dot(r.up)/r.normal.dot(r.along));
             int sign=0;
-            for(int i=begin;i<count;++i)for(auto p:scan->frames[i].points)sign+=(p-origin).dot(side)>1?1:(p-origin).dot(side)<-1?-1:0;
+            for(int i=begin;i<shown;++i)for(auto p:scan->frames[i].points)sign+=(p-origin).dot(side)>1?1:(p-origin).dot(side)<-1?-1:0;
             side*=sign<0?-16.:16.;up*=16;
             poly({origin,origin+side,origin+side+up,origin+up},QColor(47,174,160,35));
         }
         g.setBrush(Qt::NoBrush);
         QPolygonF regular,face,current;
-        for(int i=begin;i<count;i++){
+        for(int i=begin;i<shown;i++){
             auto &frame=scan->frames[i];
             for(auto p:frame.points){
                 if(cv::norm(p-origin)>65)continue;
-                if(i==count-1)current<<screen(p);
+                if(i==shown-1)current<<screen(p);
                 else if(r.wall&&std::abs((p-origin).dot(r.normal))<.45)face<<screen(p);
                 else regular<<screen(p);
             }
@@ -81,7 +82,7 @@ public:
         if(r.wall&&r.last){
             g.setPen(QPen(QColor("#ecf6fa"),1.5,Qt::DashLine));g.drawLine(screen(*r.last),screen(*r.wall));
         }
-        for(int i=begin;i<count;i++)if(scan->frames[i].joint){
+        for(int i=begin;i<shown;i++)if(scan->frames[i].joint){
             g.setPen(QPen(scan->mode==SeamLine?QColor("#83909f"):QColor("#eef9ff"),4,Qt::SolidLine,Qt::RoundCap));g.drawPoint(screen(*scan->frames[i].joint));
         }
         for(const auto &pick:r.selected){
@@ -97,7 +98,9 @@ public:
         marker(r.last,!r.selected.empty()&&r.selected.back().recovered?QColor("#78f2b3"):Qt::white,5);
         marker(r.wall,QColor("#54d9c1"),8);marker(r.end,QColor("#ff8967"),12);
         g.setPen(QColor("#c6dce5"));
-        g.drawText(16,26,points?QString("近端 %1 帧   /   %2 点   ·   拖动旋转，滚轮缩放").arg(count-begin).arg(points):"无有效三维轮廓");
+        const auto caption=r.evidenceCount?QString("判定依据 · 截至第 %1 帧 · %2 点").arg(r.confirmationIndex).arg(points):
+            QString("近端 %1 帧   /   %2 点   ·   拖动旋转，滚轮缩放").arg(shown-begin).arg(points);
+        g.drawText(16,26,points?caption:"无有效三维轮廓");
         g.drawText(16,height()-16,scan->mode==SeamLine?"灰 原折点   白 选中   绿 轮廓补选   橙 孔边   红 候选":
             width()<530?"白 折点   黄 光条   青 端板   橙 孔边   红 终点候选":
             "白色  折点   ·   黄色  当前光条   ·   青色  端板   ·   橙色  孔边   ·   红圈  终点候选");
@@ -191,6 +194,7 @@ void review(QWidget *parent,const QString &folder){
         if(r.estimated)diag+=QString("\n其中 %1 帧按收帧时刻估算").arg(r.estimated);
         if(n&&!scan.frames[n-1].issue.isEmpty())diag+="\n当前帧 · "+scan.frames[n-1].issue;
         if(r.end&&scan.truth)diag+=QString("\n与模拟真值相差 %1 mm").arg(cv::norm(*r.end-*scan.truth),0,'f',3);
+        if(r.evidenceCount)diag+=QString("\n播放第 %1 帧 · 左图为历史判定依据").arg(scan.frames[n-1].index);
         stats.setText(diag);
     };
     auto display=[&](Scan input){
