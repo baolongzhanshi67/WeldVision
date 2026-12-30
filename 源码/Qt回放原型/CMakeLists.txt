@@ -14,6 +14,7 @@ set(GALAXY_SHARED "${CMAKE_CURRENT_SOURCE_DIR}/../C++练习/大恒SDK共用")
 
 add_executable(WeldReplay WIN32
     main.cpp
+    trace_view.cpp
     replay_data.cpp
     weld_start.cpp
     laser_regions.cpp

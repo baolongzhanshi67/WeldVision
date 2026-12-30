@@ -1,4 +1,5 @@
 #include "replay_data.h"
+#include "replay_trace.h"
 #include "plane_fit.h"
 #include "split_plane.h"
 #include "intrinsic_fit.h"
@@ -1010,6 +1011,34 @@ static void checkStartRecordings(const QDir &root)
     }
 }
 
+static void checkTrace()
+{
+    using namespace trace;
+    std::vector<Sample> rows(24);
+    for(int i=0;i<int(rows.size());++i){
+        auto &r=rows[i];
+        r.frame=i+1;r.id=(65530+i)%65535+1;
+        r.measure.userIndex=2;
+        r.measure.user=ScanPosition{.2*i+.01*i*i,2,3};
+        r.measure.camera=ScanPosition{double(i),0,0};
+    }
+    const auto good=analyze(rows,2,false,0);
+    require(good.valid==24&&good.jumps.empty()&&good.breaks.empty(),"trace acceleration / counter wrap");
+    rows[10].measure.user->z+=24;
+    auto suspect=analyze(rows,2,false,0);
+    require(suspect.jumps==std::vector<int>{10}&&suspect.marks[10].spike,"trace single frame jump");
+    require(analyze(rows,2,false,25).jumps.empty()&&analyze(rows,Camera,false,0).jumps.empty(),"trace threshold / frame of reference");
+    rows[10].preview=true;
+    auto filtered=analyze(rows,2,true,0);
+    require(filtered.valid==23&&filtered.jumps.empty()&&filtered.marks[11].step<0,"trace preview exclusion");
+    rows[10].measure.userIndex=3;
+    rows[14].measure.user.reset();
+    for(int i=18;i<int(rows.size());++i)++rows[i].id;
+    auto gaps=analyze(rows,2,false,0);
+    require(gaps.valid==22&&gaps.breaks==std::vector<int>{10,14,18}&&gaps.jumps.empty()&&
+        gaps.marks[11].step<0&&gaps.marks[15].step<0&&gaps.marks[18].step<0,"trace gaps / user separation");
+}
+
 void checkPlanning();
 int main(int argc, char **argv)
 {
@@ -1039,6 +1068,8 @@ int main(int argc, char **argv)
     }
     using namespace weld;
     checkSmallEntry();
+    checkTrace();
+    log << "Replay trace: spike, gaps, frame wrap and coordinate isolation OK" << Qt::endl;
     testDoubleBend();
     log << "Double bend: plate edge, two directions, three scales, manual and auto OK" << Qt::endl;
     testTiltedStripe();

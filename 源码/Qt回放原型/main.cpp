@@ -1,4 +1,5 @@
 #include "replay_data.h"
+#include "trace_view.h"
 #include "run_log.h"
 #include "live_panel.h"
 #include "tracking_report.h"
@@ -149,14 +150,18 @@ public:
         }
         for(int i=1;i<=3;++i)numbers->setColumnStretch(i,1);
         imageArea->addLayout(numbers);
-        connect(&coordChoice,&QComboBox::currentIndexChanged,this,[this]{showCoordinates();});
+        coordChoice.setObjectName("replaySource");
+        connect(&coordChoice,&QComboBox::currentIndexChanged,this,[this]{
+            if(traceToggle.isChecked())refreshTrace();
+            else showCoordinates();
+        });
         showCoordinates();
         split->addWidget(panel);
         auto *sidebar = new QWidget;
         sidebar->setMinimumWidth(425);
-        layout = new QVBoxLayout(sidebar);
-        layout->setContentsMargins(6,0,0,0);
-        layout->setSpacing(6);
+        auto *outer = new QVBoxLayout(sidebar);
+        outer->setContentsMargins(6,0,0,0);
+        outer->setSpacing(6);
         split->addWidget(sidebar);
         split->setStretchFactor(0,3);
         split->setStretchFactor(1,2);
@@ -190,8 +195,31 @@ public:
         reportAction->setEnabled(false);
         simulateAction->setEnabled(false);
         connect(&history,&QPushButton::clicked,this,[this]{ chooseHistory(); });
-        layout->addLayout(sources);
-        layout->addWidget(&folderField);
+        traceToggle.setText("三维折点");
+        traceToggle.setObjectName("traceToggle");
+        traceToggle.setCheckable(true);
+        traceToggle.setEnabled(false);
+        traceToggle.setToolTip("按坐标查看整组折点，点击疑似跳点回看原图");
+        sources->addWidget(&traceToggle);
+        outer->addLayout(sources);
+        outer->addWidget(&folderField);
+        auto *pages=new QStackedWidget;
+        auto *list=new QWidget;
+        auto *layout=new QVBoxLayout(list);
+        layout->setContentsMargins(0,0,0,0);
+        pages->addWidget(list);
+        pages->addWidget(&traceView);
+        outer->addWidget(pages,1);
+        traceView.seek=[this](int row){
+            stopPlayback();
+            if(row>=0&&row<table.rowCount())table.selectRow(row);
+        };
+        connect(&traceToggle,&QPushButton::toggled,this,[this,pages](bool on){
+            stopPlayback();
+            traceToggle.setText(on?"逐帧列表":"三维折点");
+            pages->setCurrentIndex(on?1:0);
+            refreshTrace();
+        });
         startControls.hide();
 
         auto controls = new QGridLayout(&startControls);
@@ -312,7 +340,7 @@ public:
         layout->addWidget(&table,1);
         caption.setWordWrap(true);
         caption.setTextInteractionFlags(Qt::TextSelectableByMouse);
-        layout->addWidget(&caption);
+        outer->addWidget(&caption);
         setStyleSheet(R"(
             QWidget { font: 14px "Microsoft YaHei UI"; color: #20313d; }
 
@@ -321,6 +349,8 @@ public:
             QPushButton, QLineEdit, QSpinBox, QComboBox { min-height: 24px; padding: 2px 7px; }
             QPushButton#runButton { background: #12665d; color: white; border-radius: 4px; padding: 4px 14px; }
             QPushButton#runButton:disabled { background: #c4d3d2; color: #344c4b; }
+            QPushButton#traceToggle:enabled { background: #12665d; color: white; border-radius: 4px; padding: 3px 9px; }
+            QPushButton#traceToggle:hover { background: #218274; }
             QTableWidget { background: white; alternate-background-color: #eef4f8; }
             QTableWidget::item:selected { color: white; background: #28786e; }
         )");
@@ -413,6 +443,8 @@ private:
     {
         if (busy) stopPlayback();
         transport.setEnabled(!busy);
+        traceToggle.setEnabled(!busy&&recordedResults&&!originalRows.isEmpty()&&!tableResults.isEmpty());
+        traceView.setEnabled(!busy);
         play.setEnabled(!busy && tableResults.size()>1);
         strip.setEnabled(!busy && tableResults.size()>1);
         openButton.setEnabled(!busy);
@@ -447,6 +479,8 @@ private:
 
             log->add("实验回放", "加载 " + QDir::toNativeSeparators(folder));
             refreshTimer.stop();
+            traceToggle.setChecked(false);
+            traceView.load({},coords,0);
             activeFolder = folder;
             frames = std::move(sourceFrames);
             recordedResults = showRecordedResults;
@@ -977,12 +1011,27 @@ private:
         }
         table.selectRow(selectedRow);
         table.blockSignals(false);
-        updatePreview();
+        if(tableResults.isEmpty())traceToggle.setChecked(false);
+        traceToggle.setEnabled(recordedResults&&!originalRows.isEmpty()&&!tableResults.isEmpty()&&table.isEnabled());
+        if(traceToggle.isChecked())refreshTrace();
+        else updatePreview();
         if (auto *item = table.item(selectedRow, 0))
             table.scrollToItem(item, QAbstractItemView::PositionAtCenter);
     }
 
     ReplayCoordinates coords;
+    QPushButton traceToggle;
+    TraceView traceView;
+    void refreshTrace(){
+        const bool on=traceToggle.isChecked();
+        if(on)traceView.load(tableResults,coords,coordChoice.currentIndex());
+        QJsonArray display;
+        if(on&&!coordChoice.currentIndex()){
+            for(const auto &item:tableResults)display.append(coords.originalFor(item.toObject()));
+        }else display=tableResults;
+        {QSignalBlocker guard(&strip);strip.setFrames(display,true);}
+        updatePreview();
+    }
     QComboBox coordChoice;
     QLabel coordInfo;
     std::array<QLabel,16> coordCells;
@@ -1017,8 +1066,13 @@ private:
             QSignalBlocker blocker(&strip);
             strip.setValue(current);
         }
-        const auto row = tableResults[current].toObject();
+        if(traceToggle.isChecked())traceView.select(current);
+        auto row = tableResults[current].toObject();
         const int number = row["pair"].toInt();
+        if(traceToggle.isChecked()&&!coordChoice.currentIndex()){
+            row=coords.originalFor(row);
+            if(row.isEmpty())row["reason"]="无匹配记录";
+        }
         const QString file = paths.value(number);
         const bool hasPoint = hasPixelPoint(row);
         preview.showFrame(file, {row["u"].toDouble(), row["v"].toDouble()}, hasPoint);
@@ -1029,7 +1083,7 @@ private:
                 : recordedStatus(row);
             const QString image = preview.currentImage().isNull() ? "本帧原图不可用" : QFileInfo(file).fileName();
             caption.setText(QString("第 %1 帧  ·  %2  ·  %3").arg(number).arg(detail, image));
-            if(!traces.isHidden() && traces.isChecked() && !box.isEmpty() && !preview.currentImage().isNull()) {
+            if(!traceToggle.isChecked() && !traces.isHidden() && traces.isChecked() && !box.isEmpty() && !preview.currentImage().isNull()) {
                 const auto gray=preview.currentImage().convertToFormat(QImage::Format_Grayscale8);
                 const weld::FitOptions opt{row["top"].toInt(box.y()),row["bottom"].toInt(box.bottom()+1),row["search_sign"].toInt(),threshold.value(),row["left"].toInt(box.x()),row["right"].toInt(box.right()+1)};
                 const QRect area(opt.firstColumn,opt.firstRow,opt.endColumn-opt.firstColumn,opt.endRow-opt.firstRow);
@@ -1102,7 +1156,6 @@ private:
         log->add("实验回放", text, level);
     }
 
-    QVBoxLayout *layout;
     QLineEdit folderField;
     QWidget startControls, transport;
     QPushButton openButton, runButton, play, nextMiss, jumpEntry;

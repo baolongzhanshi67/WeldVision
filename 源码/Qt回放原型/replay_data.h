@@ -82,4 +82,9 @@ class ReplayCoordinates {
 public:
     void load(const QString &folder,const QJsonObject &details,const QJsonArray &rows,CalibrationParts current);
     ReplayMeasurement at(const QJsonObject &row,int choice) const;
+    QJsonObject originalFor(const QJsonObject &row) const {
+        auto it=frames.constFind(row["pair"].toInt());
+        if(it==frames.cend()||it->original["device_id"]!=row["device_id"])return {};
+        return it->original;
+    }
 };
