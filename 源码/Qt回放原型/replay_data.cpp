@@ -167,7 +167,10 @@ QString entryMessage(const weld::EntryResult &entry)
 {
     switch (entry.status) {
     case weld::EntryStatus::Discontinuous: return "帧号或时间不连续，请保持连续采集并重新扫描。";
-    case weld::EntryStatus::InsufficientInitialBaseline: return "初始参照不足。请先保持条纹清晰、位置稳定，再扫过起点。";
+    case weld::EntryStatus::InsufficientInitialBaseline:
+        if (entry.mode == weld::EntryMode::Shift)
+            return "已有参照因连续未检出折点而失效，尚未重新建立。请复查中断前后的光条。";
+        return "初始参照不足。请先保持条纹清晰、位置稳定，再扫过起点。";
     case weld::EntryStatus::NoObservedTransition:
         return entry.mode == weld::EntryMode::Shift ? "已有折点，但未检测到足够的位置变化。" : "有条纹，但未见折点出现。请检查选区和扫描范围。";
     case weld::EntryStatus::TransitionNotConfirmed: return "变化后未连续稳定，请核对跳点、遮挡或窗口结束位置。";
@@ -176,11 +179,27 @@ QString entryMessage(const weld::EntryResult &entry)
     }
 }
 
-weld::EntryResult replayStart(const QJsonArray &rows)
+QString startContinuityIssue(const QJsonObject &previous, const QJsonObject &row)
+{
+    const auto a = previous["device_id"].toInteger(), b = row["device_id"].toInteger();
+    const auto dt = row["arrival_s"].toDouble() - previous["arrival_s"].toDouble();
+    if (row["pair"].toInteger() - previous["pair"].toInteger() != 1)
+        return "记录序号不连续";
+    if (!((b > a && b - a == 1) || (a == 65535 && b == 1)))
+        return "相机帧号不连续";
+    if (dt <= 0) return "收帧时刻未递增";
+    if (dt > .35) return "收帧间隔超过 350 ms";
+    return {};
+}
+
+weld::EntryResult replayStart(const QJsonArray &rows, int *interruption)
 {
     weld::AutoEntryDetector detector;
+    int lost = -1, lastPoint = -1, i = -1;
+    if (interruption) *interruption = -1;
     qint64 lastId = -1;
     for (const auto &value : rows) {
+        ++i;
         const auto row = value.toObject();
         const auto id = row["device_id"].toInteger();
         const int index = row["pair"].toInt();
@@ -189,10 +208,20 @@ weld::EntryResult replayStart(const QJsonArray &rows)
         std::optional<weld::PixelPoint> point;
         if (row["u"].isDouble() && row["v"].isDouble())
             point = weld::PixelPoint{row["u"].toDouble(), row["v"].toDouble()};
-        if (detector.push({adjacent ? index : -1, row["arrival_s"].toDouble(), point},
-                          row["reason"].toString() == "no_supported_two_branch_joint"))
-            break;
+        if (point) lastPoint = i;
+        const bool done = detector.push({adjacent ? index : -1, row["arrival_s"].toDouble(), point},
+                                        row["reason"].toString() == "no_supported_two_branch_joint");
+        // Observe the detector's own reset. A later valid reference supersedes it.
+        const auto state = detector.result();
+        if (state.mode == weld::EntryMode::Shift &&
+            state.status == weld::EntryStatus::InsufficientInitialBaseline) {
+            if (lost < 0) lost = lastPoint + 1;
+        } else {
+            lost = state.status == weld::EntryStatus::Discontinuous ? i : -1;
+        }
+        if (done) break;
     }
+    if (interruption) *interruption = lost;
     return detector.result();
 }
 

@@ -27,7 +27,9 @@ QString recordedAnalysisPath(const QString &folder);
 QJsonArray loadRecordedAnalysis(const QString &fileName);
 QString entryModeLabel(weld::EntryMode mode);
 QString entryMessage(const weld::EntryResult &entry);
-weld::EntryResult replayStart(const QJsonArray &rows);
+// Zero-based row where the current reference was lost, or continuity broke.
+weld::EntryResult replayStart(const QJsonArray &rows, int *interruption = nullptr);
+QString startContinuityIssue(const QJsonObject &previous, const QJsonObject &row);
 int recordedDirection(const QString &folder);
 QJsonArray refitRecording(const QString &folder, const std::vector<RecordedFrame> &frames, int direction, double threshold = 0);
 QJsonArray analyzeTracks(const std::vector<RecordedFrame> &frames, const weld::FitOptions &options,

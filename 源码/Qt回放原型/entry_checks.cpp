@@ -1003,8 +1003,11 @@ static void checkStartRecordings(const QDir &root)
         require(frames.size()==50 && !box.isEmpty(),"start replay inputs");
         const FitOptions seed{box.top(),box.bottom()+1,0,24,box.left(),box.right()+1};
         const auto rows=analyzeTracks(frames,seed,true);
-        const auto entry=replayStart(rows);
+        int interruption = -1;
+        const auto entry=replayStart(rows, &interruption);
         const bool flat=QString(stamp)=="155807",slow=QString(stamp)=="160800";
+        require(interruption == (flat ? 35 : -1), "wrong loss row");
+        if (flat) require(entryMessage(entry).contains("已有参照"), "lost reference mislabeled");
         const int onset=flat?0:slow?16:15;
         int visible=0;
         double maxJump=0;
@@ -1224,6 +1227,33 @@ int main(int argc, char **argv)
         return d.result();
     };
     const auto entered = test(".....+++");
+    require(entryMessage(test("+++...")).contains("已有参照") &&
+            entryMessage(test("++...")).contains("初始参照不足"), "initial vs lost reference");
+    {
+        QJsonArray rows;
+        int interruption = -1;
+        for (int i=0; i<10; ++i) {
+            QJsonObject row{{"pair",30+i},{"device_id",i==0?65535:i},{"arrival_s",.1*i}};
+            if (i<3 || i>=7) {row["u"]=10; row["v"]=20;}
+            if (i) require(startContinuityIssue(rows.last().toObject(),row).isEmpty(),"device wrap");
+            rows.append(row);
+            const auto current = replayStart(rows, &interruption);
+            require(!current.candidate && interruption == (i>=5 && i<9 ? 3 : -1),"reference reset and rearm");
+        }
+        const auto prior = rows.last().toObject();
+        for (const auto &key : {"pair","device_id","arrival_s"}) {
+            auto bad = prior;
+            bad["pair"]=40; bad["device_id"]=10; bad["arrival_s"]=1.;
+            bad[key]=prior[key];
+            auto interrupted = rows;
+            interrupted.append(bad);
+            require(!startContinuityIssue(prior,bad).isEmpty() &&
+                    replayStart(interrupted,&interruption).status==EntryStatus::Discontinuous &&
+                    interruption==10,"stream interruption overrides loss");
+        }
+        QJsonObject late{{"pair",40},{"device_id",10},{"arrival_s",1.3}};
+        require(startContinuityIssue(prior,late).contains("350 ms"),"long interval");
+    }
     require(entered.mode==EntryMode::Appearance && entered.confirmationSequence==8,"appearance");
     for(auto pattern:{"+++^^^","+++vvv","+++..^^^"}){
         const auto moved=test(pattern);

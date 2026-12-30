@@ -723,11 +723,30 @@ private:
     void summarizeScan()
     {
         entryRow = stableRow = -1;
-        const auto entry = replayStart(tableResults);
+        int interruption = -1;
+        const auto entry = replayStart(tableResults, &interruption);
         jumpEntry.setEnabled(entry.candidate.has_value());
         const QString prefix = "前 5 秒离线分析（不计处理耗时） · " + entryModeLabel(entry.mode) + "　";
+        const auto describeBreak = [this](int i) {
+            const auto row = tableResults[i].toObject();
+            const auto frame = row["pair"].toInt();
+            const auto issue = i > 0 ? startContinuityIssue(tableResults[i-1].toObject(), row) : QString();
+            if (!issue.isEmpty()) return QString("第 %1 帧%2。").arg(frame).arg(issue);
+            if (hasPixelPoint(row)) return QString("请核对第 %1 帧。").arg(frame);
+            int last = i;
+            while (last + 1 < tableResults.size()) {
+                const auto next = tableResults[last+1].toObject();
+                if (hasPixelPoint(next) || !startContinuityIssue(tableResults[last].toObject(), next).isEmpty())
+                    break;
+                ++last;
+            }
+            const auto range = last == i ? QString::number(frame) :
+                QString("%1–%2").arg(frame).arg(tableResults[last].toObject()["pair"].toInt());
+            return QString("第 %1 帧未检出折点，首帧%2。").arg(range, recordedStatus(row));
+        };
         if (!entry.candidate) {
-            analysis.setText(prefix + entryMessage(entry));
+            analysis.setText(prefix + entryMessage(entry) +
+                             (interruption >= 0 ? describeBreak(interruption) : QString()));
             return;
         }
         for (int i=0; i<tableResults.size(); ++i) {
@@ -743,10 +762,7 @@ private:
         int lastGood = stableRow;
         for (int i = stableRow + 1; i < tableResults.size(); ++i) {
             const auto prev = tableResults[i-1].toObject(), row = tableResults[i].toObject();
-            const auto id = row["device_id"].toInteger(), previous = prev["device_id"].toInteger();
-            const auto dt = row["arrival_s"].toDouble() - prev["arrival_s"].toDouble();
-            if (!hasPixelPoint(row) || dt <= 0 || dt > 0.35 || row["pair"].toInt() != prev["pair"].toInt() + 1 ||
-                !((id > previous && id - previous == 1) || (previous == 65535 && id == 1)))
+            if (!hasPixelPoint(row) || !startContinuityIssue(prev, row).isEmpty())
                 break;
             lastGood = i;
         }
@@ -754,7 +770,7 @@ private:
             .arg(entry.candidate->sequence).arg(entry.confirmationSequence).arg(entry.recordedConfirmationSeconds, 0, 'f', 3)
             .arg(tableResults[lastGood].toObject()["pair"].toInt()).arg(lastGood-entryRow+1);
         if (lastGood+1 < tableResults.size())
-            detail += QString("到第 %1 帧时出现中断，需核实是否已离开焊缝。").arg(tableResults[lastGood+1].toObject()["pair"].toInt());
+            detail += describeBreak(lastGood + 1);
         analysis.setText(prefix + detail);
         log->add("实验回放", detail);
     }
