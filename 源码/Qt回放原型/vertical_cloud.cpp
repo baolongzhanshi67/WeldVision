@@ -130,8 +130,13 @@ struct Strip {
     }
 };
 struct Slice {Strip sides[2];};
+struct Coverage {
+    bool angleOk=false,axisOk=false;
+    int bins=0,fit=0,missingCorner=0,single=0,longest=0;
+};
 struct Candidate {
     Plane a,b;Point axis,origin;double angle=0;
+    Coverage coverage;
     std::vector<Section> rows;
     int valid=0,segments=0;
 };
@@ -139,9 +144,11 @@ Candidate sections(const Points &points,Plane a,Plane b){
     Candidate out{};
     const double cosine=a.n.dot(b.n);
     if(std::abs(cosine)>.423)return out; // 65..115 degrees
+    out.coverage.angleOk=true;
     Point axis=a.n.cross(b.n);axis/=cv::norm(axis);
     if(axis[2]<0)axis=-axis;
     if(axis[2]<.94)return out;
+    out.coverage.axisOk=true;
     const Point u=a.n,v=axis.cross(u);
     const double bu=b.n.dot(u),bv=b.n.dot(v);
     const Point origin=-a.d*u+((a.d*bu-b.d)/bv)*v;
@@ -164,8 +171,12 @@ Candidate sections(const Points &points,Plane a,Plane b){
         Section row{origin+((i+.5)*bin)*axis,x.n,y.n};
         double ma,ca,mb,cb;
         if(!x.fit(ma,ca)||!y.fit(mb,cb))row.issue="两侧板面覆盖不足";
-        else if(x.nearHeight>1.0||y.nearHeight>1.0)row.issue="角部缺测，复核孔洞或遮挡";
+        else if(x.nearHeight>1.0||y.nearHeight>1.0){
+            ++out.coverage.fit;++out.coverage.missingCorner;
+            row.issue="角部缺测，复核孔洞或遮挡";
+        }
         else{
+            ++out.coverage.fit;
             // Fit two local lines in the cross-section normal to the seam.
             const Point normalB=b.n-mb*sideB;
             double du=normalB.dot(u),dv=normalB.dot(v);
@@ -183,10 +194,13 @@ Candidate sections(const Points &points,Plane a,Plane b){
         }
         out.rows.push_back(row);
     }
+    out.coverage.bins=int(out.rows.size());
     for(size_t i=0;i<out.rows.size();){
         if(!out.rows[i].issue.isEmpty()){++i;continue;}
         size_t end=i+1;
         while(end<out.rows.size()&&out.rows[end].issue.isEmpty())++end;
+        out.coverage.single+=int(end-i);
+        out.coverage.longest=std::max(out.coverage.longest,int(end-i));
         if(end-i>=4){
             ++out.segments;
             for(;i<end;++i){out.rows[i].segment=out.segments;++out.valid;}
@@ -323,16 +337,35 @@ std::vector<Points> tracks(const Result &r,bool descending){
     return out;
 }
 void extract(Result &r){
+    r.sectionReview.clear();r.orderReview.clear();
     r.notch.reset();r.edge.clear();r.height=r.width=0;r.floorFound=false;r.review.clear();
     r.rows.clear();r.face.clear();r.count=r.segments=0;r.angle=r.tilt=0;r.error.clear();
     require(r.points.size()>=300&&r.points.size()<=maxPoints,"点数不足或超过 300 万，请检查扫描范围。");
     for(auto p:r.points)for(auto x:p.val)require(std::isfinite(x)&&std::abs(x)<1e6,"点云坐标无效，请核对毫米单位。");
     auto planes=walls(r.points);
     Candidate best{};int second=0;
+    Coverage fallback;
+    int angles=0,axes=0;
     for(size_t i=0;i<planes.size();++i)for(size_t j=0;j<i;++j){
         auto c=sections(r.points,planes[i],planes[j]);
+        const auto &d=c.coverage;
+        angles+=d.angleOk;axes+=d.axisOk;
+        // Keep only counts for a failed pair. Never promote isolated bins to a segment.
+        if(d.single>fallback.single||(d.single==fallback.single && d.fit>fallback.fit)
+           ||(!fallback.bins&&d.bins))fallback=d;
         if(c.valid>best.valid){second=best.valid;best=std::move(c);}
         else second=std::max(second,c.valid);
+    }
+    const auto &d=best.valid?best.coverage:fallback;
+    if(planes.size()<2)r.sectionReview="候选竖板面不足两个。";
+    else if(!angles)r.sectionReview=QString("%1 个候选板面，无一对符合夹角要求。").arg(planes.size());
+    else if(!axes)r.sectionReview="有板面符合夹角要求，但交线偏离竖直方向。";
+    else if(!d.bins)r.sectionReview="交线附近无可用截面范围。";
+    else{
+        r.sectionReview=QString("初筛候选共 %1 格，两侧拟合通过 %2 格，其中角部缺测 %3 格。单格通过 %4，最长连续 %5，成段合计 %6。")
+            .arg(d.bins).arg(d.fit).arg(d.missingCorner).arg(d.single).arg(d.longest).arg(best.valid);
+        if(best.valid<6)r.sectionReview+="连续至少 4 格成段，各段合计至少 6 格。";
+        else if(second>=best.valid*.8)r.sectionReview+=QString("另一候选也有 %1 格成段。").arg(second);
     }
     require(best.valid>=6,"未找到足够连续的竖向内角。检查 Z 方向、扫描高度、两侧板面和角部光条。");
     require(second<best.valid*.8,"存在多条接近的立缝，请只保留目标内角附近的点云再分析。");
@@ -495,7 +528,7 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
         }
         require(box.isValid() && QRect(QPoint(),size).contains(box),"跟踪激光选区无效，请重新框选。");
     }
-    r.regionNotes<<QString("第 %1 层 · ").arg(r.passes+1)+(box.isEmpty()?QString("全图单线"):
+    r.regionNotes<<QString("第 %1 层 · ").arg(r.passes+1)+(box.isEmpty()?QString("全图，请核对是否只有跟踪光条"):
         QString("%1跟踪选区 (%2, %3)  %4 × %5 px").arg(manual?"手动":"采集时").arg(box.x()).arg(box.y())
             .arg(box.width()).arg(box.height()));
     r.tool=cal.eye->tool;
@@ -551,6 +584,30 @@ void readText(Result &r,QString path){
     }
 }
 }
+// Compare the same validated XYZ offline. No reordered points or sections leave this function.
+static QString compareOrders(const Result &original){
+    Result test;
+    test.points=original.points;
+    QStringList counts;
+    bool changed=false;
+    for(int axis=0;axis<3;++axis){
+        std::sort(test.points.begin(),test.points.end(),[axis](const Point &a,const Point &b){
+            for(int k=0;k<3;++k){
+                const int j=(axis+k)%3;
+                if(a[j]!=b[j])return a[j]<b[j];
+            }
+            return false;
+        });
+        try{extract(test);}
+        catch(const std::runtime_error &){
+            if(test.sectionReview.isEmpty()||!test.rows.empty())throw;
+        }
+        counts<<QString::number(test.count);
+        changed|=test.count!=original.count;
+    }
+    return QString("有效截面数 · 原序 %1，按 X/Y/Z 排序 %2。").arg(original.count).arg(counts.join("/"))
+        +(changed?"截面数随点序变化，仅保留原序结果。":"本次计数相同，未验证坐标精度。");
+}
 Result process(QString file,int threshold,int direction){
     return combine(file.isEmpty()?QStringList{}:QStringList{file},threshold,direction);
 }
@@ -584,6 +641,10 @@ Result combine(QStringList paths,int threshold,int direction,std::optional<Track
                 (r.frame=="base"?QString("基座系"):"用户系 "+r.frame.mid(5)):"外部 XYZ · 同系待核");
         }
         try{extract(r);}catch(const std::exception &e){r.error=QString::fromUtf8(e.what());}
+        if(direction==JointScan&&manual&&r.poses.total&&!r.sectionReview.isEmpty()){
+            try{r.orderReview=compareOrders(r);}
+            catch(const std::exception &){r.orderReview="点序复核未完成，仅保留原序结果。";}
+        }
     }catch(const std::exception &e){r.points.clear();r.error=QString::fromUtf8(e.what());}
     return r;
 }
@@ -622,6 +683,8 @@ void save(const Result &r,const QString &root,int threshold,int direction,QStrin
         for(auto v:r.edge)s<<"edge,"<<v[0]<<','<<v[1]<<','<<v[2]<<'\n';
     });
     write("复核说明.txt",[&](QTextStream &s){
+        if(!r.sectionReview.isEmpty())s<<r.sectionReview<<'\n';
+        if(!r.orderReview.isEmpty())s<<r.orderReview<<'\n';
         for(const auto &note:r.regionNotes)s<<note<<'\n';
         if(r.poses.total)s<<r.poses.summary()<<"  "<<r.poses.advice()<<'\n';
         s<<r.source<<"\n毫米，假定 Z 轴竖直。截面间隔 3 mm。segment=0 表示无有效交点，禁止跨段连接。\n"

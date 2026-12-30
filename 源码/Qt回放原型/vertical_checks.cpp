@@ -178,6 +178,15 @@ void testVertical(){
     const TrackingRegion manual{{300,220},{105,5,95,200},"mock"};
     auto cropped=combine({second,dual},80,1,manual);
     check(cropped.points==joined.points && cropped.count==joined.count,"dual laser manual ROI matches single laser XYZ");
+    check(joined.regionNotes.first().contains("核对")&&joined.orderReview.isEmpty(),"unverified full image");
+    auto joint=combine({second,dual},80,JointScan,manual);
+    check(joint.points==cropped.points&&tracks(joint,false)==tracks(cropped,false)
+          &&joint.sectionReview.contains("最长连续")&&joint.orderReview.contains("X/Y/Z"),"review changed original cloud");
+    joint.points.assign(500,Point(1,2,3));
+    bool cloudRejected=false;
+    try{extract(joint);}catch(const std::runtime_error &){cloudRejected=true;}
+    check(cloudRejected&&joint.sectionReview.contains("不足两个")&&joint.orderReview.isEmpty()
+          &&joint.rows.empty()&&!joint.count&&tracks(joint,false).empty(),"failed review leaked coordinates");
     auto wrong=manual;wrong.image.setWidth(301);
     check(combine({dual},80,1,wrong).points.empty(),"reject ROI from resized image");
     wrong=manual;wrong.camera="other";

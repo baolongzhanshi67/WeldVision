@@ -252,13 +252,15 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
             if(r.shortProfiles)hint+=QString("光条有效点不足 %1 帧。").arg(r.shortProfiles);
         }
         if(!r.regionNotes.isEmpty())hint+=r.regionNotes.last()+"。";
-        const auto text=hint+(!r.error.isEmpty()?r.error:r.review+" 上下界为观测范围，缺测不跨段。仅预览。");
+        auto text=hint+(!r.error.isEmpty()?r.error:r.review+" 上下界为观测范围，缺测不跨段。仅预览。");
+        if(!r.sectionReview.isEmpty())text+="\n"+r.sectionReview;
+        if(!r.orderReview.isEmpty())text+="\n"+r.orderReview;
         if(r.points.empty()&&!layers.isEmpty())
             message.setText(r.error+" 原有各层已保留，点「重新分析」可恢复原组。");
         else if(r.points.empty()&&r.poses.total)
             message.setText(r.error+" 请核对光条和逐帧位姿。");
         else message.setText(text);
-        message.setToolTip(text+"\n"+r.regionNotes.join("\n")+(r.poses.total?"\n"+r.poses.advice():QString()));
+        message.setToolTip(r.source+"\n"+text+"\n"+r.regionNotes.join("\n")+(r.poses.total?"\n"+r.poses.advice():QString()));
 
         for(size_t i=0;i<r.rows.size();){
             if(!r.rows[i].segment){++i;continue;}

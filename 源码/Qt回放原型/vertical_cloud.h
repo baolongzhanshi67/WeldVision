@@ -36,6 +36,7 @@ struct Result {
     int count=0,segments=0,skipped=0,used=0;
     double angle=0,tilt=0;
     QString source,error,folder,frame,review;
+    QString sectionReview,orderReview;
     int passes=0,tool=-1;
     std::optional<Point> notch;
     Points edge;
