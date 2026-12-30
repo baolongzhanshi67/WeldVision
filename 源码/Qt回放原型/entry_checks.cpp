@@ -1061,6 +1061,36 @@ static void checkTrace()
     }
     const auto good=analyze(rows,2,false,0);
     require(good.valid==24&&good.jumps.empty()&&good.breaks.empty(),"trace acceleration / counter wrap");
+    {
+        auto series=rows;
+        for(int i=0;i<24;++i)series[i].arrival=i*.1;
+        for(int i=4;i<24;++i) {
+            *series[i].arrival+=.6;
+            series[i].measure.user->z+=40;
+        }
+        series[7].arrival=series[6].arrival;
+        series[9].arrival=*series[8].arrival-.05;
+        for(int i=10;i<13;++i)series[i].measure.user.reset();
+        series[12].hasPixel=true;
+        series[14].preview=true;
+        series[15].measure.user.reset();
+        for(int i=19;i<24;++i)++series[i].id;
+        series[19].arrival=series[18].arrival;
+        auto summary=analyze(series,2,true,0);
+        require(summary.jumps.empty()&&summary.breaks==std::vector<int>{4,7,9,10,12,15,19}&&
+            summary.timeBreaks==3&&summary.frameBreaks==1&&summary.pixelBreaks==2&&
+            summary.coordinateBreaks==1&&summary.marks[10].runEnd==11&&summary.marks[4].step<0&&
+            summary.marks[5].step>=0,"trace receipt gaps and missing causes");
+        series.resize(4);
+        series[0].arrival=0;
+        series[1].arrival=.35;
+        series[2].arrival.reset();
+        series[3].arrival=4;
+        require(analyze(series,2,false,0).breaks.empty(),"trace inclusive time limit and missing time");
+        series[0].measure.user.reset();
+        series[1].preview=true;
+        require(analyze(series,2,true,0).breaks.empty(),"trace initial dark and filtered prefix");
+    }
     rows[10].measure.user->z+=24;
     auto suspect=analyze(rows,2,false,0);
     require(suspect.jumps==std::vector<int>{10}&&suspect.marks[10].spike,"trace single frame jump");

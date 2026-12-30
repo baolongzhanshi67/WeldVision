@@ -52,8 +52,20 @@ public:
         if(i<0||i>=int(s.marks.size()))return "请选择一帧";
         const auto &m=s.marks[i];const auto &r=rows[i];
         QString label=QString("第 %1 帧").arg(r.frame);
-        if(m.frameGap)label+=" · 帧号中断";
-        if(!m.point)return label+(m.filtered?" · 预览已隐藏":!r.hasPixel?" · 未检出折点":" · 此坐标系缺少三维坐标");
+        if(m.frameGap)label+=r.frame-rows[i-1].frame!=1?" · 记录序号中断":" · 相机帧号中断";
+        if(m.gap==Gap::Time){
+            const double dt=*r.arrival-*rows[i-1].arrival;
+            label+=dt>0 ? QString(" · 收帧间隔 %1 ms，未连线").arg(dt*1000,0,'f',2)
+                        : QString(" · 收帧时刻异常，未连线");
+        }
+        if(!m.point){
+            if(m.filtered)return label+" · 预览已隐藏";
+            label+=!r.hasPixel?" · 未检出折点":" · 此坐标系缺少三维坐标";
+            if(m.runEnd>i)label+=QString("，连续 %1 帧至第 %2 帧").arg(m.runEnd-i+1).arg(rows[m.runEnd].frame);
+            if(r.hasPixel && system>=0 && r.measure.user && r.measure.userIndex!=system)
+                label+=" · 用户系不同";
+            return label;
+        }
         if(r.tracking)label+=r.preview?" · 预览点":" · 稳定点";
         if(m.jump)label+=m.spike?" · 疑似单帧跳点":" · 点距突变";
         else if(!r.tracking)label+=" · 折点";
@@ -208,6 +220,7 @@ TraceView::TraceView(QWidget *parent):QWidget(parent),d(std::make_unique<Data>()
     d->stable.setText("仅稳定点");d->stable.setObjectName("traceStable");
     bar->addWidget(&d->stable);box->addLayout(bar);
     d->status.setObjectName("traceSummary");
+    d->status.setWordWrap(true);
     d->status.setStyleSheet("color:#284e65;background:#e6eff3;padding:5px;font-size:13px;");
     box->addWidget(&d->status);box->addWidget(&d->plot,1);
     d->legend.setStyleSheet("font-size:12px;");
@@ -224,7 +237,7 @@ TraceView::TraceView(QWidget *parent):QWidget(parent),d(std::make_unique<Data>()
     nav->addWidget(&d->limit,1);
     d->jump.setText("下一跳点");d->gap.setText("下一断点");
     d->jump.setObjectName("traceNextJump");d->gap.setObjectName("traceNextGap");
-    d->gap.setToolTip("定位帧号中断或从有效点进入缺点段的首帧，包括扫离焊缝后的空段。");
+    d->gap.setToolTip("定位帧号中断、收帧时刻异常或缺点段首帧。收帧间隔超过 350 ms 或未递增时不连线。未检出折点不代表采集丢帧。");
     nav->addWidget(&d->jump);nav->addWidget(&d->gap);
     box->addLayout(nav);
     d->plot.seek=[this](int i){if(seek)seek(i);};
@@ -254,6 +267,7 @@ void TraceView::load(const QJsonArray &rows,const ReplayCoordinates &coords,int 
         auto src=choice?row:coords.originalFor(row);
         trace::Sample sample;
         sample.frame=row["pair"].toInt();sample.id=row["device_id"].toInteger();
+        if(row["arrival_s"].isDouble())sample.arrival=row["arrival_s"].toDouble();
         sample.tracking=src.contains("track_stable")||src["reason"]=="track_stable"||src["reason"]=="track_pending";
         tracking|=sample.tracking;
         sample.hasPixel=src["u"].isDouble()&&src["v"].isDouble();
@@ -288,7 +302,14 @@ void TraceView::rebuild(bool reset){
     v.system=d->system.currentData().toInt();
     v.s=trace::analyze(v.rows,v.system,d->stable.isChecked(),d->limit.value());
     const auto &s=v.s;
-    d->status.setText(QString("显示 %1 点 / %2 帧　疑似跳点 %3　断点 %4").arg(s.valid).arg(v.rows.size()).arg(s.jumps.size()).arg(s.breaks.size()));
+    QStringList causes;
+    if(s.frameBreaks)causes<<QString("帧号 %1").arg(s.frameBreaks);
+    if(s.timeBreaks)causes<<QString("收帧时刻 %1").arg(s.timeBreaks);
+    if(s.pixelBreaks)causes<<QString("缺折点 %1").arg(s.pixelBreaks);
+    if(s.coordinateBreaks)causes<<QString("缺坐标 %1").arg(s.coordinateBreaks);
+    QString status=QString("显示 %1 点 / %2 帧　疑似跳点 %3　断点 %4").arg(s.valid).arg(v.rows.size()).arg(s.jumps.size()).arg(s.breaks.size());
+    if(!causes.isEmpty())status+="（"+causes.join("，")+"）";
+    d->status.setText(status);
     d->jump.setEnabled(!s.jumps.empty());d->gap.setEnabled(!s.breaks.empty());
     v.setProperty("jumpCount",int(s.jumps.size()));v.setProperty("validCount",s.valid);
     v.setProperty("gapCount",int(s.breaks.size()));

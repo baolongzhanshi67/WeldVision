@@ -13,16 +13,21 @@ struct Sample {
     bool hasPixel=false;
     bool tracking=false;
     ReplayMeasurement measure;
+    std::optional<double> arrival;
 };
+enum class Gap { None, Frame, Time, Pixel, Coordinate };
 struct Mark {
     std::optional<Point> point;
     double step=-1;
     bool frameGap=false,jump=false,spike=false,filtered=false;
+    Gap gap=Gap::None;
+    int runEnd=-1;
 };
 struct Series {
     std::vector<Mark> marks;
     std::vector<int> jumps,breaks;
     int valid=0,previews=0;
+    int frameBreaks=0,timeBreaks=0,pixelBreaks=0,coordinateBreaks=0;
 };
 constexpr int Camera=-2,Base=-1;
 
@@ -34,6 +39,9 @@ inline Series analyze(const std::vector<Sample> &rows,int system,bool stableOnly
     Series s;
     const int size=int(rows.size());
     s.marks.resize(size);
+    bool seen=false;
+    Gap previousLoss=Gap::None;
+    int lossStart=-1;
     for(int i=0;i<size;++i){
         auto &r=rows[i];
         auto &m=s.marks[i];
@@ -41,14 +49,42 @@ inline Series analyze(const std::vector<Sample> &rows,int system,bool stableOnly
         auto p=system==Camera?v.camera:system==Base?v.base:v.userIndex==system?v.user:std::nullopt;
         m.filtered=stableOnly&&r.preview;
         m.frameGap=i>0&&!adjacent(rows[i-1],r);
+        // Use the same receipt-time continuity rule as TrackGate. No time
+        // comparison for legacy rows where the receipt time is unknown.
+        if(m.frameGap){
+            m.gap=Gap::Frame;
+            ++s.frameBreaks;
+        }else if(i && r.arrival && rows[i-1].arrival){
+            const double dt=*r.arrival-*rows[i-1].arrival;
+            if(!std::isfinite(dt)||dt<=0||dt>.35){
+                m.gap=Gap::Time;
+                ++s.timeBreaks;
+            }
+        }
         if(!m.filtered&&p&&std::isfinite(p->x)&&std::isfinite(p->y)&&std::isfinite(p->z)){
             m.point=Point(p->x,p->y,p->z);
             ++s.valid;
             s.previews+=r.preview;
-            if(i&&!m.frameGap&&s.marks[i-1].point)
+            if(i&&m.gap==Gap::None&&s.marks[i-1].point)
                 m.step=cv::norm(*m.point-*s.marks[i-1].point);
         }
-        if(m.frameGap||(!m.point&&!m.filtered&&i&&s.marks[i-1].point))s.breaks.push_back(i);
+        // Don't count pre-entry darkness or intentionally hidden previews.
+        // Split a run if the failure changes from missing pixel to missing XYZ.
+        const auto loss=m.point||m.filtered ? Gap::None :
+            r.hasPixel ? Gap::Coordinate : Gap::Pixel;
+        if(loss==Gap::None)lossStart=-1;
+        else if(m.gap!=Gap::None||loss!=previousLoss){
+            lossStart=i;
+            if(seen && m.gap==Gap::None){
+                m.gap=loss;
+                if(loss==Gap::Pixel)++s.pixelBreaks;
+                else ++s.coordinateBreaks;
+            }
+        }
+        if(lossStart>=0)s.marks[lossStart].runEnd=i;
+        if(m.gap!=Gap::None)s.breaks.push_back(i);
+        previousLoss=loss;
+        seen|=m.point.has_value();
     }
     // Compare against both sides so normal starts and speed changes do not
     // look like isolated leaps. Never use distances across a missing row.
