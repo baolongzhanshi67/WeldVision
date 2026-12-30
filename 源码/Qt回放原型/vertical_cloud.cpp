@@ -415,6 +415,21 @@ std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction,
         }
         return valid;
     };
+    if(direction==JointScan){
+        // Keep the row estimate where both axes describe the same stripe.
+        // Only search the original, y-sorted row samples for duplicates.
+        auto rows=scan(false);
+        auto merged=rows;
+        for(auto p:scan(true)){
+            auto first=std::lower_bound(rows.begin(),rows.end(),p.y-2,
+                [](auto r,double y){return r.y<y;});
+            bool duplicate=false;
+            for(;first!=rows.end()&&first->y<=p.y+2;++first)
+                if(cv::norm(*first-p)<2){duplicate=true;break;}
+            if(!duplicate)merged.push_back(p);
+        }
+        return merged;
+    }
     if(direction)return scan(direction==2);
     auto a=scan(false),b=scan(true);
     return a.size()>=b.size()?a:b;
@@ -456,6 +471,8 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
     require(identity.isEmpty()||identity==key,"各层的坐标系、工具或标定不一致，请分开分析。");
     identity=key;r.frame=frame;
     const bool boxed=obj["mode"]=="vertical_tracking_roi";
+    require(direction!=JointScan||manual.has_value(),
+            "行列联合只供离线复核，请先框选同一条跟踪激光，再点「按框复算」。");
     require((boxed||obj["mode"]=="vertical_tracking_laser")&&setup["frame_clock"]=="timestamp_latch",
             "请选择新版「立焊点云」采集目录。普通原图缺少逐帧同步位姿。");
     auto cal=parseCameraCalibration(setup["calibration"].toObject());
@@ -610,7 +627,7 @@ void save(const Result &r,const QString &root,int threshold,int direction,QStrin
         s<<r.source<<"\n毫米，假定 Z 轴竖直。截面间隔 3 mm。segment=0 表示无有效交点，禁止跨段连接。\n"
          <<"点数 "<<r.points.size()<<"，有效截面 "<<r.count<<"，分段 "<<r.segments
          <<"，有效帧 "<<r.used<<"，跳过帧 "<<r.skipped<<"\n光条阈值 "<<threshold<<"，方向模式 "<<direction
-         <<"（0 自动，1 逐行，2 逐列，仅采集目录生效）\n"<<r.error
+         <<"（0 自动，1 逐行，2 逐列，3 行列联合离线复核，仅采集目录生效）\n"<<r.error
          <<"\n分层数 "<<r.passes<<"，按输入坐标合并。"<<r.review<<"\nvertical_preview.csv 按 Z 从低到高分段，仅供复核。上下界为观测范围，孔边为候选。未确认物理起终点或定位精度。禁止用作运动指令。\n";
     });
     folder=d.absolutePath();

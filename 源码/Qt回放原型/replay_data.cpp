@@ -481,6 +481,19 @@ void ReplayCoordinates::load(const QString &folder,const QJsonObject &details,co
             }
         }catch(const std::exception &){continue;} // A damaged optional log must not block image playback.
     }
+    const bool latchBase=b["frame_clock"]=="timestamp_latch";
+    const bool latchUser=u["frame_clock"]=="timestamp_latch";
+    latched=latchBase||latchUser;
+    // Both reference frames share the same exposure. Contradictory settings
+    // cannot supply a common derived time for a previously missing point.
+    const bool compatible=b.isEmpty()||u.isEmpty()||
+        (latchBase==latchUser&&b["advance_ns"].toInteger()==u["advance_ns"].toInteger());
+    if(latched&&compatible){
+        std::vector<RecordedFrame> manifest;
+        try{manifest=loadRecordedFrames(folder);}
+        catch(const std::exception &){ /* Explicit records still work without a manifest. */ }
+        resolveTimes(manifest,cfg["advance_ns"].toInteger());
+    }
     for(QString name:{"robot_sync.jsonl","robot_sync_base.jsonl","robot_sync_user.jsonl"}){
         QFile file(dir.filePath(name));
         if(!file.open(QIODevice::ReadOnly))continue;
@@ -491,6 +504,46 @@ void ReplayCoordinates::load(const QString &folder,const QJsonObject &details,co
             if(time>0&&(index==-1||index==user))poses[index>=0].insert(time,raw);
         }
     }
+}
+
+void ReplayCoordinates::resolveTimes(const std::vector<RecordedFrame> &manifest,qint64 advance)
+{
+    alignment::Clock clock;
+    quint64 hz=0;
+    int previous=0;
+    for(const auto &raw:manifest){
+        auto it=frames.find(raw.number);
+        if(it==frames.end()||it->original["device_id"].toInteger()!=raw.deviceId||
+           it->conflictingTargets||it->rejectedClock||it->arrival<=0){
+            hz=0;
+            continue;
+        }
+        auto &f=*it;
+        // Ordinal accounts for file and device sequence, including counter wrap.
+        if(previous+1!=raw.ordinal||hz!=f.hz)hz=0;
+        previous=raw.ordinal;
+        if(f.target){
+            hz=0;
+            clock={};
+            if(!clock.sample(f.anchor,f.hz))continue;
+            const auto s=clock.frame(f.tick,f.hz,f.arrival,alignment::Source::CameraClock,advance);
+            if(s.error.isEmpty()&&std::abs(s.target-f.target)<=1)hz=f.hz;
+        }else if(hz){
+            const auto s=clock.frame(f.tick,hz,f.arrival,alignment::Source::CameraClock,advance);
+            if(!s.error.isEmpty()){hz=0;continue;}
+            f.target=s.target;
+            f.reconstructed=true;
+        }
+    }
+}
+
+QString ReplayCoordinates::clockIssue(const Frame &f) const
+{
+    if(!latched)return {};
+    if(f.conflictingTargets)return "相机时刻记录冲突，未配对";
+    if(f.rejectedClock)return "原记录时钟异常，未配对";
+    if(!f.target)return "缺少可核验相机时刻，未配对";
+    return {};
 }
 
 ReplayMeasurement ReplayCoordinates::at(const QJsonObject &row,int choice) const
@@ -507,6 +560,9 @@ ReplayMeasurement ReplayCoordinates::at(const QJsonObject &row,int choice) const
     QStringList notes;
     if(!choice){
         result.camera=f.camera;result.base=f.base;result.user=f.user;
+        if(latched&&(f.conflictingTargets||f.rejectedClock)){
+            result.base.reset();result.user.reset();
+        }
         notes<<"原记录";
         if(pixel["u"].isDouble()&&pixel["v"].isDouble()&&
            (!row["u"].isDouble()||!row["v"].isDouble()||std::abs(row["u"].toDouble()-pixel["u"].toDouble())>0.05||
@@ -530,6 +586,13 @@ ReplayMeasurement ReplayCoordinates::at(const QJsonObject &row,int choice) const
             if(!result.camera){result.info=notes.join(" · ")+" · 无有效深度，请核对光面";return result;}
             if(!choice)notes<<"相机补算";
         }
+        const auto issue=clockIssue(f);
+        if(!issue.isEmpty()){
+            notes<<issue;
+            result.info=notes.join(" · ");
+            return result;
+        }
+        if(f.reconstructed)notes<<"相机时钟补算";
         const qint64 target=f.target?f.target:f.arrival;
         bool computed=false;
         QStringList missing;
@@ -621,53 +684,19 @@ corner::Scan corner::loadAnalysis(const QString &folder){
         if(box.isEmpty())return fail("原跟踪选区无效。");
         const auto frames=loadRecordedFrames(folder);
         int matched=0,reconstructed=0;
-        auto clockConfig=cfg[user<0?"base_output":"user_output"].toObject();
-        const auto advance=clockConfig["advance_ns"].toInteger();
-        alignment::Clock clock;
-        quint64 hz=0;
-        int previous=0,unpairedClock=0;
-        const bool latch=clockConfig["frame_clock"]=="timestamp_latch";
-        for(auto &raw:frames){
+        int unpairedClock=0;
+        for(const auto &raw:frames){
             auto it=reader.frames.constFind(raw.number);
             if(it==reader.frames.cend()||it->original["device_id"].toInteger()!=raw.deviceId)continue;
             Slice slice;slice.index=raw.number;slice.id=raw.deviceId;
-            auto timing=*it;
-            // Never silently choose the last CSV when a latched frame has
-            // contradictory timestamps, or when its clock was rejected.
-            if(latch&&(timing.conflictingTargets||timing.rejectedClock)){
-                hz=0;
+            const auto &timing=*it;
+            slice.issue=reader.clockIssue(timing);
+            if(!slice.issue.isEmpty()){
                 ++unpairedClock;
-                slice.issue=timing.conflictingTargets?"相机时刻记录冲突，未配对":"原记录时钟异常，未配对";
                 scan.frames.push_back(std::move(slice));
                 continue;
             }
-            // Reuse only an earlier, verified latch from this uninterrupted sequence.
-            // Missing joints have no time_match row. Arrival can lag by a full exposure
-            // and transfer interval, which shifts the apparent end along the seam.
-            // ordinal accounts for both recording and device frame IDs, including wrap.
-            if(previous+1!=raw.ordinal||hz!=timing.hz)hz=0;
-            previous=raw.ordinal;
-            if(timing.target){
-                hz=0;
-                clock={};
-                if(latch&&timing.arrival>0&&
-                   clock.sample(timing.anchor,timing.hz)){
-                    auto stamp=clock.frame(timing.tick,timing.hz,timing.arrival,alignment::Source::CameraClock,advance);
-                    if(stamp.error.isEmpty()&&std::abs(stamp.target-timing.target)<=1)hz=timing.hz;
-                }
-            }else if(hz){
-                auto stamp=clock.frame(timing.tick,hz,timing.arrival,alignment::Source::CameraClock,advance);
-                if(stamp.error.isEmpty()){timing.target=stamp.target;++reconstructed;}
-                else hz=0;
-            }
-            // Do not silently change time bases halfway through a camera-clock replay.
-            // An explicit original target still wins. A new verified anchor can restart.
-            if(latch&&!timing.target){
-                ++unpairedClock;
-                slice.issue="缺少可核验相机时刻，未配对";
-                scan.frames.push_back(std::move(slice));
-                continue;
-            }
+            reconstructed+=timing.reconstructed;
             auto pose=reader.poseFor(timing,user,*cam.eye,&slice.issue);
             if(!pose&&slice.issue.isEmpty())slice.issue="无匹配位姿";
             if(pose){

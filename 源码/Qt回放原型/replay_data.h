@@ -65,8 +65,9 @@ class ReplayCoordinates {
         QJsonObject original;
         std::optional<ScanPosition> camera,base,user;
         qint64 target=0,arrival=0;
-        // Only for offline profile reconstruction when no measured point was recorded.
+        // Shared by single-frame XYZ, 3D traces and historical corner reconstruction.
         alignment::Anchor anchor{};
+        bool reconstructed=false;
         bool rejectedClock=false;
         bool conflictingTargets=false;
         quint64 tick=0,hz=0;
@@ -77,6 +78,9 @@ class ReplayCoordinates {
     CalibrationParts recorded,local;
     std::optional<CameraCalibration> camera;
     int user=-1,plane=-1;
+    bool latched=false;
+    void resolveTimes(const std::vector<RecordedFrame> &manifest,qint64 advance);
+    QString clockIssue(const Frame &f) const;
     std::optional<eye::Pose> poseFor(const Frame &f,int index,const HandEye &hand,QString *reason=nullptr) const;
     friend corner::Scan corner::loadAnalysis(const QString &folder);
 public:

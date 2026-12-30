@@ -342,6 +342,40 @@ static void testBaseSync()
         require(!at(0).base&&at(0).info.contains("缺前一条位姿")&&at(0).info.contains("5.00 ms"),"before first pose");
         for(int j:{1,2,3})require(at(j).base&&!at(j).user&&at(j).info.contains("用户系 1 无位姿记录"),"inclusive endpoints and absent user poses");
         require(!at(4).base&&at(4).info.contains("缺后一条位姿")&&at(4).info.contains("10.00 ms"),"after last pose");
+        // The viewer and the corner replay must not use different poses for
+        // a recovered laser point with no original time_match entry.
+        auto base=cfg["base_output"].toObject();
+        base["frame_clock"]="timestamp_latch";
+        cfg["base_output"]=base;
+        replay.load(tmp.path(),cfg,rows,{});
+        require(at(2).camera&&!at(2).base&&at(2).info.contains("未配对"),"no latch cannot use arrival");
+        require(frames.open(QIODevice::WriteOnly),"rewrite manifest");
+        frames.write("index,frame_id,host_tick_hz,host_receive_ticks,camera_ticks,camera_tick_hz,file,host_elapsed_ms\n");
+        for(int j=0;j<5;++j){
+            int id=j==0?65535:j<=1?1:j+1;
+            auto row=rows[j].toObject();row["device_id"]=id;rows[j]=row;
+            frames.write(QString("%1,%2,1000000000,%3,%4,1000000,image.bmp,%5\n")
+                .arg(j+1).arg(id).arg(t+(42+50*j)*ms).arg(1000000+j*50000).arg(42+50*j).toUtf8());
+        }
+        frames.close();
+        QFile match(tmp.filePath("time_match.csv"));
+        require(match.open(QIODevice::WriteOnly),"latch log");
+        match.write("index,frame_id,status,target_ns,anchor_tick,anchor_begin_ns,anchor_end_ns\n");
+        match.write(QString("1,65535,ok,%1,1000000,%2,%3\n4,4,ok,%4,1000000,%2,%3\n")
+            .arg(t).arg(t-ms).arg(t+ms).arg(t+150*ms).toUtf8());
+        match.close();
+        replay.load(tmp.path(),cfg,rows,{});
+        require(at(1).base&&at(1).info.contains("相机时钟补算")&&std::abs(at(1).base->x)<.01,
+            "viewer exposure time after frame wrap");
+        require(!at(2).base&&at(2).camera&&at(2).info.contains("未配对"),"no crossing id gap");
+        require(at(4).base&&std::abs(at(4).base->x-15)<.01,"new verified latch resumes viewer");
+        QFile conflict(tmp.filePath("time_match_base.csv"));
+        require(conflict.open(QIODevice::WriteOnly),"conflict log");
+        conflict.write(QString("index,frame_id,status,target_ns\n1,65535,ok,%1\n4,4,clock_order,\n").arg(t+ms).toUtf8());
+        conflict.close();
+        replay.load(tmp.path(),cfg,rows,{});
+        require(!at(0).base&&!at(1).base&&!at(3).base&&!at(4).base&&
+            at(0).info.contains("冲突")&&at(3).info.contains("异常"),"invalid target never seeds viewer");
     }
     Session s(hand);
     QTemporaryDir dir;

@@ -77,6 +77,22 @@ void testVertical(){
     check(transposed.size()==158&&transposed.front()==cv::Point2d(21,150),"horizontal ROI offsets");
     check(stripe(test,80,1,QRect(150,20,60,160)).empty(),"clipped stripe rejected");
     check(stripe(test,80,1,QRect(70,20,60,160)).empty(),"never search outside ROI");
+    check(stripe(test,80,JointScan,box)==stripe(test,80,1,box),"joint scan single stripe ROI");
+    check(stripe(test,80,JointScan).empty(),"joint scan competing parallel stripes");
+    cv::Mat elbow(220,300,CV_8UC1,cv::Scalar(9));
+    cv::line(elbow,{70,30},{70,150},cv::Scalar(230),3);
+    cv::line(elbow,{70,150},{245,150},cv::Scalar(230),3);
+    const QRect elbowBox(40,10,240,180);
+    auto both=stripe(elbow,80,JointScan,elbowBox);
+    auto rows=stripe(elbow,80,1,elbowBox);
+    check(rows.size()>100&&both.size()>270&&std::equal(rows.begin(),rows.end(),both.begin()),
+          "joint scan lost a leg or changed row centers");
+    for(size_t i=rows.size();i<both.size();++i)
+        for(auto p:rows)check(cv::norm(both[i]-p)>=2,"joint scan duplicate");
+    cv::Mat diagonal(220,300,CV_8UC1,cv::Scalar(9));
+    cv::line(diagonal,{50,20},{200,170},cv::Scalar(230),3);
+    check(stripe(diagonal,80,JointScan).size()<=stripe(diagonal,80,1).size()+2,
+          "joint scan double-counted diagonal");
     CameraCalibration c{"mock",300,220,cv::Matx33d(700,0,150,0,700,100,0,0,1),{},cv::Vec4d(0,0,1,-400),HandEye{}};
     c.eye->toolFromCamera(0,3)=9;
     auto pose=eye::Pose::eye();pose(2,3)=20;
@@ -122,6 +138,7 @@ void testVertical(){
     check(noLight.points.empty()&&noLight.shortProfiles==72&&noLight.error.contains("阈值")&&
         noLight.poses.matched==72&&noLight.poses.total==85,"pose ok, stripe absent");
     auto scan=process(dir.path(),80,0);
+    check(process(dir.path(),80,JointScan).points.empty(),"joint scan requires explicit tracking ROI");
     if(!scan.error.isEmpty())throw std::runtime_error(scan.error.toStdString());
     check(scan.used==72&&scan.skipped==13&&scan.segments==2,"frame reconstruction");
     for(auto &s:scan.rows)if(s.segment)

@@ -157,12 +157,12 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     body->addWidget(controls,2);
     auto *right=new QVBoxLayout(controls);right->setContentsMargins(5,0,0,0);
     auto text=[&](QString line){auto *l=new QLabel(line);l->setWordWrap(true);right->addWidget(l);};
-    text("① 双激光请先框选跟踪线，竖线选「逐行找光条」。");
+    text("① 竖线用逐行。折弯光条可选行列联合，框住单条跟踪线后按框复算。");
     auto *params=new QHBoxLayout;right->addLayout(params);
     threshold.setRange(10,250);threshold.setValue(80);threshold.setMinimumWidth(102);
-    direction.addItems({"自动判向","逐行找光条","逐列找光条"});
+    direction.addItems({"自动判向","逐行找光条","逐列找光条","行列联合（离线）"});
     direction.setCurrentIndex(1);
-    direction.setToolTip("按图像中的方向选择。竖线逐行，横线逐列，方向不确定可用自动判向。");
+    direction.setToolTip("竖线逐行，横线逐列。行列联合只用于离线选区复核，保留逐行结果并补入不重复的逐列点。");
     params->addWidget(new QLabel("灰度阈值"));params->addWidget(&threshold);params->addWidget(&direction);
     button(params,"单图查光条",[this]{
         auto img=openImage();
@@ -182,15 +182,17 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     refitBox.setToolTip("本次将当前选区用于已打开的所有采集层，不修改原记录。「重新分析」恢复各层原选区。");
     connect(&refitBox,&QPushButton::clicked,this,[this]{run(layers.isEmpty()?pending:layers,true);});
     auto changed=[this]{
+        if(direction.currentIndex()==vertical::JointScan)single.setChecked(false);
         if(region){
             single.setChecked(false);
             if(still.isNull())regionReady=false;
         }
         if(!still.isNull())showStripe(still);
-        else if(view->data.poses.total>0){
+        else if(direction.currentIndex()==vertical::JointScan)
+            message.setText("离线复核 · 打开目录后点「跟踪激光选区」，检查同一条跟踪线，再点「按框复算」。");
+        else if(view->data.poses.total>0)
             message.setText("光条参数已修改，点击「重新分析」更新结果。");
-            refresh();
-        }
+        refresh();
     };
     connect(&threshold,&QSpinBox::valueChanged,this,changed);
     connect(&direction,&QComboBox::currentIndexChanged,this,changed);
@@ -280,17 +282,19 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
 void CloudPanel::refresh(){
     controls->setEnabled(!busy&&!loading);
     clearBox.setEnabled(region.has_value());
-    const bool ready=!region||regionReady;
+    const bool joint=direction.currentIndex()==vertical::JointScan;
+    const bool ready=!joint&&(!region||regionReady);
     single.setEnabled(ready);
     single.setText(!ready?"请重新检查跟踪激光选区":region?"已确认横扫全程框内只有跟踪激光":"已确认仅开启跟踪激光，关闭起点激光");
     const auto &paths=layers.isEmpty()?pending:layers;
-    refitBox.setEnabled(region && ready && !paths.isEmpty() && QFileInfo(paths.first()).isDir());
+    if(joint)single.setText("行列联合仅离线复核，不用于采集");
+    refitBox.setEnabled(region && regionReady && !paths.isEmpty() && QFileInfo(paths.first()).isDir());
     record.setEnabled(ready&&single.isChecked()&&!busy&&!loading);
     const bool current=!busy&&!loading&&!view->data.points.empty()&&
         (layers.isEmpty()||!QFileInfo(layers.first()).isDir()||
          (lastThreshold==threshold.value()&&lastDirection==direction.currentIndex()));
     save.setEnabled(current);
-    plan.setEnabled(current&&view->data.error.isEmpty()&&!vertical::tracks(view->data,false).empty());
+    plan.setEnabled(current&&lastDirection!=vertical::JointScan&&view->data.error.isEmpty()&&!vertical::tracks(view->data,false).empty());
     reopen.setEnabled(!paths.isEmpty());remove.setEnabled(layers.size()>1);
     append.setEnabled(!layers.isEmpty());
     layerInfo.setText(layers.isEmpty()?"":QString("%1 组").arg(layers.size()));
@@ -307,6 +311,13 @@ void CloudPanel::run(QStringList paths,bool useBox){
     if(loading||busy)return;
     if(useBox&&!region)return;
     pending=paths;message.setToolTip({});
+    if(!useBox&&direction.currentIndex()==vertical::JointScan&&!paths.isEmpty()&&QFileInfo(paths.first()).isDir()){
+        regionReady=false;
+        layers=paths;still={};view->display({});sections.setRowCount(0);
+        summary.setText("等待核对跟踪激光选区");
+        message.setText("点「跟踪激光选区」检查本组原图，再点「按框复算」。");
+        refresh();return;
+    }
     loading=true;still={};sections.setRowCount(0);view->display({});
     summary.setText("分析中…");message.setText("正在合并同系点云，复核板面和底部孔口…");
     lastThreshold=threshold.value();lastDirection=direction.currentIndex();
@@ -326,7 +337,15 @@ QImage CloudPanel::openImage(){
 void CloudPanel::selectRegion(){
     QImage img=still;
     QString serial=stillCamera;
-    if(img.isNull()&&cameraFrame)img=cameraFrame(serial);
+    const bool joint=direction.currentIndex()==vertical::JointScan;
+    const auto &paths=layers.isEmpty()?pending:layers;
+    if(joint&&!paths.isEmpty()&&QFileInfo(paths.last()).isDir()){
+        QDir dir(paths.last());
+        img=QImage(dir.filePath("frame_000001.bmp"));
+        QFile meta(dir.filePath("experiment.json"));
+        serial=meta.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(meta.readAll()).object()["camera_serial"].toString():QString();
+    }
+    if(!joint&&img.isNull()&&cameraFrame)img=cameraFrame(serial);
     if(img.isNull()){
         serial.clear();img=openImage();
         if(img.isNull())return;
@@ -341,10 +360,23 @@ void CloudPanel::selectRegion(){
     auto *editor=new ImagePreview;
     editor->setMinimumSize(320,230);layout.addWidget(editor,1);
     auto *info=new QLabel;layout.addWidget(info);
+    std::array<QSpinBox,4> fields;
+    if(joint){
+        auto *coords=new QHBoxLayout;
+        layout.addLayout(coords);
+        const QStringList labels{"左 X","上 Y","宽","高"};
+        for(int i=0;i<4;++i){
+            coords->addWidget(new QLabel(labels[i]));
+            fields[i].setObjectName(QString("cloudBox%1").arg(i));
+            fields[i].setKeyboardTracking(false);
+            coords->addWidget(&fields[i],1);
+        }
+    }
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);
     buttons->button(QDialogButtonBox::Cancel)->setText("取消");
     auto *change=buttons->addButton("换原图",QDialogButtonBox::ActionRole);
     auto *live=buttons->addButton("用设备预览图",QDialogButtonBox::ActionRole);
+    live->setVisible(!joint);
     auto *ok=buttons->addButton("使用选区",QDialogButtonBox::AcceptRole);
     layout.addWidget(buttons);
     connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
@@ -353,10 +385,22 @@ void CloudPanel::selectRegion(){
     if(region&&region->image==img.size()&&(region->camera.isEmpty()||serial.isEmpty()||region->camera==serial))
         box=region->box;
     auto draw=[&]{
+        if(joint){
+            const auto area=box.isEmpty()?img.rect():box;
+            const int values[]={area.x(),area.y(),area.width(),area.height()};
+            for(int i=0;i<4;++i){
+                const QSignalBlocker guard(&fields[i]);
+                fields[i].setRange(i>=2,(i%2?img.height():img.width())-(i<2?1:0));
+                fields[i].setValue(values[i]);
+            }
+        }
         editor->showRegions({QRect{},box});
         ok->setEnabled(false);
         if(box.isEmpty()){
             editor->showImage(img);info->setText("请在原图上按住鼠标左键拖框。");return;
+        }
+        if(joint&&box==img.rect()){
+            editor->showImage(img);info->setText("请缩小选区，只保留跟踪激光。");return;
         }
         int count=0;
         editor->showImage(stripePreview(img,threshold.value(),direction.currentIndex(),box,count));
@@ -365,6 +409,10 @@ void CloudPanel::selectRegion(){
             .arg(box.x()).arg(box.y()).arg(box.width()).arg(box.height()).arg(count)
             +(count<30?" · 少于 30 点，请重框或调整方向和阈值。":" · 请核对光条身份。"));
     };
+    if(joint)for(auto &f:fields)connect(&f,&QSpinBox::valueChanged,&dialog,[&]{
+        box=QRect(fields[0].value(),fields[1].value(),fields[2].value(),fields[3].value()).intersected(img.rect());
+        draw();
+    });
     editor->onRegionSelected([&](QRect area){box=area;draw();});
     auto replace=[&](QImage next,QString source){
         if(next.isNull())return;
@@ -413,6 +461,8 @@ void CloudPanel::showStripe(const QImage &img){
         message.setText(count<30?"框内有效点不足，请重框或检查灰度和方向。":
             "橙框固定，绿色应只贴合跟踪激光。采集前检查横扫两端，确保起点线始终在框外。");
     }else message.setText("绿色为全图光条。双激光请点「跟踪激光选区」拖框。");
+    if(direction.currentIndex()==vertical::JointScan&&regionReady&&region)
+        message.setText("核对绿色只贴合同一条跟踪激光，检查横扫两端后点「按框复算」。");
     refresh();
 }
 void CloudPanel::started(){

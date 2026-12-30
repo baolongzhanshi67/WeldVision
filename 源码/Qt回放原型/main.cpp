@@ -130,7 +130,7 @@ public:
         imageArea->addWidget(preview.viewTools(true));
         auto *sourceBar=new QHBoxLayout;
         coordChoice.addItems({"原采集折点","当前折点 · 起点光面","当前折点 · 跟踪光面"});
-        coordChoice.setToolTip("默认显示原采集结果并补算缺项。选择光面后按当前图像上的折点试算，不写回实验。");
+        coordChoice.setToolTip("选择光面只换算已有折点。要重新识别原图，点「分析工具 → 按原选区复算」。不写回实验。");
         sourceBar->addWidget(&coordChoice);
         coordInfo.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
         coordInfo.setWordWrap(true);
@@ -178,6 +178,14 @@ public:
         tools.setText("分析工具");
         tools.setMenu(menu);
         sources->addWidget(&tools);
+        originalRefit=menu->addAction("按原选区复算",this,[this]{
+            if(!originalRefit->isEnabled()||replayWatcher.isRunning())return;
+            const QSignalBlocker guard(&coordChoice);
+            coordChoice.setCurrentIndex(originalStart?1:2);
+            applyRegion(originalOptions,originalStart);
+        });
+        originalRefit->setObjectName("originalRefit");
+        originalRefit->setEnabled(false);
         startRegionAction=menu->addAction("起点线选区与分析",this,[this]{configureLaser(true);});
         trackRegionAction=menu->addAction("跟踪线选区与分析",this,[this]{configureLaser(false);});
         startRegionAction->setEnabled(false);
@@ -445,6 +453,7 @@ private:
         transport.setEnabled(!busy);
         traceToggle.setEnabled(!busy&&recordedResults&&!originalRows.isEmpty()&&!tableResults.isEmpty());
         traceView.setEnabled(!busy);
+        coordChoice.setEnabled(!busy&&recordedResults);
         play.setEnabled(!busy && tableResults.size()>1);
         strip.setEnabled(!busy && tableResults.size()>1);
         openButton.setEnabled(!busy);
@@ -506,6 +515,7 @@ private:
             startRegionAction->setEnabled(!frames.empty());
             trackRegionAction->setEnabled(!frames.empty());
             originalRows = std::move(analysisRows);
+            originalRefit->setEnabled(false);
             coords.load(folder,data,originalRows,currentCalibration?currentCalibration():CalibrationParts{});
             {QSignalBlocker guard(&coordChoice);coordChoice.setCurrentIndex(0);}
             coordChoice.setEnabled(recordedResults);
@@ -528,6 +538,12 @@ private:
                 const bool track = QFileInfo(analysisPath).fileName() == "path_points.csv";
                 const bool complete = paths.size() == originalRows.size() &&
                     frames.size() == static_cast<size_t>(originalRows.size());
+                if(complete&&!box.isEmpty()&&!originalRows.isEmpty()){
+                    originalStart=startRecording;
+                    originalOptions=replayBoxes[originalStart?0:1];
+                    originalRefit->setText(originalStart?"按原选区复算起点":"按原选区复算跟踪");
+                    originalRefit->setEnabled(true);
+                }else originalRefit->setText("按原选区复算（需完整原图和选区）");
                 if (track && complete && !box.isEmpty()) {
                     tableResults = {};
                     showTable(-1, -1, false);
@@ -1164,6 +1180,9 @@ private:
     QDoubleSpinBox threshold;
     QPushButton compare,history,tools;
     QAction *startRegionAction, *trackRegionAction, *reportAction, *simulateAction;
+    QAction *originalRefit;
+    weld::FitOptions originalOptions{};
+    bool originalStart=false;
     QString analysisSource;
     TimingOptions timing;
     std::array<weld::FitOptions,2> replayBoxes{};

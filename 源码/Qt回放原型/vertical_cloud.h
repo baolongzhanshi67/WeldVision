@@ -7,6 +7,7 @@
 #include <optional>
 
 namespace vertical {
+constexpr int JointScan=3; // Offline scan of both image axes inside a single tracking ROI.
 using Point=cv::Vec3d;
 using Points=std::vector<Point>;
 struct TrackingRegion {
