@@ -196,10 +196,11 @@ public:
             const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");
             if(path.isEmpty())return;
             const auto desc=QString("%1 · %2 · %3").arg(activeFolder,analysisSource,status.text());
-            if(!writeTrackReport(path,desc,tableResults,seam::recordedEnd(activeFolder)))QMessageBox::warning(this,"导出失败","请检查目标目录。");
+            if(!writeTrackReport(path,desc,tableResults,seam::recordedEnd(activeFolder),recordedTiming()))QMessageBox::warning(this,"导出失败","请检查目标目录。");
             else log->add("实验报告",path);
         });
         simulateAction=menu->addAction("机械臂传送时序试算",this,[this]{ showTiming(); });
+        simulateAction->setObjectName("timingReview");
         reportAction->setEnabled(false);
         simulateAction->setEnabled(false);
         connect(&history,&QPushButton::clicked,this,[this]{ chooseHistory(); });
@@ -666,7 +667,9 @@ private:
         analysisSource=source;
         const bool isTracking=!startRecording && (recalculated || QFileInfo(recordedAnalysisPath(activeFolder)).fileName()=="path_points.csv");
         reportAction->setEnabled(isTracking && !tableResults.isEmpty());
-        simulateAction->setEnabled(isTracking && stable>0 && tableResults.first().toObject().contains("fit_ms"));
+        simulateAction->setEnabled(isTracking && ((stable>0 && tableResults.first().toObject().contains("fit_ms"))||
+            (recordedAnalysisPath(activeFolder).endsWith("path_points.csv")&&
+             (QDir(activeFolder).exists("user_points.csv")||QDir(activeFolder).exists("base_points.csv")))));
         QString orientation;
         if (lastResult.contains("locked_direction")) {
             orientation = " · 自动判向 " + directionText("locked_direction");
@@ -756,6 +759,17 @@ private:
         log->add("实验回放", detail);
     }
 
+    std::vector<RecordedTiming> recordedTiming()const
+    {
+        std::vector<RecordedTiming> result;
+        if(!recordedAnalysisPath(activeFolder).endsWith("path_points.csv"))return result;
+        for(bool user:{true,false}){
+            const auto file=QDir(activeFolder).filePath(user?"user_points.csv":"base_points.csv");
+            if(QFileInfo::exists(file))result.push_back(readRecordedTiming(file,originalRows,user));
+        }
+        return result;
+    }
+
     void showTiming()
     {
         stopPlayback();
@@ -766,6 +780,12 @@ private:
         help.setWordWrap(true);
         layout.addWidget(&help);
         QFormLayout inputs;
+        const auto recorded=recordedTiming();
+        QComboBox source;
+        source.setObjectName("timingSource");
+        source.addItem("当前列表 · 按参数估算");
+        for(const auto &r:recorded)source.addItem("原采集出点 · "+r.system);
+        inputs.addRow("时序依据",&source);
         QDoubleSpinBox lead,speedBox,image,transform,send,buffer;
         const auto field=[&](const QString &name,QDoubleSpinBox &edit,double v,double minimum) {
             edit.setRange(minimum,60000);
@@ -780,6 +800,7 @@ private:
         field("控制器提前量 ms",buffer,timing.bufferMs,0);
         layout.addLayout(&inputs);
         QLabel stats;
+        stats.setObjectName("timingStats");
         stats.setWordWrap(true);
         stats.setMinimumWidth(480);
         stats.setStyleSheet("background:#e7eff4;padding:9px;");
@@ -791,6 +812,18 @@ private:
         const auto recalc=[&] {
             timing={lead.value(),speedBox.value(),image.value(),transform.value(),send.value(),buffer.value()};
             try {
+                const int index=source.currentIndex()-1;
+                image.setEnabled(index<0);
+                transform.setEnabled(index<0);
+                if(index>=0){
+                    const auto &r=recorded.at(index);
+                    sim=simulateRecorded(r,timing);
+                    stats.setText(r.summary()+QString("\n按原出点时刻模拟逐点应答，最小余量 %1 ms，超时或无余量 %2 点。"
+                        "\n未重复计入传图和位姿换算。原时刻来自配对日志，未测量控制器接收时间。仅对已有点试算。")
+                        .arg(sim.minSlackMs,0,'f',1).arg(sim.late));
+                    save->setEnabled(true);
+                    return;
+                }
                 sim=simulateDelivery(tableResults,timing);
                 const double available=1000*timing.leadMm/timing.speedMmS;
                 const double first=available-3*sim.periodMs-sim.maxFitMs-timing.imageMs-timing.transformMs-timing.sendAckMs-timing.bufferMs;
@@ -804,6 +837,7 @@ private:
                 save->setEnabled(false);
             }
         };
+        connect(&source,&QComboBox::currentIndexChanged,&dialog,recalc);
         for(auto *edit:{&lead,&speedBox,&image,&transform,&send,&buffer})
             connect(edit,&QDoubleSpinBox::valueChanged,&dialog,recalc);
         connect(save,&QPushButton::clicked,&dialog,[&]{

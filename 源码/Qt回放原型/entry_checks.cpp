@@ -1073,6 +1073,52 @@ static void checkTrace()
         gaps.marks[11].step<0&&gaps.marks[15].step<0&&gaps.marks[18].step<0,"trace gaps / user separation");
 }
 
+static void checkRecordedTiming()
+{
+    QTemporaryDir dir;
+    const auto file=dir.filePath("points.csv");
+    QJsonArray rows;
+    for(int i=0;i<4;++i)rows.append(QJsonObject{{"pair",i+1},{"device_id",i?i:65535},
+        {"u",1.0},{"v",2.0},{"track_stable",i!=2}});
+    const QByteArray data=
+        "order,index,frame_id,event,target_ns,x_mm,y_mm,z_mm,coordinate_frame,output_ns,span_ms,latency_ms\n"
+        "1,1,65535,track_stable,1000000000,1,2,3,user_1,1200000000,240,200\n"
+        "2,2,1,track_stable,1100000000,1,2,3,user_1,1200000000,240,100\n"
+        "3,4,3,track_stable,1300000000,1,2,3,user_1,1400000000,240,100\n";
+    auto read=[&](QByteArray bytes){
+        QFile f(file);
+        require(f.open(QIODevice::WriteOnly)&&f.write(bytes)==bytes.size(),"write recorded timing");
+        f.close();return readRecordedTiming(file,rows,true);
+    };
+    const auto r=read(data);
+    QTextStream(stdout)<<"Output timing fixture: "<<r.summary()<<Qt::endl;
+    require(r.error.isEmpty()&&r.points.size()==3&&r.breaks==1&&r.maxGapMs==200&&r.maxBatch==2&&
+        r.p95Ms==200&&r.medianMs==100&&r.worstFrame==1,"timing separate frame gaps and batches");
+    TimingOptions o{3,10,999,999,50,50};
+    const auto sim=simulateRecorded(r,o);
+    require(sim.packets.size()==3&&sim.packets[0].readyMs==200&&sim.packets[1].ackMs==300&&
+        sim.packets[2].frame==4&&sim.minSlackMs==0&&sim.late==1,"no double count, serialized acknowledgement");
+    const auto csv=dir.filePath("sim.csv");
+    require(saveSimulation(csv,sim,o),"export original timing");
+    QFile saved(csv);
+    require(saved.open(QIODevice::ReadOnly)&&saved.readAll().contains("原软件出点相对时刻"),"recorded export label");
+    const auto html=dir.filePath("report.html");
+    require(writeTrackReport(html,"test",rows,{},{r}),"report timing");
+    QFile report(html);
+    require(report.open(QIODevice::ReadOnly)&&report.readAll().contains("同一输出时刻最多 2 点"),"report batch");
+    auto invalid=[&](QByteArray bad){
+        const auto badTiming=read(bad);
+        require(!badTiming.error.isEmpty()&&badTiming.points.empty(),"invalid output timing was accepted");
+    };
+    invalid(data.left(data.indexOf("3,4,3,")));
+    invalid(data+"1,2,3\n");
+    invalid(QByteArray(data).replace("2,2,1,","2,2,7,"));
+    invalid(QByteArray(data).replace("user_1,140","user_2,140"));
+    invalid(QByteArray(data).replace("240,200","240,100"));
+    invalid(QByteArray(data).replace("1100000000","1000000000"));
+    invalid(QByteArray(data).replace("1200000000,240,100","1150000000,240,50"));
+    invalid(QByteArray(data).replace("1,2,3,user","nan,2,3,user"));
+}
 void checkPlanning();
 int main(int argc, char **argv)
 {
@@ -1103,6 +1149,8 @@ int main(int argc, char **argv)
     using namespace weld;
     checkSmallEntry();
     checkTrace();
+    checkRecordedTiming();
+    log << "Recorded timing: output batches, gaps, bad logs, CSV, backlog OK" << Qt::endl;
     log << "Replay trace: spike, gaps, frame wrap and coordinate isolation OK" << Qt::endl;
     testDoubleBend();
     log << "Double bend: plate edge, two directions, three scales, manual and auto OK" << Qt::endl;
