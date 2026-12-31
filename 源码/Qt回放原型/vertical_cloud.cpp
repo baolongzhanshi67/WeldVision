@@ -138,7 +138,7 @@ struct Candidate {
     Plane a,b;Point axis,origin;double angle=0;
     Coverage coverage;
     std::vector<Section> rows;
-    int valid=0,segments=0;
+    int valid=0,segments=0,firstBin=0;
 };
 Candidate sections(const Points &points,Plane a,Plane b){
     Candidate out{};
@@ -165,6 +165,7 @@ Candidate sections(const Points &points,Plane a,Plane b){
         else slice.sides[1].add(q.dot(sideB),db,s);
     }
     if(bins.empty()||bins.rbegin()->first-bins.begin()->first>5000)return out;
+    out.firstBin=bins.begin()->first;
     for(int i=bins.begin()->first;i<=bins.rbegin()->first;++i){
         const auto &slice=bins[i];
         const auto &x=slice.sides[0],&y=slice.sides[1];
@@ -319,8 +320,126 @@ void reviewFoot(Result &r,const Candidate &c){
         s.segment=r.segments;
     }
 }
+
+// Work in the same axial bins for every pass. A run can only continue across
+// a change of pass when both passes independently see two consecutive corners.
+void reviewLayers(Result &r,const Candidate &c,const std::vector<size_t> &ends){
+    if(ends.size()<2)return;
+    std::vector<int> reach(r.rows.size(),-1),seen(r.rows.size());
+    std::vector<Points> measured(r.rows.size());
+    double worst=0;
+    int useful=0;
+    size_t begin=0;
+    for(size_t end:ends){
+        auto pass=sections(Points(r.points.begin()+begin,r.points.begin()+end),c.a,c.b);
+        begin=end;
+        bool used=false;
+        int first=-1;
+        for(int i=0;i<int(pass.rows.size());++i){
+            const int k=pass.firstBin+i-c.firstBin;
+            const auto &row=pass.rows[i];
+            if(k<0||k>=int(r.rows.size())||!row.segment){first=-1;continue;}
+            // A mismatch can invalidate the merged bin itself. Check independent
+            // observations before discarding that bin from the continuous run.
+            for(const auto &p:measured[k])worst=std::max(worst,cv::norm((row.point-p).cross(c.axis)));
+            measured[k].push_back(row.point);
+            if(!r.rows[k].segment){first=-1;continue;}
+            used=true;
+            ++seen[k];
+            if(first<0)first=k;
+            reach[first]=std::max(reach[first],k);
+        }
+        useful+=used;
+    }
+    int through=-1,common=0,run=0,firstGap=-1;
+    for(int k=0;k<int(r.rows.size());++k){
+        if(!r.rows[k].segment){through=-1;run=0;continue;}
+        run=seen[k]>=2?run+1:0;
+        common=std::max(common,run);
+        // Each consecutive triple must be supported by at least one pass.
+        through=std::max(through,reach[k]);
+        int need=k;
+        while(need<k+2&&need+1<int(r.rows.size())&&r.rows[need+1].segment==r.rows[k].segment)++need;
+        if(through<need&&firstGap<0)firstGap=k;
+    }
+    r.layerReview=QString("分层复核 · %1/%2 层支持交线，最长连续重叠 %3 格。")
+        .arg(useful).arg(ends.size()).arg(common);
+    if(common||worst>.65)r.layerReview+=QString("各层同格最大横向差 %1 mm。").arg(worst,0,'f',2);
+    if(worst>.65)r.layerReview+="重叠位置不符，请检查工件和坐标系。";
+    else if(firstGap>=0)r.layerReview+=QString("Z 约 %1 mm 附近缺少独立支持，换层至少重叠 2 个连续有效格。")
+        .arg(r.rows[firstGap].point[2],0,'f',1);
+    else if(useful<int(ends.size()))r.layerReview+="部分层未独立成段，请复核。";
+    else if(r.segments>1)r.layerReview+="缺测处分段，不跨空隙连接。";
+    else r.layerReview+="重叠检查通过，仍需核对同一工件。";
+    r.joinBlocked=firstGap>=0||worst>.65||useful<int(ends.size());
+    if(r.joinBlocked)r.layerReview+="已暂停合并轨迹预览。";
+}
+
+// Compare the upper envelopes within a single acquisition. A flat cutoff on
+// both faces gives no evidence of which plate ends first.
+std::optional<double> observedTop(const Points &points,size_t begin,size_t end,
+                                  const Candidate &c,const Point &last){
+    struct Band {double hi=-1e9,second=-1e9,low=1e9;unsigned coverage=0;};
+    std::array<std::array<Band,8>,2> bands{};
+    for(size_t i=begin;i<end;++i){
+        const Point &p=points[i];
+        const double da=c.a.distance(p),db=c.b.distance(p);
+        if(std::min(da,db)>.6)continue;
+        const Point q=p-last;
+        const double x=cv::norm(q.cross(c.axis)),h=q.dot(c.axis);
+        if(x<2||x>=18||h< -12)continue;
+        auto &v=bands[da<=db?0:1][int((x-2)/2)];
+        v.low=std::min(v.low,h);
+        if(h>=0&&h<12)v.coverage|=1u<<int(h/2);
+        if(h>v.hi){v.second=v.hi;v.hi=h;}
+        else v.second=std::max(v.second,h);
+    }
+    for(int side:{0,1}){
+        std::vector<double> heights;
+        for(auto v:bands[side])if(v.low< -3&&v.hi-v.second<.6)heights.push_back(v.hi);
+        if(heights.size()<6)continue;
+        const double top=median(heights);
+        if(top<0||top>4.5)continue;
+        // Do not use a disconnected patch above an occlusion as a taller plate.
+        const unsigned required=(1u<<int((top+6)/2))-1;
+        int supported=0;
+        for(int j=0;j<8;++j){
+            auto a=bands[side][j],b=bands[1-side][j];
+            if(a.second>top+.65){supported=0;break;}
+            const bool valid=a.low< -3&&std::abs(a.hi-top)<=.6&&a.hi-a.second<.6
+                &&b.low< -3&&b.second>=top+6&&(b.coverage&required)==required;
+            if(j<2&&!valid){supported=0;break;}
+            supported+=valid;
+        }
+        if(supported>=6)return top;
+    }
+    return {};
+}
+void reviewLimits(Result &r,const Candidate &c,const std::vector<size_t> &ends){
+    if(r.joinBlocked||!r.count)return;
+    auto first=std::find_if(r.rows.begin(),r.rows.end(),[](const auto &s){return s.segment;});
+    auto last=std::find_if(r.rows.rbegin(),r.rows.rend(),[](const auto &s){return s.segment;});
+    if(r.notch&&cv::norm(*r.notch-first->point)<=4.5){
+        r.raisedStart=r.notch;
+        r.limitReview=QString("向上焊 · 孔顶起点候选 Z %1 mm。").arg((*r.notch)[2],0,'f',2);
+    }else if(r.notch)r.limitReview="孔边与首段不相邻，不连接。";
+    std::vector<double> tops;
+    size_t begin=0;
+    for(auto end:ends){
+        auto h=observedTop(r.points,begin,end,c,last->point);
+        if(h)tops.push_back(*h);
+        begin=end;
+    }
+    if(!tops.empty()){
+        auto limits=std::minmax_element(tops.begin(),tops.end());
+        if(*limits.second-*limits.first<=.65)r.lowerTop=last->point+c.axis*median(tops);
+    }
+    if(r.lowerTop)r.limitReview+=QString("较低板顶候选 Z %1 mm，须排除视场裁切和遮挡。").arg((*r.lowerTop)[2],0,'f',2);
+    else r.limitReview+="未确认较低板顶，需拍到短板上沿和另一板延伸段。";
+}
 }
 std::vector<Points> tracks(const Result &r,bool descending){
+    if(r.joinBlocked)return {};
     std::vector<Points> out(r.segments);
     for(auto &s:r.rows)if(s.segment)out.at(s.segment-1).push_back(s.point);
     if(!out.empty()&&r.notch){
@@ -336,7 +455,9 @@ std::vector<Points> tracks(const Result &r,bool descending){
     }
     return out;
 }
-void extract(Result &r){
+static void extractPasses(Result &r,const std::vector<size_t> &ends){
+    r.joinBlocked=false;r.layerReview.clear();r.limitReview.clear();
+    r.raisedStart.reset();r.lowerTop.reset();
     r.sectionReview.clear();r.orderReview.clear();
     r.notch.reset();r.edge.clear();r.height=r.width=0;r.floorFound=false;r.review.clear();
     r.rows.clear();r.face.clear();r.count=r.segments=0;r.angle=r.tilt=0;r.error.clear();
@@ -372,12 +493,15 @@ void extract(Result &r){
     r.rows=std::move(best.rows);r.count=best.valid;r.segments=best.segments;
     r.angle=best.angle;r.tilt=std::acos(std::min(1.,best.axis[2]))*180/CV_PI;
     reviewFoot(r,best);
+    reviewLayers(r,best,ends);
+    reviewLimits(r,best,ends);
     r.face.reserve(r.points.size());
     for(auto p:r.points){
         double a=best.a.distance(p),b=best.b.distance(p);
         r.face.push_back(std::min(a,b)>1.2?0:a<=b?1:2);
     }
 }
+void extract(Result &r){extractPasses(r,{r.points.size()});}
 Points example(){
     Points p;
     std::mt19937 rng(1222);std::normal_distribution<double> noise(0,.065);
@@ -613,12 +737,14 @@ Result process(QString file,int threshold,int direction){
 }
 Result combine(QStringList paths,int threshold,int direction,std::optional<TrackingRegion> manual){
     Result r;
+    std::vector<size_t> ends;
     try{
         if(paths.isEmpty()){
             r.source="合成示例 · 竖线横扫 · 三层重叠";r.frame="demo";r.passes=3;
             for(double low:{0.,32.,64.}){
                 auto layer=sweep(low,low+42);
                 r.points.insert(r.points.end(),layer.begin(),layer.end());
+                ends.push_back(r.points.size());
             }
         }else{
             QSet<QString> seen;
@@ -636,11 +762,12 @@ Result combine(QStringList paths,int threshold,int direction,std::optional<Track
                     require(r.points.size()>n,"有一层为空，请检查输入文件。");r.frame="file";
                 }
                 ++r.passes;
+                ends.push_back(r.points.size());
             }
             r.source=QString("%1 组 · ").arg(r.passes)+(sessions?
                 (r.frame=="base"?QString("基座系"):"用户系 "+r.frame.mid(5)):"外部 XYZ · 同系待核");
         }
-        try{extract(r);}catch(const std::exception &e){r.error=QString::fromUtf8(e.what());}
+        try{extractPasses(r,ends);}catch(const std::exception &e){r.error=QString::fromUtf8(e.what());}
         if(direction==JointScan&&manual&&r.poses.total&&!r.sectionReview.isEmpty()){
             try{r.orderReview=compareOrders(r);}
             catch(const std::exception &){r.orderReview="点序复核未完成，仅保留原序结果。";}
@@ -682,7 +809,19 @@ void save(const Result &r,const QString &root,int threshold,int direction,QStrin
         auto p=*r.notch;s<<"candidate,"<<p[0]<<','<<p[1]<<','<<p[2]<<'\n';
         for(auto v:r.edge)s<<"edge,"<<v[0]<<','<<v[1]<<','<<v[2]<<'\n';
     });
+    if(r.raisedStart||r.lowerTop)write("vertical_candidates.csv",[&](QTextStream &s){
+        s<<"preview_only,frame,kind,segment,x_mm,y_mm,z_mm\n";
+        auto point=[&](QString kind,int segment,const Point &p){
+            s<<"true,"<<r.frame<<','<<kind<<','<<segment<<','<<p[0]<<','<<p[1]<<','<<p[2]<<'\n';
+        };
+        if(r.raisedStart)point("hole_top",1,*r.raisedStart);
+        if(r.lowerTop)point("lower_plate_top",r.segments,*r.lowerTop);
+    });
     write("复核说明.txt",[&](QTextStream &s){
+        if(!r.layerReview.isEmpty())s<<r.layerReview<<'\n';
+        if(!r.limitReview.isEmpty())s<<r.limitReview<<'\n';
+        if(r.raisedStart||r.lowerTop)
+            s<<"vertical_candidates.csv 仅作向上焊复核。hole_top 为孔顶起点候选，lower_plate_top 为较低板顶终点候选。不得跨段或直接用于控制。\n";
         if(!r.sectionReview.isEmpty())s<<r.sectionReview<<'\n';
         if(!r.orderReview.isEmpty())s<<r.orderReview<<'\n';
         for(const auto &note:r.regionNotes)s<<note<<'\n';

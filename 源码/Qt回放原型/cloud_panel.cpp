@@ -116,6 +116,13 @@ public:
                 p.setBrush(QColor("#ff8aa3"));p.drawEllipse(detail.first(),4,4);p.restore();
             }
         }
+        if(data.lowerTop){
+            auto mark=screen(*data.lowerTop);
+            p.setPen(QPen(QColor("#ffdd77"),2));p.setBrush(Qt::NoBrush);p.drawEllipse(mark,6,6);
+            const QRectF label(mark.x()+10,mark.y()-22,100,22);
+            p.fillRect(label,QColor("#112430"));
+            p.drawText(label,Qt::AlignCenter,"低板顶候选");
+        }
         p.setPen(Qt::white);p.drawText(14,23,data.source);
     }
 };
@@ -201,7 +208,7 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
     reference.setRange(-1,128);reference.setSpecialValueText("基座系");reference.setPrefix("用户系 ");reference.setValue(-1);
     reference.setToolTip("选择本次采集的坐标系，Z 轴向上。导入目录沿用原记录。");
     group->addWidget(&reference);
-    append.setText("追加下一层");append.setToolTip("勾选后，下一次采集或导入合并到当前组。新焊缝请取消。");
+    append.setText("追加下一层");append.setToolTip("同一条立缝、同一坐标系，上下层至少保留两个连续有效重叠截面。最上层拍过较低板顶。新焊缝请取消。");
     group->addWidget(&append);group->addWidget(&layerInfo);group->addStretch();
     remove.setText("撤回一层");group->addWidget(&remove);
     connect(&remove,&QPushButton::clicked,this,[this]{
@@ -255,6 +262,8 @@ CloudPanel::CloudPanel(std::function<void()> start,std::function<QString()> root
         auto text=hint+(!r.error.isEmpty()?r.error:r.review+" 上下界为观测范围，缺测不跨段。仅预览。");
         if(!r.sectionReview.isEmpty())text+="\n"+r.sectionReview;
         if(!r.orderReview.isEmpty())text+="\n"+r.orderReview;
+        if(!r.layerReview.isEmpty())text+="\n"+r.layerReview;
+        if(!r.limitReview.isEmpty())text+="\n"+r.limitReview;
         if(r.points.empty()&&!layers.isEmpty())
             message.setText(r.error+" 原有各层已保留，点「重新分析」可恢复原组。");
         else if(r.points.empty()&&r.poses.total)

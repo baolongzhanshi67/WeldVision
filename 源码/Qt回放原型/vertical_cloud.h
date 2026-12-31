@@ -37,6 +37,10 @@ struct Result {
     double angle=0,tilt=0;
     QString source,error,folder,frame,review;
     QString sectionReview,orderReview;
+    QString layerReview,limitReview;
+    bool joinBlocked=false;
+    // Observed bounds only. Neither is an instruction to extend the preview.
+    std::optional<Point> raisedStart,lowerTop;
     int passes=0,tool=-1;
     std::optional<Point> notch;
     Points edge;

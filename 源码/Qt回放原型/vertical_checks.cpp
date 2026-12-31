@@ -11,6 +11,7 @@ void testVertical(){
     auto demo=process({},80,0);
     if(!demo.error.isEmpty())throw std::runtime_error(demo.error.toStdString());
     check(demo.passes==3&&demo.segments==1&&demo.floorFound&&demo.notch.has_value(),"bottom scallop");
+    check(!demo.joinBlocked&&demo.raisedStart&&!demo.lowerTop,"common crop must not produce a top");
     check(std::abs(demo.height-5)<.65&&std::abs(demo.width-10)<1.3,"rim dimensions");
     auto down=tracks(demo,true);
     check(down.size()==1&&down.front().front()[2]>100&&cv::norm(down.front().back()-*demo.notch)<.01,"preview ends at rim");
@@ -43,6 +44,36 @@ void testVertical(){
     check(two.notch&&two.segments==2&&tracks(two,false).size()==2,"unscanned gap");
     auto three=combine({h+"/cloud.xyz",l+"/cloud.xyz",m+"/cloud.xyz"},80,1);
     check(three.notch&&three.segments==1&&three.count>=32,"overlap out of order");
+    check(!three.joinBlocked&&three.raisedStart&&tracks(three,false).size()==1,"three verified layers");
+    Result cap;cap.points=sweep(0,60);
+    cap.points.erase(std::remove_if(cap.points.begin(),cap.points.end(),[](Point p){
+        return p[0]>std::abs(p[1])&&p[2]>45.1;
+    }),cap.points.end());
+    extract(cap);
+    check(cap.raisedStart&&cap.lowerTop&&std::abs((*cap.lowerTop)[2]-45)<.3,"lower top and hole");
+    check(tracks(cap,false).back().back()[2]<(*cap.lowerTop)[2],"top must not extend measured path");
+    save(cap,dir.path(),80,1,out);
+    QFile tips(out+"/vertical_candidates.csv");
+    check(tips.open(QIODevice::ReadOnly),"endpoint review export");
+    const auto csv=tips.readAll();
+    check(csv.contains("hole_top")&&csv.contains("lower_plate_top")&&csv.count("true,")==2,"two review bounds");
+    Result interrupted;
+    for(auto p:cap.points)if(p[2]<45.2||p[2]>52)interrupted.points.push_back(p);
+    extract(interrupted);
+    check(!interrupted.lowerTop,"detached upper patch cannot support a top");
+    for(auto &p:cap.points)p=Point(-p[1]+100,p[0]+27,p[2]+80);
+    extract(cap);
+    check(cap.lowerTop&&std::abs((*cap.lowerTop)[2]-125)<.3,"rotated lower top");
+    QString touching,shifted;
+    layer.points=sweep(42,84,false);save(layer,dir.path(),80,1,touching);
+    auto butt=combine({l+"/cloud.xyz",touching+"/cloud.xyz"},80,1);
+    check(butt.count>0&&butt.joinBlocked&&tracks(butt,false).empty()&&!butt.raisedStart&&!butt.lowerTop,
+          "touching layers lack overlap");
+    layer.points=sweep(24,66,false);
+    for(auto &p:layer.points)p[0]+=.9;
+    save(layer,dir.path(),80,1,shifted);
+    auto mismatch=combine({l+"/cloud.xyz",shifted+"/cloud.xyz"},80,1);
+    check(mismatch.joinBlocked&&tracks(mismatch,false).empty(),"misaligned layers");
     save(three,dir.path(),80,1,out);
     check(QFile::exists(out+"/bottom_edge.csv")&&QFile::exists(out+"/vertical_preview.csv"),"preview files");
     check(combine({l+"/cloud.xyz",l+"/cloud.xyz"},80,1).points.empty(),"duplicate");
