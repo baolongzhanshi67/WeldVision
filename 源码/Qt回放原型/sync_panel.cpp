@@ -151,7 +151,14 @@ void LivePanel::submitBase(const ExperimentFrame &f,bool candidate,int row)
             return;
         }
     }
-    if(!f.position)return;
+    if(!f.position){
+        // A confirmed candidate is a second notification of a frame already logged.
+        if(!candidate){
+            baseSession->submitFramePose(f.time,f.index,f.deviceId);
+            pollBase();
+        }
+        return;
+    }
     const bool preview=!candidate&&(mode==ExperimentMode::FindStart||!f.stable);
     trajectory.item(row,0)->setData(Qt::UserRole+1,preview);
     trajectory.item(row,0)->setData(Qt::UserRole,f.index);
@@ -164,8 +171,10 @@ void LivePanel::pollBase()
 {
     if(!baseSession)return;
     baseSession->poll(alignment::nanos(),[this](const alignment::Output &o){
-        syncStatus(o.status);
         const auto &f=o.input;
+        // The session has written both timing logs. This is not a seam observation.
+        if(f.event=="frame_pose")return;
+        syncStatus(o.status);
         if(f.event=="cloud_profile"){
             cloud->matched(o);
             return;

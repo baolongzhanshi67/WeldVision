@@ -163,11 +163,14 @@ void Session::ingestOne(const QJsonObject &o,qint64 now){
     history.push_back(p);
     while(history.size()>64)history.pop_front();
 }
+void Session::submitFramePose(const FrameStamp &time,int index,quint64 deviceId){
+    submit({time,index,deviceId,"frame_pose",{},0,true});
+}
 void Session::submit(Observation v){
     if(other)other->submit(v);
     if(v.time.target<=lastTarget&&v.time.error.isEmpty())v.time.error="clock_order";
-    // A confirmed start refers back to an earlier preview frame.
-    if(v.time.error.isEmpty()&&v.event!="preview")lastTarget=v.time.target;
+    // A confirmed start can refer back across previews and pose-only frames.
+    if(v.time.error.isEmpty()&&v.event!="preview"&&v.event!="frame_pose")lastTarget=v.time.target;
     queue.push_back(std::move(v));
 }
 void Session::write(const Output &o){

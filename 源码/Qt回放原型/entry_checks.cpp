@@ -311,6 +311,93 @@ static void testBaseSync()
     auto receiver=[&](const Output &r){events.push_back(r);};
     auto first=sample(1,0,179),second=sample(2,200,-179);
     {
+        // A whole scan missed by the image detector must still support offline refitting.
+        QTemporaryDir tmp;
+        require(tmp.isValid(),"pose-only directory");
+        Clock frameClock;
+        require(frameClock.sample({1000000,t-ms,t+ms},hz),"pose-only camera anchor");
+        QJsonArray rows;
+        {
+            Session pair(hand,1);
+            pair.enableComparison(1);
+            pair.open(tmp.path());
+            auto ingest=[&](int seq,int at){
+                auto raw=sample(seq,at,0);
+                raw["base_sample"]=sample(seq,at,0);
+                raw.remove("base_from_tool");
+                raw["active_tool"]=7;raw["matrix_user"]=1;
+                raw["user_from_tool"]=eye::rows(pose(0,1000+at*.1));
+                pair.ingest(raw,t+(at+2)*ms);
+            };
+            ingest(1,0);
+            int seen=0;
+            for(int i=1;i<=50;++i){
+                const int at=i*100-50;
+                const auto ts=frameClock.frame(1000000+at*(hz/1000),hz,t+(at+42)*ms,Source::CameraClock,0);
+                pair.submitFramePose(ts,i,100+i);
+                rows.append(QJsonObject{{"pair",i},{"device_id",100+i}});
+                if(i%2==0){
+                    ingest(i/2+1,i*100);
+                    pair.poll(t+(i*100+2)*ms,[&](const Output &o){
+                        require(o.input.probe&&o.pose&&!o.point()&&o.status=="ok","pose without a seam point");
+                        ++seen;
+                    });
+                }
+            }
+            require(seen==50&&!pair.pending()&&pair.ioError.isEmpty(),"all missing frames paired");
+            for(const Session *s:{static_cast<const Session*>(&pair),pair.companion()})
+                require(!s->accepted&&!s->skipped&&!s->previews,"pose-only rows not counted as points");
+        }
+        for(auto name:{"time_match.csv","time_match_base.csv","coordinates.csv","base_points.csv","user_points.csv"}){
+            QFile file(tmp.filePath(name));
+            require(file.open(QIODevice::ReadOnly),"pose-only log");
+            const auto lines=file.readAll().trimmed().split('\n');
+            if(QString(name).startsWith("time_match")){
+                require(lines.size()==51,"one match per frame");
+                for(int i=1;i<lines.size();++i){
+                    const auto cells=lines[i].split(',');
+                    require(cells.size()==27&&cells[0].toInt()==i&&cells[1].toInt()==100+i&&
+                            cells[2]=="frame_pose"&&cells[3]=="ok"&&cells[7]=="1000000"&&
+                            cells[10].toLongLong()==t+(i*100-50)*ms,"frame identity and target time");
+                    for(int k=21;k<27;++k)require(cells[k].isEmpty(),"no fabricated XYZ");
+                }
+            }else require(lines.size()==1,"no pose-only rows in point exports");
+        }
+        CameraCalibration cam{};
+        cam.serial="sample";cam.width=640;cam.height=480;cam.eye=hand;
+        cam.intrinsic={700,0,320,0,700,240,0,0,1};cam.plane=cv::Vec4d{0,0,1,-400};
+        QJsonObject output{{"calibration",calibrationOutputFields(cam)},{"frame_clock","timestamp_latch"}};
+        QJsonObject cfg{{"camera_serial",cam.serial},{"mode","find_start"},{"comparison_user",1},
+                        {"base_output",output},{"user_output",output}};
+        ReplayCoordinates replay;
+        replay.load(tmp.path(),cfg,rows,{});
+        for(int i=0;i<rows.size();++i){
+            auto row=rows[i].toObject();
+            require(!replay.at(row,0).camera,"original remains empty");
+            row["u"]=320.;row["v"]=240.;
+            auto p=replay.at(row,1);
+            const double x=2+(i*100+50)*.1;
+            require(p.camera&&p.base&&p.user&&std::abs(p.base->x-x)<1e-5&&
+                    std::abs(p.user->x-x-1000)<1e-5,"refit uses exposure time, not host arrival");
+        }
+        Session mixed(hand);
+        mixed.ingest(first,t+ms);mixed.ingest(second,t+202*ms);
+        auto start=observation(1,50);start.event="start";
+        mixed.submitFramePose(observation(2,100).time,2,102);
+        mixed.submit(start);
+        FrameStamp bad;bad.error="no_clock";
+        mixed.submitFramePose(bad,3,103);
+        mixed.submitFramePose(observation(4,250).time,4,104);
+        std::vector<Output> log;
+        auto capture=[&](const Output &o){log.push_back(o);};
+        mixed.poll(t+300*ms,capture);
+        require(log.size()==3&&log[1].base&&log[2].status=="no_clock"&&mixed.pending(),"start back-reference and no clock");
+        mixed.poll(t+1100*ms,capture);
+        require(log.size()==4&&log.back().status=="timeout"&&!log.back().pose&&mixed.accepted==1&&!mixed.skipped,
+                "missing final pose must not be extrapolated");
+        QTextStream(stdout)<<"Pose-only: 50/50 dual-frame matches, zero seam exports, 50/50 refits, start/clock/timeout OK"<<Qt::endl;
+    }
+    {
         QTemporaryDir tmp;
         require(tmp.isValid(),"pose replay temp");
         CameraCalibration cam{};

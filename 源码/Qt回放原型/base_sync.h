@@ -93,6 +93,8 @@ public:
     void ingest(const QJsonObject &raw,qint64 now);
     void disconnect(QString why="disconnected");
     void submit(Observation point);
+    // Record matching evidence for a frame with no usable 3D measurement.
+    void submitFramePose(const FrameStamp &time,int index,quint64 deviceId);
     void poll(qint64 now,const std::function<void(const Output&)> &receive);
     bool pending() const {return !queue.empty()||(other&&other->pending());}
     int accepted=0,skipped=0,previews=0;
