@@ -615,7 +615,7 @@ Points project(const std::vector<cv::Point2d> &pixels,const CameraCalibration &c
 
 namespace {
 void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &identity,
-                 const std::optional<TrackingRegion> &manual){
+                 const std::optional<TrackingRegion> &manual,bool allowRecordedJoint=false){
     QDir d(dir);
     auto obj=readCameraCalibrationFile(d.filePath("experiment.json"));
     const bool user=obj.contains("user_output");
@@ -628,7 +628,8 @@ void readSession(Result &r,QString dir,int threshold,int direction,QJsonObject &
     require(identity.isEmpty()||identity==key,"各层的坐标系、工具或标定不一致，请分开分析。");
     identity=key;r.frame=frame;
     const bool boxed=obj["mode"]=="vertical_tracking_roi";
-    require(direction!=JointScan||manual.has_value(),
+    require(direction!=JointScan||manual.has_value()||(allowRecordedJoint&&boxed),
+            allowRecordedJoint?"行列联合需要采集时记录的单光条选区，请切换提取方向或导入已按框复算的 XYZ。":
             "行列联合只供离线复核，请先框选同一条跟踪激光，再点「按框复算」。");
     require((boxed||obj["mode"]=="vertical_tracking_laser")&&setup["frame_clock"]=="timestamp_latch",
             "请选择新版「立焊点云」采集目录。普通原图缺少逐帧同步位姿。");
@@ -707,6 +708,22 @@ void readText(Result &r,QString path){
         r.points.push_back(p);
     }
 }
+}
+Result measurementCloud(const QString &path,int threshold,int direction,QJsonObject &identity){
+    Result r;
+    QFileInfo f(path);
+    require(f.exists()&&!path.isEmpty(),"请选择有效的精扫目录或毫米 XYZ 文件。");
+    if(f.isDir()){
+        require(threshold>0&&threshold<255&&direction>=0&&direction<=JointScan,"无效光条参数。");
+        readSession(r,path,threshold,direction,identity,{},true);
+        r.source=(r.frame=="base"?QString("基座系"):"用户系 "+r.frame.mid(5))+" · "+r.poses.summary();
+    }else{
+        readText(r,path);
+        require(!r.points.empty(),"点云为空。");
+        r.frame="file";r.source="外部 XYZ · 坐标系由导入者核对";
+        identity=QJsonObject{{"frame",r.frame}};
+    }
+    return r;
 }
 // Compare the same validated XYZ offline. No reordered points or sections leave this function.
 static QString compareOrders(const Result &original){

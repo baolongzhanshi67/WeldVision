@@ -1240,10 +1240,15 @@ static void checkRecordedTiming()
     invalid(QByteArray(data).replace("1,2,3,user","nan,2,3,user"));
 }
 void checkPlanning();
+void checkGroove();
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     QTextStream log(stdout);
+    if(argc==2&&app.arguments()[1]=="--groove"){
+        checkGroove();
+        return 0;
+    }
     if(argc==3 && app.arguments()[1]=="--field-start"){
         checkStartRecordings(QDir(app.arguments()[2]));
         return 0;
@@ -1298,6 +1303,7 @@ int main(int argc, char **argv)
     testSeamEnd();
     log << "Welding path, user frame and end checks passed" << Qt::endl;
     checkPlanning();
+    checkGroove();
     log << "Trajectory preview checks passed" << Qt::endl;
     testTrajectoryLink();
     require(laserCandidates(cv::Mat::zeros(720,1024,CV_8U)).empty(),"blank region search");

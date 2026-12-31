@@ -4,6 +4,7 @@
 #include <QStringList>
 #include <QMap>
 #include <QRect>
+#include <QJsonObject>
 #include <optional>
 
 namespace vertical {
@@ -56,5 +57,7 @@ void extract(Result &r);
 std::vector<cv::Point2d> stripe(const cv::Mat &gray,int threshold,int direction,QRect box={});
 Points project(const std::vector<cv::Point2d> &pixels,const CameraCalibration &camera,const eye::Pose &pose);
 Result process(QString file,int threshold,int direction);
+// Reuse calibrated projection and frame validation, without assuming an inner fillet.
+Result measurementCloud(const QString &path,int threshold,int direction,QJsonObject &identity);
 void save(const Result &r,const QString &root,int threshold,int direction,QString &folder);
 }

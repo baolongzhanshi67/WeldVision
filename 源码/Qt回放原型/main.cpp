@@ -5,6 +5,7 @@
 #include "tracking_report.h"
 #include "seam_end.h"
 #include "corner_panel.h"
+#include "groove_panel.h"
 
 #include <QtWidgets>
 #include <QFutureWatcher>
@@ -191,6 +192,8 @@ public:
         startRegionAction->setEnabled(false);
         trackRegionAction->setEnabled(false);
         menu->addAction("墙角与过焊孔分析…",this,[this]{corner::review(this,activeFolder);});
+        menu->addAction("多层多道 · 对接坡口复核…",this,[this]{groove::review(this,activeFolder);})
+            ->setObjectName("grooveReview");
         menu->addAction("终点模拟…",this,[this]{corner::review(this);});
         reportAction=menu->addAction("导出跟踪报告",this,[this] {
             const auto path=QFileDialog::getSaveFileName(this,"导出报告","tracking_replay.html","网页 (*.html)");
