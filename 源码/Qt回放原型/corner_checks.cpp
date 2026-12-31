@@ -115,6 +115,35 @@ void checkCorners(){
     grazing.frames[35].issue="missing pose";
     check(!analyze(grazing).end,"do not bridge lost pose at T endpoint");
     out<<"T seam: 30 shape/step cases, short arm, transverse sweep and interruption passed"<<Qt::endl;
+    for(bool noise:{false,true})for(bool continuing:{false,true}){
+        auto conflict=simulateConflict(continuing,noise);
+        conflict.truth.reset();conflict.demo=false;
+        auto r=analyze(conflict);
+        int blocked=continuing?r.throughBlockedAt:r.gapBlockedAt;
+        check(blocked>0&&!r.end&&!r.confirmationIndex,"do not commit a conflicting B");
+        auto event=analyze(conflict,blocked),early=analyze(conflict,blocked-1);
+        check(!event.end&&!early.end&&!early.gapBlockedAt&&!early.throughBlockedAt,"causal B review");
+        auto o=report(conflict,event,blocked);
+        check(o[continuing?"b_blocked_by_continuation_index":"b_blocked_after_gap_index"].toInt()==blocked&&
+              o["candidate_mm"].toArray().isEmpty()&&o["analysis_only"].toBool(),"export rejected B without coordinates");
+    }
+    for(auto shape:{Plain,EndHole}){
+        auto t=simulate(shape,10,5,.5,false);t.mode=SeamLine;
+        // One briefly obscured upright must not permanently suppress a real end.
+        auto &f=t.frames[44];
+        f.joint.reset();
+        f.points.erase(std::remove_if(f.points.begin(),f.points.end(),[](P p){
+            return p[2]-35>.16&&p[2]-35<2.25&&std::abs((p-P(120,-80,35)).dot(P(-.6,.8,0)))<.45;
+        }),f.points.end());
+        check(analyze(t,45).rim.size()==1,"temporary break was actually observed");
+        auto r=analyze(t);
+        check(r.kind=="line_corner"&&r.end&&cv::norm(*r.end-*t.truth)<.4,"recover B after two arms return");
+    }
+    auto holeScan=simulate(SideHole);holeScan.mode=SeamLine;
+    auto a=analyze(holeScan);
+    check(a.end&&a.kind=="side_hole"&&a.firstRimAt>a.lastIndex&&a.firstRimAt<a.confirmationIndex&&
+          report(holeScan,a,a.confirmationIndex)["a_first_rim_index"].toInt()==a.firstRimAt,"A evidence");
+    out<<"T seam conflict, recovery and A evidence checks passed"<<Qt::endl;
     for(auto shape:{Plain,SideHole,EndHole,Open,Blind,Incomplete}){
         Scan s=simulate(shape);Result r=analyze(s);
         QString want=QStringList{"solid","side_hole","end_hole","free","unknown","unknown"}[int(shape)];

@@ -35,12 +35,18 @@ struct Result {
     Points rim;
     struct Pick { int index; P point; bool recovered; };
     std::vector<Pick> selected;
+    // T-seam review only. A rejected intersection is never an endpoint.
+    int gapBlockedAt=0,throughBlockedAt=0,oneThroughAt=0;
+    int firstRimAt=0;
+    double firstGapOffset=0;
+    bool usedMidpoint=false;
     int confirmationIndex=0;
     int evidenceCount=0; // Nonzero only for a revalidated historical decision.
 };
 Mode selectMode(int selection,const QJsonObject &seam);
 std::vector<cv::Point2d> ridges(const cv::Mat &gray,const weld::FitOptions &roi);
 Scan simulate(Shape shape,double width=10,double height=5,double step=.5,bool disturbed=true);
+Scan simulateConflict(bool continuing,bool disturbed);
 Result analyze(const Scan &scan,int through=-1);
 Result analyzeSeamLine(const Scan &scan,int begin,int end);
 QString xyz(const std::optional<P> &p);

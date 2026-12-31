@@ -167,6 +167,25 @@ struct Profile {
         }
         return false;
     }
+    // A transient transverse reflection can leave an excellent old crossing
+    // fit. Both connected arms extending well through it contradict a wall.
+    // A long return on the floor alone is possible even at a real wall.
+    bool continues(double x,const P &contact)const{
+        for(const auto &v:vertical)for(const auto &h:floor){
+            if(v.lo>.85||h.lo>.85||std::abs(v.intercept-h.intercept)>.55||
+               std::abs((v.intercept+h.intercept)*.5-contact[0])>=.42||
+               v.tip[0]<x+1.25||h.tip[0]<x+1.25)continue;
+            int sideCount=0,floorCount=0;
+            for(P p:local){
+                if(p[0]<=x+.55)continue;
+                if(std::abs(p[1])<.32&&p[2]>=v.lo&&p[2]<=v.hi)++sideCount;
+                if(std::abs(p[2])<.32&&h.tip[1]*p[1]>0&&
+                   std::abs(p[1])>=h.lo&&std::abs(p[1])<=h.hi)++floorCount;
+            }
+            if(sideCount>=3&&floorCount>=3)return true;
+        }
+        return false;
+    }
 };
 
 // Cross-seam turns on successive slices should lie on one transverse
@@ -260,6 +279,10 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
     r.along=b.along;r.lateral=b.side;r.up=b.up;
     Turns floorTurns{1},sideTurns{2},branch{1},trace{2};
     int last=-1;
+    // Keep the break even if its edge goes out of view. It blocks only B.
+    // Do not interrupt tracking, or prevent a confirmed rim from yielding A.
+    bool openGap=false;
+    int firstRim=0;
     double back=0,step=0,firstGap=0;
     for(int i=begin;i<end;++i){
         const Slice &f=scan.frames[i];
@@ -277,6 +300,7 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
         std::optional<P> best;
         double score=1e9;
         bool recovered=false;
+        bool jointSupported=false;
         auto offer=[&](P p,bool alt){
             const double distance=std::hypot(p[1],p[2]);
             double dx=last<0?0:p[0]-back;
@@ -292,10 +316,14 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
                 if(v.lo>.85||h.lo>.85||std::abs(v.intercept-h.intercept)>.55)continue;
                 double x=(v.intercept+h.intercept)*.5;
                 for(auto p:profile.local)
-                    if(std::abs(p[0]-x)<.42&&std::hypot(p[1],p[2])<.38)offer(p,true);
+                    if(std::abs(p[0]-x)<.42&&std::hypot(p[1],p[2])<.38){
+                        if(joint&&std::abs((*joint)[0]-x)<.42)jointSupported=true;
+                        offer(p,true);
+                    }
             }
         }
         if(best){
+            if(recovered||jointSupported)openGap=false;
             if(last>=0&&(*best)[0]-back>.1){
                 double travel=((*best)[0]-back)/(i-last);
                 step=step>0?.65*step+.35*travel:travel;
@@ -319,9 +347,28 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
         auto finish=[&](double x,bool hole){
             P candidate=b.onLine(x);
             if(scan.target&&cv::norm(candidate-*scan.target)>25)return false;
+            if(!hole&&openGap){
+                if(!r.gapBlockedAt)r.gapBlockedAt=f.index;
+                return false;
+            }
+            // A single double reflection is not a reliable contradiction.
+            if(!hole&&best&&(recovered||jointSupported)&&i>begin&&r.selected.size()>=2&&
+               profile.continues(x,*best)){
+                const auto &prev=r.selected[r.selected.size()-2];
+                if(prev.index==f.index-1&&Profile(scan.frames[i-1],b).continues(x,b.local(prev.point))){
+                    if(!r.throughBlockedAt)r.throughBlockedAt=f.index;
+                    floorTurns.observations.clear();
+                    sideTurns.observations.clear();
+                    branch.observations.clear();
+                    trace.observations.clear();
+                    return false;
+                }
+                r.oneThroughAt=f.index;
+            }
             r.end=candidate;r.confirmationIndex=f.index;
             r.kind=hole?"side_hole":"line_corner";
             r.message=hole?"A 点候选 · 当前立板下缘连续抬升":"B 点候选 · 焊缝与横向折线求交";
+            if(r.oneThroughAt)r.message+=" · 单帧穿过交点，需复核";
             return true;
         };
         for(auto &v:profile.vertical)if(v.hi<15&&profile.turns(v,2)){
@@ -358,12 +405,13 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
                 }
             }
             if(edge){
+                openGap=true;
                 if(!r.rim.empty()){
                     P prev=b.local(r.rim.back());
                     if((*edge)[2]<prev[2]-.4||(*edge)[0]<prev[0]-.5||
                        cv::norm(*edge-prev)>4)r.rim.clear();
                 }
-                if(r.rim.empty())firstGap=floorX;
+                if(r.rim.empty()){firstGap=floorX;firstRim=f.index;}
                 if(r.rim.empty()||cv::norm(*edge-b.local(r.rim.back()))>.12)
                     r.rim.push_back(b.world(*edge));
                 if(r.rim.size()>=3&&(*edge)[2]>=1.8&&
@@ -371,8 +419,13 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
                    (*edge)[0]-b.local(r.rim.front())[0]>.5&&i-last<=16){
                     // Bracket the transition only when the first observed
                     // gap is close. Otherwise keep the last contact estimate.
-                    double a=firstGap>back&&firstGap-back<=2?(firstGap+back)*.5:back;
-                    if(finish(a,true))return r;
+                    const bool bracket=firstGap>back&&firstGap-back<=2;
+                    if(finish(bracket?(firstGap+back)*.5:back,true)){
+                        r.firstRimAt=firstRim;
+                        r.firstGapOffset=firstGap-back;
+                        r.usedMidpoint=bracket;
+                        return r;
+                    }
                 }
             }else r.rim.clear();
         }
@@ -395,7 +448,10 @@ static Result analyzeSegment(const Scan &scan,int begin,int end){
             }
         }
     }
-    if(!r.rim.empty())return pending("疑似孔边 · 等待连续抬升和底板支持");
+    if(r.gapBlockedAt&&openGap)
+        return pending("疑似孔边后缺少两侧光条支撑，暂不判定 A 或 B");
+    if(openGap)return pending("疑似孔边 · 等待连续抬升或两侧光条恢复");
+    if(r.throughBlockedAt)return pending("两侧光条连续穿过交点，已排除旧 B 候选");
     if(scan.target&&r.last&&cv::norm(*r.last-*scan.target)>50)return pending("尚未进入粗终点 50 mm 范围");
     return pending(QString("直线筛选 %1 点 · 横向转折或孔边证据不足").arg(r.accepted));
 }

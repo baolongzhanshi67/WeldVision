@@ -120,7 +120,8 @@ void review(QWidget *parent,const QString &folder){
     QWidget controls;
     QComboBox model,mode;
     model.setObjectName("endShape");mode.setObjectName("analysisMode");
-    model.addItems({"无孔墙角","当前立板开孔","后方端板开孔","自由端","下缘遮挡","扫描不足"});
+    model.addItems({"无孔墙角","当前立板开孔","后方端板开孔","自由端","下缘遮挡","扫描不足",
+                    "孔边后出现低点","短时反光后继续"});
     model.setCurrentIndex(1);
     mode.addItems({"自动识别","板面相接 · 仅求交","板面相接＋查孔","T 型 · 焊缝直线＋孔边（试验）"});
     const auto chosenMode=[&]{return mode.currentIndex()==3?SeamLine:mode.currentIndex()==1?Wall:mode.currentIndex()==2?Inspect:Auto;};
@@ -146,6 +147,7 @@ void review(QWidget *parent,const QString &folder){
     auto *group=new QWidget;group->setFixedWidth(340);group->setStyleSheet("background:white;border-radius:6px;");
     auto *side=new QVBoxLayout(group);side->setSpacing(6);side->setContentsMargins(13,10,13,10);
     QLabel message,values,stats,frameName;
+    stats.setObjectName("cornerEvidence");
     values.setStyleSheet("font-size:14px;");stats.setStyleSheet("font-size:13px;");
     message.setObjectName("cornerMessage");values.setObjectName("cornerValues");
     message.setWordWrap(true);stats.setWordWrap(true);values.setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -176,13 +178,16 @@ void review(QWidget *parent,const QString &folder){
         auto row=[](QString label,QString s){return "<span style='color:#637987'>"+label+"</span><br><b>"+s.toHtmlEscaped().replace(" ","&nbsp;")+"</b><br>";};
         const bool recovered=!r.selected.empty()&&r.selected.back().recovered;
         QString label=recovered?"末个选点（轮廓补选）":"末个稳定点";
+        if(!r.end&&r.gapBlockedAt)label="末个选点（仅供复核）";
         if(r.last)label+=QString(" · 第 %1 帧").arg(r.lastIndex);
         QString text=row(label,xyz(r.last));
         if(scan.mode==SeamLine){
             text+=row("候选判定帧",r.confirmationIndex?QString::number(r.confirmationIndex):"—");
         }else text+=row("端板与焊缝延长线交点",xyz(r.wall));
         text+=row("几何终点候选",xyz(r.end));
-        if(scan.mode==SeamLine)text+=row("端点依据",r.kind=="side_hole"?"A · 回溯孔边起始位置":r.kind=="line_corner"?"B · 横向折线交点":"等待证据");
+        if(scan.mode==SeamLine)text+=row("端点依据",r.kind=="side_hole"?
+            (r.usedMidpoint?"A · 末选点与首个缺口投影间取中点":"A · 沿用末选点的沿缝位置"):
+            r.kind=="line_corner"?"B · 横向折线交点":"等待证据");
         else text+=row("过焊孔估算",r.width>0?QString("宽 %1 mm　高 %2 mm").arg(r.width,0,'f',2).arg(r.height,0,'f',2):
             r.kind=="solid"?"未见孔口":r.kind=="wall"?"未检查":r.kind=="free"?"自由端":"待确认");
         if(scan.demo)text+=row("模拟真值",xyz(scan.truth));
@@ -190,6 +195,11 @@ void review(QWidget *parent,const QString &folder){
         QString diag=QString("有效轮廓 %1 帧　端板支持 %2 帧").arg(r.matched).arg(r.wallFrames);
         if(scan.mode==SeamLine)diag=QString("有效轮廓 %1 帧　选中 %2 点\n其中轮廓补选 %3 点").arg(r.matched).arg(r.accepted)
             .arg(std::count_if(r.selected.begin(),r.selected.end(),[](const auto &p){return p.recovered;}));
+        if(r.firstRimAt)diag+=QString("\n孔边始于第 %1 帧 · 连续 %2 点\n首个缺口投影相对末选点 %3 mm")
+            .arg(r.firstRimAt).arg(r.rim.size()).arg(r.firstGapOffset,0,'f',2);
+        if(r.gapBlockedAt)diag+=QString("\n第 %1 帧拦截 B · 孔边后支撑不足").arg(r.gapBlockedAt);
+        if(r.throughBlockedAt)diag+=QString("\n第 %1 帧拦截 B · 两侧光条延伸").arg(r.throughBlockedAt);
+        if(r.oneThroughAt)diag+=QString("\n第 %1 帧两侧延伸，单帧需复核").arg(r.oneThroughAt);
         if(r.wall)diag+=QString("\n端板沿缝拟合 RMS %1 mm").arg(r.rms,0,'f',3);
         if(r.estimated)diag+=QString("\n其中 %1 帧按收帧时刻估算").arg(r.estimated);
         if(n&&!scan.frames[n-1].issue.isEmpty())diag+="\n当前帧 · "+scan.frames[n-1].issue;
@@ -199,6 +209,7 @@ void review(QWidget *parent,const QString &folder){
     };
     auto display=[&](Scan input){
         pause();scan=std::move(input);
+        mode.setEnabled(!scan.demo||model.currentIndex()<6);
         title.setText(scan.source.isEmpty()?"墙角与过焊孔分析":scan.source);
         controls.setVisible(scan.demo);
         view.reset();
@@ -219,8 +230,15 @@ void review(QWidget *parent,const QString &folder){
         refresh();
     };
     auto generate=[&]{
+        const bool conflict=model.currentIndex()>=6;
+        step.setEnabled(!conflict);
         bool hole=model.currentIndex()==1||model.currentIndex()==2;
         width.setEnabled(hole);height.setEnabled(hole);
+        if(conflict){
+            display(simulateConflict(model.currentIndex()==7,noise.isChecked()));
+            notice.setText("固定合成反例 · 忽略灰色参数。证据冲突时应拦截 B，不强判 A。仅供离线复核，不发送。");
+            return;
+        }
         auto data=simulate(Shape(model.currentIndex()),width.value(),height.value(),step.value(),noise.isChecked());
         data.mode=scan.demo?chosenMode():SeamLine;
         display(std::move(data));

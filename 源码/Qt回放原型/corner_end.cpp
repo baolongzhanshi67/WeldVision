@@ -84,6 +84,36 @@ Scan simulate(Shape shape,double width,double height,double step,bool disturbed)
     return data;
 }
 
+// Fixed, reproducible negative controls for the review dialog. No ground
+// truth or model identifier is passed to the decision logic.
+Scan simulateConflict(bool continuing,bool disturbed){
+    Scan s=simulate(continuing?Plain:SideHole,continuing?10.:5.,continuing?5.:7.,.5,disturbed);
+    s.mode=SeamLine;
+    const P origin(120,-80,35),axis(.8,.6,0),side(-.6,.8,0),up(0,0,1);
+    if(continuing){
+        s.truth.reset();
+        for(auto &f:s.frames){
+            double travel=(f.index-1)*.5-36;
+            if(travel<=-5.)continue;
+            f.points.clear();f.joint=origin+axis*travel;
+            for(int j=0;j<=160;++j){
+                P q=*f.joint+axis*(.08*j);
+                f.points.push_back(q+side*(j*.1));
+                f.points.push_back(q+up*(j*.1));
+            }
+        }
+    }else{
+        for(auto &f:s.frames)if(!f.joint){
+            double low=1e8;
+            for(P p:f.points){
+                P q=p-origin;
+                if(std::abs(q.dot(side))<.12&&q[2]>.22&&q[2]<low){low=q[2];f.joint=p;}
+            }
+        }
+    }
+    return s;
+}
+
 namespace {
 double median(std::vector<double> v){
     if(v.empty())return 0;
@@ -353,7 +383,7 @@ QJsonObject report(const Scan &s,const Result &r,int through){
     for(const auto &p:r.selected)if(!p.recovered){stableIndex=p.index;stable=p.point;}
     for(const auto &p:r.selected)selected.append(QJsonObject{{"index",p.index},{"xyz_mm",asJson(p.point)},
         {"source",p.recovered?"profile_bend":"stable_joint"}});
-    return {{"source",s.source},{"simulated",s.demo},{"frame",s.frame},{"mode",int(s.mode)},
+    QJsonObject o{{"source",s.source},{"simulated",s.demo},{"frame",s.frame},{"mode",int(s.mode)},
         {"line_picks",selected},{"confirmation_index",r.confirmationIndex?QJsonValue(r.confirmationIndex):QJsonValue()},
         {"status",r.kind},{"summary",r.message},{"analysis_only",true},{"motion_control",false},
         {"historical_review",r.evidenceCount>0},
@@ -363,6 +393,15 @@ QJsonObject report(const Scan &s,const Result &r,int through){
         {"normal",r.wall?asJson(r.normal):QJsonArray{}},{"wall_frames",r.wallFrames},
         {"wall_axial_rms_mm",r.rms},{"profiles",r.matched},{"arrival_estimates",r.estimated},
         {"hole_width_mm",r.width},{"hole_height_mm",r.height},{"rim_mm",rim},{"truth_mm",asJson(s.truth)}};
+    if(r.gapBlockedAt)o["b_blocked_after_gap_index"]=r.gapBlockedAt;
+    if(r.throughBlockedAt)o["b_blocked_by_continuation_index"]=r.throughBlockedAt;
+    if(r.oneThroughAt)o["b_single_extension_review_index"]=r.oneThroughAt;
+    if(r.firstRimAt){
+        o["a_first_rim_index"]=r.firstRimAt;
+        o["a_first_floor_offset_mm"]=r.firstGapOffset;
+        o["a_estimate"]=r.usedMidpoint?"midpoint":"last_contact";
+    }
+    return o;
 }
 
 Monitor::Monitor(const CameraCalibration &cal,int user,Mode mode,std::optional<P> target,bool arrival)
@@ -415,6 +454,7 @@ QString Monitor::summary()const{
     if(scan.mode==SeamLine&&result.end)
         return result.message+QString(" · 第 %1 帧判定 · XYZ ").arg(result.confirmationIndex)+xyz(result.end)+
             (failed?" · 记录失败":"");
+    if(scan.mode==SeamLine&&(result.gapBlockedAt||result.throughBlockedAt))return title+result.message;
     if(scan.mode==SeamLine&&!result.selected.empty()&&result.selected.back().index==scan.frames.back().index){
         const auto &pick=result.selected.back();
         return title+(pick.recovered?"轮廓补选":"直线筛选")+QString(" · XYZ ")+xyz(pick.point);
