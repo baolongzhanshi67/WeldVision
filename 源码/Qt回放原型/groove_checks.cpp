@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonArray>
+#include <QCryptographicHash>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <opencv2/imgcodecs.hpp>
@@ -25,6 +27,85 @@ template<class F> void mustReject(F test,const char *why){
 void put(const QString &path,const QByteArray &bytes){
     QFile file(path);
     check(file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size(),"groove fixture");
+}
+QByteArray getBytes(const QString &path){
+    QFile file(path);check(file.open(QIODevice::ReadOnly),"read groove fixture");
+    return file.readAll();
+}
+void rewriteReview(const QString &file,QJsonObject obj){
+    obj.remove("review_sha256");
+    auto hash=QCryptographicHash::hash(QJsonDocument(obj).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256);
+    obj["review_sha256"]=QString::fromLatin1(hash.toHex());
+    put(file,QJsonDocument(obj).toJson());
+}
+void resumeXYZ(const QString &root,bool vertical){
+    QDir dir(root+(vertical?"/立焊复扫":"/平焊复扫"));check(dir.mkpath("."),"local scans");
+    Settings cfg;cfg.vertical=vertical;cfg.reverse=vertical;cfg.pitch=1.5;cfg.yaw=vertical?-127.35:18.6;
+    Job job;QStringList paths;
+    for(int i=0;i<4;++i){
+        auto file=dir.filePath(QString("fixture-source-%1.xyz").arg(i));
+        QByteArray bytes;QTextStream out(&bytes,QIODevice::WriteOnly);out.setRealNumberPrecision(16);
+        for(auto p:example(cfg,i).points)out<<p[0]<<" "<<p[1]<<" "<<p[2]<<"\n";
+        out.flush();put(file,bytes);paths<<file;
+        if(i<3)job.push_back(measure(load(file,cfg),cfg,job,i,i?1:0));
+    }
+    const auto out=save(job,root),file=out+"/groove_review.json",csv=out+"/groove_sections.csv";
+    auto meta=getBytes(file),table=getBytes(csv);
+    check(!meta.contains("fixture-source")&&!meta.contains(dir.path().toUtf8())&&!meta.contains("calibration"),
+          "no raw path or calibration in review");
+    auto info=inspectReview(file);
+    check(!info.demo&&!info.folders&&info.stages.size()==3&&info.cfg.vertical==vertical&&
+        info.cfg.reverse==vertical&&info.cfg.pitch==1.5&&info.cfg.yaw==cfg.yaw,"replay settings");
+    QStringList inputs=paths.mid(0,3);
+    check(matchReview(file,dir.path())==inputs,"folder matching ignores unrelated scans");
+    int progress=0;
+    mustReject([&]{reopen(file,inputs,[&](int i,int n){++progress;return n==3&&i==0;});},"cancel between scans");
+    check(progress==2,"progress and cancellation boundaries");
+    auto resumed=reopen(file,inputs);
+    check(resumed.size()==3&&resumed[0]->count==30&&resumed[2]->count==29&&
+          !resumed[2]->position(resumed[2]->rows[21]),"restored gap");
+    resumed.push_back(measure(load(paths[3],cfg),cfg,resumed,2,2));
+    check(resumed.size()==4&&resumed.back()->count==30&&!resumed.back()->rows[21].areaChange,
+          "continue after restored gap");
+    auto dir2=save(resumed,root);
+    check(getBytes(file)==meta&&getBytes(csv)==table&&dir2!=out,"new review cannot overwrite older export");
+    auto more=reopen(dir2+"/groove_review.json",paths);
+    check(more.back()->pass==2&&more.back()->layer==2,"re-exported review opens");
+    auto wrong=inputs;wrong.swapItemsAt(1,2);
+    mustReject([&]{reopen(file,wrong);},"swapped pass inputs");
+    mustReject([&]{reopen(file,inputs.mid(0,2));},"missing pass input");
+    const auto xyz=getBytes(inputs[1]);
+    put(inputs[1],xyz+"100 -80 34\n");
+    mustReject([&]{reopen(file,inputs);},"same name modified measurement");
+    put(inputs[1],xyz);
+    auto renamed=dir.filePath("改名后的点云.xyz");
+    check(QFile::rename(inputs[1],renamed),"rename input");
+    check(matchReview(file,dir.path()).at(1).isEmpty(),"do not silently substitute another scan");
+    mustReject([&]{reopen(file,inputs);},"missing original");
+    inputs[1]=renamed;check(reopen(file,inputs).back()->count==29,"relink a renamed scan by content");
+    put(csv,table+"\n");
+    mustReject([&]{reopen(file,inputs);},"modified table");
+    QJsonObject json=QJsonDocument::fromJson(meta).object();
+    auto changed=json;
+    changed["table_sha256"]=QString::fromLatin1(QCryptographicHash::hash(table+"\n",QCryptographicHash::Sha256).toHex());
+    rewriteReview(file,changed);
+    mustReject([&]{reopen(file,inputs);},"recompute measurements and compare with the actual table");
+    put(csv,table);
+    changed=json;changed["pitch_mm"]=2;
+    put(file,QJsonDocument(changed).toJson());
+    mustReject([&]{inspectReview(file);},"edited settings");
+    changed=json;auto scans=changed["scans"].toArray();auto row=scans[2].toObject();
+    row["pass"]=3;scans[2]=row;changed["scans"]=scans;rewriteReview(file,changed);
+    mustReject([&]{inspectReview(file);},"invalid layer order");
+    changed=json;changed["motion_control"]=true;rewriteReview(file,changed);
+    mustReject([&]{inspectReview(file);},"not a review");
+    changed=json;changed["schema"]="groove_review_1";rewriteReview(file,changed);
+    mustReject([&]{inspectReview(file);},"old export has no measurements to match");
+    put(file,"{");
+    mustReject([&]{inspectReview(file);},"truncated manifest");
+    put(file,meta);
+    check(QFile::rename(csv,csv+".saved"),"retain table fixture");
+    mustReject([&]{reopen(file,inputs);},"missing table");
 }
 // An independent construction in a rotated workpiece frame, without using
 // either the demonstration generator or the measuring basis to define truth.
@@ -109,9 +190,27 @@ void imageRun(const QString &root,bool vertical){
                          std::abs(*r.angle-60.)<1.,"image groove dimensions");
         else check(r.rise&&std::abs(*r.rise-(cfg.designDepth-4.))<.1,"image surface");
         job.push_back(s);
+        auto original=poses;
         poses.replace("\"ticks\":\"8\"","\"ticks\":\"80\"");
         put(d.filePath("profile_poses.jsonl"),poses);
         mustReject([&]{load(d.path(),cfg);},"inconsistent frame timestamps");
+        put(d.filePath("profile_poses.jsonl"),original);
+        if(stage){
+            auto file=save(job,root)+"/groove_review.json";
+            auto info=inspectReview(file);
+            auto scans=matchReview(file,root);
+            check(!info.demo&&info.folders&&scans.size()==2&&reopen(file,scans).back()->count==11,
+                "raw image job replay");
+            check(!getBytes(file).contains("synthetic")&&!getBytes(file).contains("calibration"),"no raw identity");
+            put(d.filePath("profile_poses.jsonl"),poses);
+            mustReject([&]{reopen(file,scans);},"changed raw timing on replay");
+            put(d.filePath("profile_poses.jsonl"),original);
+            auto changed=header;auto setup2=setup;auto cal=setup2["calibration"].toObject();
+            cal["test_revision"]=2;setup2["calibration"]=cal;changed["base_output"]=setup2;
+            put(d.filePath("experiment.json"),QJsonDocument(changed).toJson());
+            mustReject([&]{reopen(file,scans);},"changed reference on replay");
+            put(d.filePath("experiment.json"),QJsonDocument(header).toJson());
+        }
     }
 }
 }
@@ -192,5 +291,10 @@ void checkGroove(){
     check(json["review_only"].toBool()&&json["simulated"].toBool()&&!json["motion_control"].toBool()&&
         !json.contains("calibration")&&!json.contains("path"),"review metadata");
     imageRun(dir.path(),false);imageRun(dir.path(),true);
+    auto replayDemo=reopen(out+"/groove_review.json",{});
+    check(replayDemo.size()==4&&replayDemo.back()->demo&&replayDemo[2]->count==29,"synthetic replay remains simulated");
+    mustReject([&]{reopen(out+"/groove_review.json",{"unexpected.xyz"});},"cannot relabel demonstration");
+    resumeXYZ(dir.path(),false);resumeXYZ(dir.path(),true);
+    log<<"Groove resume passed: raw pairs, both XYZ directions, relink, append, rollback, mismatches and gaps"<<Qt::endl;
     log<<"Groove checks passed: 48 synthetic BMPs, missing pose, wrong clock, fill changes, rejection and review export"<<Qt::endl;
 }

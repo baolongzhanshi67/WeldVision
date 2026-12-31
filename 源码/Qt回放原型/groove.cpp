@@ -3,7 +3,9 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
@@ -423,25 +425,14 @@ Job demonstration(Settings cfg){
     for(int i=0;i<4;++i)job.push_back(measure(example(cfg,i),cfg,job,std::min(i,2),i==3?2:i?1:0));
     return job;
 }
-QString save(const Job &job,const QString &parent){
-    require(!job.empty()&&!parent.trimmed().isEmpty(),"请选择输出目录。");
-    QDir folder(QDir(parent).filePath("坡口复核/"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz_")+
-                                      QUuid::createUuid().toString(QUuid::Id128).left(6)));
-    require(folder.mkpath("."),"无法创建复核目录。");
-    const auto &base=*job.front();
-    const auto a=axes(base.cfg);
-    auto array=[](Point p){return QJsonArray{p[0],p[1],p[2]};};
-    QJsonArray scans;
-    QSaveFile table(folder.filePath("groove_sections.csv"));
-    require(table.open(QIODevice::WriteOnly),"无法写入截面表。");
+namespace {
+void writeTable(const Job &job,QIODevice &table){
     QTextStream out(&table);
     out<<QChar(0xfeff)<<"review_only,simulated,frame,layer,pass,station,section_s_mm,segment,status,reference,"
          "visible_opening_mm,gap_mm,included_deg,mouth_mm,x_mm,y_mm,z_mm,center_rise_mm,"
          "remaining_area_mm2,area_reduction_mm2,added_center_offset_mm\n";
     for(const auto &scan:job){
         const auto &s=*scan;
-        scans.append(QJsonObject{{"layer",s.layer},{"pass",s.pass},{"valid",s.count},
-                                  {"total",int(s.rows.size())},{"segments",s.segments}});
         for(const auto &r:s.rows){
             out<<"1,"<<int(s.demo)<<','<<s.frame<<','<<s.layer<<','<<s.pass<<','<<r.key<<','<<num(r.s)<<','
                <<r.segment<<','<<(r.valid()?(r.breakBefore.isEmpty()?QString("有效"):r.breakBefore+"另起段"):r.issue)<<',';
@@ -453,12 +444,166 @@ QString save(const Job &job,const QString &parent){
             out<<'\n';
         }
     }
-    out.flush();require(out.status()==QTextStream::Ok&&table.commit(),"截面表保存失败。");
-    QJsonObject meta{{"schema","groove_review_1"},{"review_only",true},{"motion_control",false},
+    out.flush();require(out.status()==QTextStream::Ok,"截面表写入失败。");
+}
+// Recompute exactly the exported columns without writing a second copy
+// or allocating a buffer large enough for a full multi-pass table.
+class TableDigest final:public QIODevice {
+public:
+    QCryptographicHash hash{QCryptographicHash::Sha256};
+    TableDigest(){open(QIODevice::WriteOnly);}
+    bool isSequential()const override{return true;}
+    qint64 readData(char*,qint64)override{return -1;}
+    qint64 writeData(const char *p,qint64 n)override{hash.addData(QByteArrayView(p,n));return n;}
+};
+QString digest(const QByteArray &bytes){
+    return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+}
+QString nameHint(const QString &path){
+    // Hints are used only for matching names in the directory chosen by
+    // the user. The actual measurement and reference are verified separately.
+    return digest(QFileInfo(path).fileName().normalized(QString::NormalizationForm_C).toCaseFolded().toUtf8());
+}
+QString summaryDigest(const QJsonObject &meta){
+    return digest(QJsonDocument(meta).toJson(QJsonDocument::Compact));
+}
+QString tableDigest(const QDir &dir){
+    QFile table(dir.filePath("groove_sections.csv"));
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    require(table.open(QIODevice::ReadOnly)&&table.size()>0&&table.size()<=256LL*1024*1024&&
+            hash.addData(&table)&&table.error()==QFile::NoError,"请保留原始 groove_sections.csv 和复核说明在同一目录。");
+    return QString::fromLatin1(hash.result().toHex());
+}
+QJsonObject stageInfo(const Scan &s){
+    return {{"layer",s.layer},{"pass",s.pass},{"valid",s.count},{"total",int(s.rows.size())},
+            {"segments",s.segments},{"points_sha256",QString::fromLatin1(s.fingerprint.toHex())}};
+}
+QJsonObject metadata(const Job &job,const QString &tableHash){
+    const auto &base=*job.front();
+    const auto a=axes(base.cfg);
+    auto array=[](Point p){return QJsonArray{p[0],p[1],p[2]};};
+    QJsonArray scans;
+    for(const auto &s:job){
+        auto row=stageInfo(*s);
+        if(!s->demo)row["name_hint"]=nameHint(s->path);
+        scans.append(row);
+    }
+    QJsonObject meta{{"schema","groove_review_2"},{"review_only",true},{"motion_control",false},
+        {"vertical",base.cfg.vertical},{"reverse",base.cfg.reverse},{"yaw_deg",base.cfg.yaw},
+        {"table_sha256",tableHash},{"reference_sha256",summaryDigest(base.identity)},
         {"simulated",base.demo},{"frame",base.frame},{"along",array(a.along)},{"across",array(a.across)},
         {"outward",array(a.normal)},{"pitch_mm",base.cfg.pitch},{"given_depth_mm",base.cfg.designDepth},
         {"stripe_threshold",base.cfg.threshold},{"stripe_direction",base.cfg.direction},{"scans",scans},
         {"说明","毫米。同一截面仅在连续段内给出中心。焊前取两侧坡面下缘中点，道后为该横向位置的实测表面。可见下口仅为光条中断宽度。给定坡深结果是估算。剩余面积按两侧上沿连线以下计算，新增偏心为相邻两次有效道后表面升高部分的横向重心相对根部中心的偏移。无测量不补点，不含焊接指令。"}};
+    return meta;
+}
+QJsonObject readReview(const QString &path,Review &info){
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly)&&file.size()>0&&file.size()<=256*1024,"无法读取复核说明或文件大小不符。");
+    auto meta=QJsonDocument::fromJson(file.read(256*1024+1)).object();
+    require(meta.value("schema")!="groove_review_1","旧版结果缺少点云核对信息，请从焊前精扫重新导入。原截面表仍可查阅。");
+    require(meta.value("schema")=="groove_review_2"&&meta.value("review_only")==QJsonValue(true)&&
+            meta.value("motion_control")==QJsonValue(false),"请选择本软件导出的 groove_review.json。");
+    const auto check=meta.take("review_sha256").toString();
+    require(check==summaryDigest(meta),"复核说明有改动或缺损，请使用原始导出文件。");
+    require(meta.value("simulated").isBool()&&meta.value("vertical").isBool()&&meta.value("reverse").isBool()&&
+            !meta.value("frame").toString().isEmpty(),"缺少复核类型或坐标系说明。");
+    info.demo=meta.value("simulated").toBool();
+    info.folders=!info.demo&&meta.value("frame")!="file";
+    auto &c=info.cfg;
+    c.vertical=meta.value("vertical").toBool();c.reverse=meta.value("reverse").toBool();
+    c.yaw=meta.value("yaw_deg").toDouble(999);c.pitch=meta.value("pitch_mm").toDouble(-1);
+    c.designDepth=meta.value("given_depth_mm").toDouble(-1);
+    c.direction=meta.value("stripe_direction").toInt(-1);c.threshold=meta.value("stripe_threshold").toInt(-1);
+    axes(c);
+    require(c.threshold>=1&&c.threshold<=254&&c.direction>=0&&c.direction<=3,"复核光条参数不符。");
+    const auto scans=meta.value("scans").toArray();
+    require(!scans.isEmpty()&&scans.size()<=64&&(!info.demo||scans.size()==4),"复核道次数量不符。");
+    int previous=0,pass=0;
+    for(int i=0;i<scans.size();++i){
+        auto row=scans.at(i).toObject();
+        int l=row.value("layer").toInt(-1),p=row.value("pass").toInt(-1);
+        require(i==0?l==0&&p==0:((previous&&l==previous&&p==pass+1)||(l==previous+1&&p==1)),
+                "焊前或道次顺序不符，不能继续复核。");
+        require(row.value("points_sha256").toString().size()==64&&
+                (info.demo||row.value("name_hint").toString().size()==64),"缺少原始点云核对信息。");
+        info.stages.append(i?QString("%1 层 %2 道后").arg(l).arg(p):QString("焊前精扫"));
+        previous=l;pass=p;
+    }
+    return meta;
+}
+}
+Review inspectReview(const QString &file){
+    Review info;
+    readReview(file,info);
+    return info;
+}
+QStringList matchReview(const QString &file,const QString &parent){
+    Review info;
+    auto scans=readReview(file,info).value("scans").toArray();
+    require(!info.demo&&!parent.isEmpty()&&QFileInfo(parent).isDir(),"请选择原始精扫所在的目录。");
+    QDir root(parent);
+    const auto filters=(info.folders?QDir::Dirs:QDir::Files)|QDir::NoDotAndDotDot|QDir::NoSymLinks;
+    const auto names=info.folders?QStringList{"*"}:QStringList{"*.txt","*.xyz"};
+    QHash<QString,QString> found;
+    for(auto &entry:root.entryInfoList(names,filters,QDir::NoSort)){
+        auto key=nameHint(entry.fileName());
+        found[key]=found.contains(key)?QString():entry.absoluteFilePath();
+    }
+    QStringList paths;
+    QHash<QString,int> counts;
+    for(auto item:scans)++counts[item.toObject().value("name_hint").toString()];
+    for(auto item:scans){
+        auto hint=item.toObject().value("name_hint").toString();
+        paths.append(counts.value(hint)==1?found.value(hint):QString());
+    }
+    return paths;
+}
+Job reopen(const QString &file,const QStringList &sources,const std::function<bool(int,int)> &progress){
+    Review info;
+    auto meta=readReview(file,info);
+    const auto rows=meta.value("scans").toArray();
+    require(sources.size()==(info.demo?0:rows.size()),"请按原顺序提供每一道的精扫数据。");
+    const auto csv=tableDigest(QFileInfo(file).dir());
+    require(csv==meta.value("table_sha256").toString(),"截面表已变化或与说明不配套，请选择原始导出。");
+    Job job;
+    for(int i=0;i<rows.size();++i){
+        if(progress)require(progress(i,int(rows.size())),"已取消复算。");
+        auto item=rows.at(i).toObject();
+        try{
+            if(!info.demo)require(!sources[i].isEmpty()&&QFileInfo(sources[i]).isDir()==info.folders,
+                                  "原始精扫类型不符。");
+            auto data=info.demo?example(info.cfg,i):load(sources[i],info.cfg);
+            require(summaryDigest(data.identity)==meta.value("reference_sha256").toString(),
+                    "坐标系或标定已变化。");
+            auto scan=measure(std::move(data),info.cfg,job,item.value("layer").toInt(),item.value("pass").toInt());
+            item.remove("name_hint");
+            require(stageInfo(*scan)==item,"点云或结果与导出时不一致，请核对道次、文件及版本。");
+            job.push_back(std::move(scan));
+        }catch(const std::exception &e){
+            throw std::runtime_error((info.stages[i]+" · "+QString::fromUtf8(e.what())).toStdString());
+        }
+    }
+    if(progress)require(progress(int(rows.size()),int(rows.size())),"已取消复算。");
+    TableDigest check;writeTable(job,check);
+    require(QString::fromLatin1(check.hash.result().toHex())==csv,"复算结果有变化，不能接续旧版。请另建复核。");
+    auto actual=metadata(job,csv);
+    // A renamed or moved input is fine after verifying all measurements.
+    actual["scans"]=rows;
+    actual.remove("说明");meta.remove("说明");
+    require(actual==meta,"复核方向、来源或版本不一致。");
+    return job;
+}
+QString save(const Job &job,const QString &parent){
+    require(!job.empty()&&!parent.trimmed().isEmpty(),"请选择输出目录。");
+    QDir folder(QDir(parent).filePath("坡口复核/"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz_")+
+                                      QUuid::createUuid().toString(QUuid::Id128)));
+    require(!folder.exists()&&folder.mkpath("."),"无法创建复核目录。");
+    QSaveFile table(folder.filePath("groove_sections.csv"));
+    require(table.open(QIODevice::WriteOnly),"无法写入截面表。");
+    writeTable(job,table);require(table.commit(),"截面表保存失败。");
+    auto meta=metadata(job,tableDigest(folder));
+    meta["review_sha256"]=summaryDigest(meta);
     QSaveFile file(folder.filePath("groove_review.json"));auto bytes=QJsonDocument(meta).toJson();
     require(file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.commit(),"复核说明未保存，请检查目录空间。");
     return folder.path();

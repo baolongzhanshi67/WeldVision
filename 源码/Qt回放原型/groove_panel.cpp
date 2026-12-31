@@ -315,10 +315,76 @@ std::optional<Request> selectScan(QWidget *parent,const Job &job,QString root,bo
     }
     return req;
 }
-struct Outcome { Job scans;QString error; };
+std::optional<QStringList> chooseSources(QWidget *parent,const QString &file,const Review &info){
+    if(info.demo)return QStringList{};
+    QDialog d(parent);d.setObjectName("grooveRelink");d.setWindowTitle("核对原始精扫");d.resize(715,405);
+    auto layout=new QVBoxLayout(&d);
+    auto note=new QLabel(info.folders?
+        "选择存放各次采集目录的上一级目录。采集目录分散或改名时，请逐项重选。":
+        "选择存放各次 XYZ 的目录。点云分散或改名时，请逐项重选。");
+    note->setWordWrap(true);layout->addWidget(note);
+    auto batch=new QPushButton("整组匹配…");batch->setObjectName("grooveBatch");
+    layout->addWidget(batch,0,Qt::AlignLeft);
+    auto table=new QTableWidget(int(info.stages.size()),3);
+    table->setHorizontalHeaderLabels({"焊前 / 道次","原始精扫",""});
+    table->setObjectName("grooveSources");table->verticalHeader()->hide();
+    table->setColumnWidth(0,130);table->setColumnWidth(2,80);
+    table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
+    table->setTextElideMode(Qt::ElideMiddle);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionMode(QAbstractItemView::NoSelection);
+    table->verticalHeader()->setDefaultSectionSize(35);
+    layout->addWidget(table);
+    auto prompt=new QLabel;prompt->setWordWrap(true);prompt->setTextFormat(Qt::PlainText);layout->addWidget(prompt);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+    auto ok=buttons.button(QDialogButtonBox::Ok);ok->setText("复算并打开");
+    buttons.button(QDialogButtonBox::Cancel)->setText("取消");layout->addWidget(&buttons);
+    QStringList paths;QString dir=QFileInfo(file).absolutePath();
+    auto refresh=[&]{
+        int missing=0;
+        QSet<QString> seen;
+        for(int i=0;i<paths.size();++i){
+            auto &path=paths[i];auto item=table->item(i,1);
+            bool duplicate=!path.isEmpty()&&seen.contains(path.toCaseFolded());
+            seen.insert(path.toCaseFolded());
+            item->setText(path.isEmpty()?"请选择原始扫描":duplicate?"重复选择，请重选":QDir::toNativeSeparators(path));
+            item->setToolTip(QDir::toNativeSeparators(path));
+            missing+=path.isEmpty()||duplicate;
+        }
+        ok->setEnabled(!missing);
+        prompt->setText(missing?QString("还需核对 %1 项。整组匹配只查当前目录内同名的文件或目录。").arg(missing):
+            "请核对层号、道次和来源。复算会比对坐标系、点云和原截面表。验证失败会保留当前结果。");
+    };
+    for(int i=0;i<info.stages.size();++i){
+        paths.append(QString());table->setItem(i,0,new QTableWidgetItem(info.stages.at(i)));
+        table->setItem(i,1,new QTableWidgetItem);
+        auto button=new QPushButton("重选…");table->setCellWidget(i,2,button);
+        QObject::connect(button,&QPushButton::clicked,&d,[&,i]{
+            auto path=info.folders?QFileDialog::getExistingDirectory(&d,info.stages[i],dir):
+                QFileDialog::getOpenFileName(&d,info.stages[i],dir,"点云 (*.xyz *.txt)");
+            if(path.isEmpty())return;
+            paths[i]=path;dir=QFileInfo(path).absolutePath();refresh();
+        });
+    }
+    QObject::connect(batch,&QPushButton::clicked,&d,[&]{
+        auto chosen=QFileDialog::getExistingDirectory(&d,"选择原始精扫所在目录",dir);
+        if(chosen.isEmpty())return;
+        dir=chosen;
+        try{
+            auto possible=matchReview(file,dir);
+            if(possible.size()!=paths.size()){prompt->setText("复核说明发生变化，请取消后重新打开。");return;}
+            for(int i=0;i<possible.size();++i)if(!possible[i].isEmpty())paths[i]=possible[i];
+            refresh();
+        }catch(const std::exception &e){prompt->setText(QString::fromUtf8(e.what()));}
+    });
+    QObject::connect(&buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);
+    QObject::connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    refresh();if(!d.exec())return {};
+    return paths;
+}
+struct Outcome { Job scans;QString error;bool reopened=false; };
 class Window final:public QDialog {
     Job job;
-    QString root;
+    QString root,reviewRoot;
     bool saved=false;
     QFutureWatcher<Outcome> reader;
     Plot *plot=new Plot;
@@ -328,13 +394,63 @@ class Window final:public QDialog {
     Trend *trend=new Trend;
     QTableWidget *table=new QTableWidget;
     QComboBox *which=new QComboBox;
-    QPushButton *demo=new QPushButton("合成示例"),*start=new QPushButton("焊前精扫"),
+    QPushButton *demo=new QPushButton("合成示例"),*openButton=new QPushButton("打开复核"),*start=new QPushButton("焊前精扫"),
         *append=new QPushButton("追加道次"),*exportButton=new QPushButton("导出复核"),
         *undo=new QPushButton("移除末次"),*next=new QPushButton("下一处异常");
     QLabel *count=new QLabel,*summary=new QLabel,*value=new QLabel,*details=new QLabel,*notice=new QLabel;
+    bool exportCurrent(){
+        auto dir=QFileDialog::getExistingDirectory(this,"选择复核结果保存位置");
+        if(dir.isEmpty())return false;
+        try{
+            auto out=save(job,dir);saved=true;reviewRoot=out;
+            notice->setText("已保存　"+QDir::toNativeSeparators(out)+"　重新打开请选择 groove_review.json，并保留截面表和原始精扫。");
+            return true;
+        }catch(const std::exception &e){notice->setText("保存未完成 · "+QString::fromUtf8(e.what()));return false;}
+    }
     bool replace(){
-        return job.empty()||saved||job.front()->demo||QMessageBox::question(this,"切换复核",
-            "将替换当前未导出的复核结果。保留原始文件，是否继续？")==QMessageBox::Yes;
+        if(job.empty()||saved||job.front()->demo)return true;
+        QMessageBox box(QMessageBox::Question,"有未导出的复核",
+            "当前道次有未导出的变化。是否先导出？原始扫描和已导出的结果不受影响。",QMessageBox::NoButton,this);
+        auto keep=box.addButton("先导出",QMessageBox::AcceptRole);
+        auto discard=box.addButton("放弃更改",QMessageBox::DestructiveRole);
+        auto back=box.addButton("返回",QMessageBox::RejectRole);
+        box.setDefaultButton(back);box.setEscapeButton(back);box.exec();
+        return box.clickedButton()==discard||(box.clickedButton()==keep&&exportCurrent());
+    }
+    void openReview(){
+        auto file=QFileDialog::getOpenFileName(this,"打开已导出的坡口复核",reviewRoot.isEmpty()?root:reviewRoot,
+                                                "复核说明 (*.json)");
+        if(file.isEmpty())return;
+        try{
+            const auto info=inspectReview(file);
+            auto selected=chooseSources(this,file,info);
+            if(!selected||!replace())return;
+            reviewRoot=QFileInfo(file).absolutePath();
+            if(!selected->isEmpty())root=QFileInfo(selected->last()).absolutePath();
+            notice->setText("正在按原设置逐道复算并核对截面表…");
+            auto progress=new QProgressDialog("逐道复算。取消后将在当前扫描结束时停止。","取消复算",
+                                              0,int(info.stages.size())+1,this);
+            progress->setObjectName("grooveProgress");progress->setWindowTitle("核对复核记录");
+            progress->setWindowModality(Qt::WindowModal);progress->setMinimumDuration(500);
+            progress->setAutoClose(false);progress->setAutoReset(false);
+            connect(progress,&QProgressDialog::canceled,&reader,&QFutureWatcher<Outcome>::cancel);
+            connect(&reader,&QFutureWatcher<Outcome>::progressValueChanged,progress,&QProgressDialog::setValue);
+            connect(&reader,&QFutureWatcher<Outcome>::finished,progress,&QProgressDialog::deleteLater);
+            for(auto b:{demo,start,append,exportButton,undo,openButton})b->setEnabled(false);
+            reader.setFuture(QtConcurrent::run([file,paths=*selected](QPromise<Outcome> &promise){
+                Outcome r;r.reopened=true;
+                try{
+                    r.scans=reopen(file,paths,[&](int i,int n){
+                        if(!i)promise.setProgressRange(0,n+1);
+                        promise.setProgressValue(i);
+                        return !promise.isCanceled();
+                    });
+                }
+                catch(const std::exception &e){r.error=QString::fromUtf8(e.what());}
+                catch(...){r.error="复算未完成，请检查原始数据。";}
+                if(!promise.isCanceled())promise.addResult(std::move(r));
+            }));
+        }catch(const std::exception &e){notice->setText("未打开 · "+QString::fromUtf8(e.what()));}
     }
     void showRow(int row){
         int k=which->currentIndex();
@@ -401,6 +517,14 @@ class Window final:public QDialog {
         table->setCurrentCell(row,0);showRow(row);
         next->setEnabled(s.count<int(s.rows.size())||s.segments>1);
     }
+    void enableActions(){
+        const bool has=!job.empty(),sim=has&&job.front()->demo;
+        demo->setEnabled(true);start->setEnabled(true);
+        openButton->setEnabled(true);
+        append->setEnabled(has&&!sim&&job.back()->count>0&&job.size()<64);
+        undo->setEnabled(has&&!sim&&job.size()>1);
+        exportButton->setEnabled(has);
+    }
     void showJob(Job incoming,int active){
         plot->base=plot->current=plot->previous=nullptr;
         trend->scan.reset();
@@ -414,14 +538,12 @@ class Window final:public QDialog {
         const bool has=!job.empty(),sim=has&&job.front()->demo;
         which->setEnabled(has);
         toggle->setEnabled(has);
-        append->setEnabled(has&&!sim&&job.back()->count>0);
-        undo->setEnabled(has&&!sim&&job.size()>1);
-        exportButton->setEnabled(has);
+        enableActions();
         next->setEnabled(false);
         if(!has){
             summary->setText("平焊或立焊 · 直线 V 形对接缝 · 先扫后焊");
             count->setText("等待导入");value->setText("先查看焊前间隙、坡口夹角和根部中心。");
-            details->setText("完成一道后，用同一工件坐标系复扫。软件逐截面对照中心抬升和剩余截面积。");
+            details->setText("完成一道后，用同一工件坐标系复扫。点「打开复核」可核对已导出的道次并接续。");
             notice->setText("仅离线测量，不连接设备、不生成执行轨迹。长度单位 mm，面积单位 mm²。");
         }else{
             select(active);
@@ -464,13 +586,16 @@ public:
         head->addWidget(title);head->addStretch();
         auto closeButton=new QPushButton("关闭");
         auto help=new QPushButton("说明");
-        for(auto b:{demo,start,append,exportButton,help,closeButton})head->addWidget(b);
+        openButton->setObjectName("grooveOpen");
+        connect(openButton,&QPushButton::clicked,this,&Window::openReview);
+        for(auto b:{demo,openButton,start,append,exportButton,help,closeButton})head->addWidget(b);
         connect(help,&QPushButton::clicked,this,[this]{
             QMessageBox::information(this,"对接坡口复核说明",
                 "1. 焊前精扫\n导入单条直线 V 形坡口的毫米 XYZ 文件，或本软件「立焊点云」带逐帧位姿的采集目录。两侧各保留至少 3 mm 平坦板面。按实际坐标系选择方向。\n\n"
                 "2. 根部间隙\n默认用两侧坡面与钝边交界处测量。只见断光不量间隙。已独立测得坡深时可以填写，结果会标注推算。可见下口小于约 0.45 mm、贴合口和非 V 形坡口不适用。\n\n"
                 "3. 追加道次\n同一工件不要换坐标系。每次导入最新一道之后的扫描。灰色轮廓为焊前，紫色为上一道，青色为当前道。中心表面取焊前根部中心正上方。偏心正值沿截面向右。坡面基准被盖住时停止比较。\n\n"
-                "4. 复核结果\n点击橙色标记检查断光或跳变。导出保留分段和无效格，未确认的中心坐标留空。关闭前请导出。结果供测量复核，不生成焊接指令。");
+                "4. 复核结果\n点击橙色标记检查断光或跳变。导出保留分段和无效格，未确认的中心坐标留空。结果供测量复核，不生成焊接指令。\n\n"
+                "5. 接续道次\n导出后保留 JSON、原截面表和所有原始精扫。选「打开复核」读取 groove_review.json，点「整组匹配」选择原始数据所在目录。文件改名后可逐行重选。仅在逐道复算与原表一致时恢复。合成示例不能追加实拍。");
         });
         demo->setObjectName("grooveDemo");start->setObjectName("startGroove");append->setObjectName("appendGroove");
         exportButton->setObjectName("grooveSave");which->setObjectName("grooveStages");next->setObjectName("grooveNext");
@@ -541,12 +666,20 @@ public:
             }
         });
         connect(&reader,&QFutureWatcher<Outcome>::finished,this,[this]{
-            setEnabled(true);
+            setEnabled(true);enableActions();
+            if(reader.isCanceled()){notice->setText("已取消复算，保留原结果。");return;}
             try{
                 auto done=reader.result();
                 if(!done.error.isEmpty()){notice->setText("保留原结果 · "+done.error);return;}
                 int last=int(done.scans.size())-1;
                 showJob(std::move(done.scans),last);
+                if(done.reopened){
+                    saved=true;
+                    const QString prefix=job.front()->demo?"已复核合成示例，仅供演示。":
+                        job.back()->count?QString("已复算并核对 %1 次扫描。追加道次时请确认同一工件和坐标系。").arg(job.size()):
+                        QString("已复算并核对原记录。末次无有效连续段，请核查覆盖范围。");
+                    notice->setText(prefix);
+                }
             }catch(...){notice->setText("精扫复核未完成，保留原结果。");}
         });
         undo->setToolTip("只移出本次列表，不删除点云、原图或已保存结果");
@@ -555,18 +688,14 @@ public:
             auto left=job;left.pop_back();
             showJob(std::move(left),int(job.size())-2);
         });
-        connect(exportButton,&QPushButton::clicked,this,[this]{
-            auto dir=QFileDialog::getExistingDirectory(this,"选择复核结果保存位置");
-            if(dir.isEmpty())return;
-            try{
-                auto out=save(job,dir);saved=true;
-                notice->setText("已保存复核表和说明　"+QDir::toNativeSeparators(out));
-            }catch(const std::exception &e){notice->setText("保存未完成 · "+QString::fromUtf8(e.what()));}
-        });
+        connect(exportButton,&QPushButton::clicked,this,[this]{exportCurrent();});
         connect(closeButton,&QPushButton::clicked,this,&QDialog::reject);
         showJob({},-1);
     }
     ~Window()override{reader.waitForFinished();}
+    void reject()override{
+        if(!reader.isRunning()&&replace())QDialog::reject();
+    }
 };
 }
 void review(QWidget *parent,const QString &folder){

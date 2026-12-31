@@ -2,6 +2,8 @@
 #include <opencv2/core.hpp>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -62,5 +64,16 @@ Data example(const Settings &cfg,int stage);
 std::shared_ptr<const Scan> measure(Data data,const Settings &cfg,const Job &job={},int layer=0,int pass=0);
 Job demonstration(Settings cfg);
 QString save(const Job &job,const QString &parent);
+// The exported review only contains measurements and matching hints. Read
+// scan data exclusively from paths selected by the person opening the review.
+struct Review {
+    Settings cfg;
+    bool demo=false,folders=false;
+    QStringList stages;
+};
+Review inspectReview(const QString &file);
+QStringList matchReview(const QString &file,const QString &parent);
+Job reopen(const QString &file,const QStringList &sources,
+           const std::function<bool(int,int)> &progress={});
 QString describe(const Settings &cfg);
 }
