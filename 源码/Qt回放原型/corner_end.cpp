@@ -114,6 +114,33 @@ Scan simulateConflict(bool continuing,bool disturbed){
     return s;
 }
 
+Scan simulateContinuation(bool both,bool disturbed){
+    const double step=both?1.:.5;
+    auto s=simulate(Plain,10,5,step,disturbed);
+    auto open=simulate(Open,10,5,step,disturbed);
+    s.mode=SeamLine;s.truth.reset();
+    const P origin(120,-80,35),axis(.8,.6,0),side(-.6,.8,0),up(0,0,1);
+    // False early transverse return. Continue the two arms beyond the
+    // apparent wall, or leave just the floor visible past the crossing.
+    for(int i=0;i<int(open.frames.size());++i){
+        const double t=i*step-36;
+        if(t<(both?-1.:-4.))continue;
+        Slice next=open.frames[i];
+        if(both){
+            next.points.clear();next.joint.reset();
+            if(t<0)next.joint=origin+axis*t;
+            for(int j=0;j<=155;++j){
+                P q=origin+axis*(t+.08*j);
+                next.points.push_back(q+side*(j*.1));
+                next.points.push_back(q+up*(j*.1));
+            }
+        }
+        if(i<int(s.frames.size()))s.frames[i]=std::move(next);
+        else s.frames.push_back(std::move(next));
+    }
+    return s;
+}
+
 namespace {
 double median(std::vector<double> v){
     if(v.empty())return 0;
@@ -402,6 +429,38 @@ QJsonObject report(const Scan &s,const Result &r,int through){
         o["a_estimate"]=r.usedMidpoint?"midpoint":"last_contact";
     }
     return o;
+}
+
+// Only the offline review can inspect profiles after the proposed endpoint.
+// Keep the original monitor record immutable and preserve its provenance.
+QJsonObject reviewReport(const Scan &s,int throughIndex){
+    const auto stop=std::upper_bound(s.frames.begin(),s.frames.end(),throughIndex,
+                                     [](int index,const Slice &frame){return index<frame.index;});
+    const auto r=analyze(s,int(stop-s.frames.begin()));
+    auto obj=report(s,r,throughIndex);
+    const auto check=reviewContinuation(s,r,throughIndex);
+    if(check.floorAt){
+        obj["b_floor_extension_start"]=check.floorAt;
+        obj["b_floor_extension_frames"]=check.floorFrames;
+        obj["b_needs_review"]=true;
+        obj["b_floor_review"]="底板单侧延伸，需排查后方孔口、反光或视场裁切。";
+    }
+    if(check.through){
+        obj["status"]="b_continuation_conflict";
+        obj["summary"]="原 B 交点后仍有沿缝前进的双侧折点，复核时隔离该候选。";
+        obj["b_needs_review"]=true;
+        obj["b_original_geometry_mm"]=asJson(r.end);
+        obj["b_original_index"]=r.confirmationIndex;
+        obj["b_continuation_first_index"]=check.first;
+        obj["b_continuation_index"]=check.through;
+        obj["b_continuation_count"]=check.observations;
+        obj["b_continuation_first_mm"]=asJson(check.start);
+        obj["b_continuation_last_mm"]=asJson(check.finish);
+        obj["b_continuation_axial_mm"]=QJsonArray{check.firstMm,check.throughMm};
+        obj["candidate_mm"]=QJsonArray{};
+        obj["confirmation_index"]=QJsonValue(QJsonValue::Null);
+    }
+    return obj;
 }
 
 Monitor::Monitor(const CameraCalibration &cal,int user,Mode mode,std::optional<P> target,bool arrival)

@@ -471,4 +471,97 @@ Result analyzeSeamLine(const Scan &scan,int begin,int end){
     }
     return analyzeSegment(scan,begin,end);
 }
+
+Continuation reviewContinuation(const Scan &scan,const Result &r,int throughIndex){
+    Continuation out;
+    if(scan.mode!=SeamLine||!r.end||r.kind!="line_corner"||r.confirmationIndex<=0||
+       !scan.error.isEmpty()||cv::norm(r.along)<.9)return out;
+    // Frame numbers can start anywhere in a recorded window.
+    const auto stop=std::upper_bound(scan.frames.begin(),scan.frames.end(),throughIndex,
+                                     [](int index,const Slice &s){return index<s.index;});
+    const int n=int(stop-scan.frames.begin());
+    auto it=std::lower_bound(scan.frames.begin(),stop,r.confirmationIndex,
+                             [](const Slice &s,int index){return s.index<index;});
+    if(it==stop||it->index!=r.confirmationIndex)return out;
+    const int at=int(it-scan.frames.begin());
+    const Basis b{*r.end,r.along,r.lateral,r.up};
+    // The floor may continue through a real opening in the rear plate.
+    // A long reflection on this arm is a review hint, never a rejection.
+    for(int i=at;i>=std::max(0,at-8);--i){
+        const auto &f=scan.frames[i];
+        if(i<at&&!adjacent(f,scan.frames[i+1]))break;
+        if(!f.issue.isEmpty()||f.points.empty())break;
+        const auto selected=std::lower_bound(r.selected.begin(),r.selected.end(),f.index,
+            [](const Result::Pick &pick,int index){return pick.index<index;});
+        if(selected==r.selected.end()||selected->index!=f.index){
+            if(out.floorAt||i<at-4)break;
+            continue;
+        }
+        const auto p=b.local(selected->point);
+        Profile a(f,b);
+        if(a.continues(0,p))break;
+        int transverse=0;
+        for(auto q:a.local)if(std::abs(q[0])<.55&&std::abs(q[1])>.48&&q[2]>.48)++transverse;
+        if(transverse>=3)break;
+        bool crosses=false;
+        for(auto &h:a.floor){
+            if(h.lo>.85||h.tip[0]<1.25||std::abs(h.intercept-p[0])>.55)continue;
+            int count=0;
+            for(P q:a.local)if(q[0]>.55&&std::abs(q[2])<.32&&h.tip[1]*q[1]>0&&
+                std::abs(q[1])>=h.lo&&std::abs(q[1])<=h.hi)++count;
+            if(count>=3)crosses=true;
+        }
+        if(!crosses)break;
+        out.floorAt=f.index;++out.floorFrames;
+    }
+    // A continued stripe tip is not a continued seam. Reconstruct a
+    // contact only with two connected rays meeting at an observed point.
+    // Keep the original seam fixed and never bridge a time or pose gap.
+    // Require at least three moving contacts. The last must be past
+    // the proposed intersection, not merely at the edge of its tolerance.
+    int first=0,count=0;
+    P start{},last{};
+    double lastSide=0,lastFloor=0;
+    for(int i=at;i<std::min(n,at+17);++i){
+        const auto &f=scan.frames[i];
+        if((i>at&&!adjacent(scan.frames[i-1],f))||!f.issue.isEmpty()||f.points.empty())break;
+        Profile a(f,b);
+        std::optional<P> contact;
+        double score=1e9,sideX=0,floorX=0;
+        for(const auto &v:a.vertical)for(const auto &h:a.floor){
+            // Both tips must extend forward from their own intercepts.
+            // A later, reversed stripe can lie wholly beyond the crossing.
+            if(v.lo>.85||h.lo>.85||std::abs(v.intercept-h.intercept)>.55||
+               v.tip[0]<1.25||h.tip[0]<1.25||v.tip[0]<=v.intercept||h.tip[0]<=h.intercept)continue;
+            const double x=(v.intercept+h.intercept)*.5;
+            if(x < -6||x>10)continue;
+            for(auto p:a.local){
+                const double radial=std::hypot(p[1],p[2]);
+                if(p[0] < -6||p[0]>10||std::abs(p[0]-x)>=.42||radial>=.38)continue;
+                const double error=radial+std::abs(p[0]-x);
+                if(error<score){
+                    score=error;contact=p;sideX=v.intercept;floorX=h.intercept;
+                }
+            }
+        }
+        if(!contact||!a.continues(0,*contact)){count=0;continue;}
+        const P p=*contact;
+        // A bright sample can jitter at a stationary joint. Both independently
+        // fitted intercepts must advance with it by the seed sampling distance.
+        const double dv=sideX-lastSide,dh=floorX-lastFloor;
+        lastSide=sideX;lastFloor=floorX;
+        if(!count||p[0]-last[0]<.10||p[0]-last[0]>6||dv<.15||dh<.15||dv>6||dh>6){
+            // Do not start a new sequence farther away than a single
+            // admissible tracking step from the proposed crossing.
+            if(p[0]>6){count=0;continue;}
+            first=f.index;count=1;start=last=p;continue;
+        }
+        last=p;++count;
+        if(count<3||p[0]<.65||p[0]-start[0]<.65)continue;
+        out.shown=i+1;out.first=first;out.through=f.index;out.observations=count;
+        out.firstMm=start[0];out.throughMm=p[0];out.start=b.world(start);out.finish=b.world(p);
+        break;
+    }
+    return out;
+}
 }

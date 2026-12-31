@@ -13,6 +13,7 @@ class View final:public QWidget{
 public:
     const Scan *scan=nullptr;
     Result result;
+    Continuation check;
     int count=0;
     View(){setMinimumSize(300,230);setCursor(Qt::OpenHandCursor);}
     void reset(){az=.53;el=-.42;scale=1;update();}
@@ -30,7 +31,7 @@ public:
                 scan&&!scan->error.isEmpty()?scan->error:"等待轮廓");return;
         }
         const auto &r=result;
-        const int shown=r.evidenceCount?r.evidenceCount:count;
+        const int shown=check.shown?check.shown:r.evidenceCount?r.evidenceCount:count;
         const int begin=std::max(0,shown-160);
         P origin{};
         if(r.wall)origin=*r.wall;
@@ -96,12 +97,22 @@ public:
             auto pos=screen(*p);g.setPen(QPen(c,2.5));g.drawEllipse(pos,radius,radius);
         };
         marker(r.last,!r.selected.empty()&&r.selected.back().recovered?QColor("#78f2b3"):Qt::white,5);
-        marker(r.wall,QColor("#54d9c1"),8);marker(r.end,QColor("#ff8967"),12);
+        marker(r.wall,QColor("#54d9c1"),8);
+        if(check.through){
+            marker(check.start,QColor("#48e2ec"),6);marker(check.finish,QColor("#48e2ec"),6);
+            const auto pos=screen(*r.end);
+            g.setPen(QPen(QColor("#ff9669"),2.5));
+            g.drawLine(pos+QPointF(-8,-8),pos+QPointF(8,8));
+            g.drawLine(pos+QPointF(-8,8),pos+QPointF(8,-8));
+        }else marker(r.end,check.floorAt?QColor("#ffca54"):QColor("#ff8967"),12);
         g.setPen(QColor("#c6dce5"));
-        const auto caption=r.evidenceCount?QString("判定依据 · 截至第 %1 帧 · %2 点").arg(r.confirmationIndex).arg(points):
+        const auto caption=check.through?QString("后续复核 · 第 %1 至 %2 帧沿原焊缝前进").arg(check.first).arg(check.through):
+            r.evidenceCount?QString("判定依据 · 截至第 %1 帧 · %2 点").arg(r.confirmationIndex).arg(points):
             QString("近端 %1 帧   /   %2 点   ·   拖动旋转，滚轮缩放").arg(shown-begin).arg(points);
         g.drawText(16,26,points?caption:"无有效三维轮廓");
-        g.drawText(16,height()-16,scan->mode==SeamLine?"灰 原折点   白 选中   绿 轮廓补选   橙 孔边   红 候选":
+        g.drawText(16,height()-16,check.through?"橙叉 原交点   青圈 后续复核首末点   白 选中":
+            check.floorAt?"黄圈 待复核交点   白 选中   绿 轮廓补选":
+            scan->mode==SeamLine?"灰 原折点   白 选中   绿 轮廓补选   橙 孔边   红 候选":
             width()<530?"白 折点   黄 光条   青 端板   橙 孔边   红 终点候选":
             "白色  折点   ·   黄色  当前光条   ·   青色  端板   ·   橙色  孔边   ·   红圈  终点候选");
     }
@@ -121,7 +132,7 @@ void review(QWidget *parent,const QString &folder){
     QComboBox model,mode;
     model.setObjectName("endShape");mode.setObjectName("analysisMode");
     model.addItems({"无孔墙角","当前立板开孔","后方端板开孔","自由端","下缘遮挡","扫描不足",
-                    "孔边后出现低点","短时反光后继续"});
+                    "孔边后出现低点","短时反光后继续","交点后焊缝延续","底板单侧延伸"});
     model.setCurrentIndex(1);
     mode.addItems({"自动识别","板面相接 · 仅求交","板面相接＋查孔","T 型 · 焊缝直线＋孔边（试验）"});
     const auto chosenMode=[&]{return mode.currentIndex()==3?SeamLine:mode.currentIndex()==1?Wall:mode.currentIndex()==2?Inspect:Auto;};
@@ -151,15 +162,15 @@ void review(QWidget *parent,const QString &folder){
     values.setStyleSheet("font-size:14px;");stats.setStyleSheet("font-size:13px;");
     message.setObjectName("cornerMessage");values.setObjectName("cornerValues");
     message.setWordWrap(true);stats.setWordWrap(true);values.setTextInteractionFlags(Qt::TextSelectableByMouse);
-    message.setStyleSheet("font-size:16px;font-weight:bold;background:#e0f1ef;color:#106257;padding:8px;");
     frameName.setStyleSheet("font-weight:bold;");
     side->addWidget(&message);side->addWidget(&frameName);
     side->addWidget(&values);side->addWidget(&stats);side->addStretch();
     body->addWidget(group);root->addLayout(body,1);
-    QPushButton play("播放");QSlider slider(Qt::Horizontal);QLabel pos;
+    QPushButton play("播放"),compare("原判定帧");QSlider slider(Qt::Horizontal);QLabel pos;
+    compare.setObjectName("cornerCompare");
     slider.setObjectName("endFrame");play.setObjectName("playEnd");pos.setMinimumWidth(126);
     auto *bar=new QHBoxLayout;
-    bar->addWidget(&play);bar->addWidget(&slider,1);bar->addWidget(&pos);bar->addWidget(&reset);
+    bar->addWidget(&play);bar->addWidget(&slider,1);bar->addWidget(&pos);bar->addWidget(&compare);bar->addWidget(&reset);
     root->addLayout(bar);
     auto *footer=new QHBoxLayout;
     notice.setWordWrap(true);notice.setStyleSheet("color:#456377;");
@@ -170,9 +181,19 @@ void review(QWidget *parent,const QString &folder){
     auto refresh=[&]{
         scan.mode=chosenMode();
         int n=std::min(slider.value(),int(scan.frames.size()));
-        view.scan=&scan;view.count=n;view.result=analyze(scan,n);view.update();
+        view.scan=&scan;view.count=n;view.result=analyze(scan,n);
         const auto &r=view.result;
-        message.setText(r.message);
+        view.check=reviewContinuation(scan,r,n?scan.frames[n-1].index:0);view.update();
+        const auto &check=view.check;
+        const bool canCompare=n&&scan.mode==SeamLine&&r.kind=="line_corner"&&r.confirmationIndex>0&&
+                              r.confirmationIndex<scan.frames.back().index;
+        compare.setVisible(canCompare);
+        if(canCompare)compare.setText(scan.frames[n-1].index==r.confirmationIndex?"复核后续":"原判定帧");
+        message.setStyleSheet(check.through||check.floorAt?
+            "font-size:16px;font-weight:bold;background:#fff0d7;color:#914311;padding:8px;":
+            "font-size:16px;font-weight:bold;background:#e0f1ef;color:#106257;padding:8px;");
+        message.setText(check.through?"交点后仍见同线折点，已隔离 B 候选":
+                        check.floorAt?"B 候选待复核 · 底板光条单侧延伸":r.message);
         pos.setText(n?QString("第 %1 / %2 帧").arg(scan.frames[n-1].index).arg(scan.frames.back().index):"无数据");
         frameName.setText(scan.frame+"  ·  X    Y    Z  (mm)");
         auto row=[](QString label,QString s){return "<span style='color:#637987'>"+label+"</span><br><b>"+s.toHtmlEscaped().replace(" ","&nbsp;")+"</b><br>";};
@@ -182,11 +203,12 @@ void review(QWidget *parent,const QString &folder){
         if(r.last)label+=QString(" · 第 %1 帧").arg(r.lastIndex);
         QString text=row(label,xyz(r.last));
         if(scan.mode==SeamLine){
-            text+=row("候选判定帧",r.confirmationIndex?QString::number(r.confirmationIndex):"—");
+            text+=row(check.through?"原几何判定帧":"候选判定帧",r.confirmationIndex?QString::number(r.confirmationIndex):"—");
         }else text+=row("端板与焊缝延长线交点",xyz(r.wall));
-        text+=row("几何终点候选",xyz(r.end));
+        text+=row(check.through?"原交点（已隔离）":check.floorAt?"几何交点（待复核）":"几何终点候选",xyz(r.end));
         if(scan.mode==SeamLine)text+=row("端点依据",r.kind=="side_hole"?
             (r.usedMidpoint?"A · 末选点与首个缺口投影间取中点":"A · 沿用末选点的沿缝位置"):
+            check.through?"后续折点与交点矛盾，复核导出不列候选":
             r.kind=="line_corner"?"B · 横向折线交点":"等待证据");
         else text+=row("过焊孔估算",r.width>0?QString("宽 %1 mm　高 %2 mm").arg(r.width,0,'f',2).arg(r.height,0,'f',2):
             r.kind=="solid"?"未见孔口":r.kind=="wall"?"未检查":r.kind=="free"?"自由端":"待确认");
@@ -199,12 +221,20 @@ void review(QWidget *parent,const QString &folder){
             .arg(r.firstRimAt).arg(r.rim.size()).arg(r.firstGapOffset,0,'f',2);
         if(r.gapBlockedAt)diag+=QString("\n第 %1 帧拦截 B · 孔边后支撑不足").arg(r.gapBlockedAt);
         if(r.throughBlockedAt)diag+=QString("\n第 %1 帧拦截 B · 两侧光条延伸").arg(r.throughBlockedAt);
-        if(r.oneThroughAt)diag+=QString("\n第 %1 帧两侧延伸，单帧需复核").arg(r.oneThroughAt);
+        if(check.through){
+            diag+=QString("\n第 %1 至 %2 帧 · 连续 %3 个双侧折点\n沿缝相对交点 %4 至 %5 mm")
+                .arg(check.first).arg(check.through).arg(check.observations)
+                .arg(check.firstMm,0,'f',2).arg(check.throughMm,0,'f',2);
+        }else if(check.floorAt){
+            diag+=QString("\n第 %1 帧起底板单侧延伸 %2 帧\n请排查后方孔口、反光或视场裁切。")
+                .arg(check.floorAt).arg(check.floorFrames);
+        }else if(r.oneThroughAt)diag+=QString("\n第 %1 帧两侧延伸，单帧需复核").arg(r.oneThroughAt);
         if(r.wall)diag+=QString("\n端板沿缝拟合 RMS %1 mm").arg(r.rms,0,'f',3);
         if(r.estimated)diag+=QString("\n其中 %1 帧按收帧时刻估算").arg(r.estimated);
         if(n&&!scan.frames[n-1].issue.isEmpty())diag+="\n当前帧 · "+scan.frames[n-1].issue;
         if(r.end&&scan.truth)diag+=QString("\n与模拟真值相差 %1 mm").arg(cv::norm(*r.end-*scan.truth),0,'f',3);
-        if(r.evidenceCount)diag+=QString("\n播放第 %1 帧 · 左图为历史判定依据").arg(scan.frames[n-1].index);
+        if(check.through)diag+=QString("\n复核依据截至第 %1 帧").arg(check.through);
+        else if(r.evidenceCount)diag+=QString("\n播放第 %1 帧 · 左图为历史判定依据").arg(scan.frames[n-1].index);
         stats.setText(diag);
     };
     auto display=[&](Scan input){
@@ -222,6 +252,10 @@ void review(QWidget *parent,const QString &folder){
             int initial=slider.maximum();
             if(scan.reviewIndex>0)for(int i=0;i<slider.maximum();++i)
                 if(scan.frames[i].index==scan.reviewIndex){initial=i+1;break;}
+            if(initial&&initial<slider.maximum()&&scan.mode==SeamLine){
+                auto check=reviewContinuation(scan,analyze(scan),scan.frames.back().index);
+                if(check.through)initial=check.shown;
+            }
             slider.setValue(initial);
         }
         play.setEnabled(valid);slider.setEnabled(valid);save.setEnabled(valid);
@@ -234,6 +268,13 @@ void review(QWidget *parent,const QString &folder){
         step.setEnabled(!conflict);
         bool hole=model.currentIndex()==1||model.currentIndex()==2;
         width.setEnabled(hole);height.setEnabled(hole);
+        if(model.currentIndex()>=8){
+            display(simulateContinuation(model.currentIndex()==8,noise.isChecked()));
+            notice.setText(model.currentIndex()==8?
+                "合成反例 · 固定步距 1 mm。点「原判定帧」与「复核后续」对照，橙叉为原先的几何交点。":
+                "合成反例 · 固定步距 0.5 mm。只有底板延伸时仍可能存在后方端板，请复核孔口和视场。");
+            return;
+        }
         if(conflict){
             display(simulateConflict(model.currentIndex()==7,noise.isChecked()));
             notice.setText("固定合成反例 · 忽略灰色参数。证据冲突时应拦截 B，不强判 A。仅供离线复核，不发送。");
@@ -255,6 +296,15 @@ void review(QWidget *parent,const QString &folder){
     });
     QObject::connect(&slider,&QSlider::valueChanged,&dialog,refresh);
     QObject::connect(&slider,&QSlider::sliderPressed,&dialog,pause);
+    QObject::connect(&compare,&QPushButton::clicked,&dialog,[&]{
+        pause();
+        const int index=view.result.confirmationIndex;
+        if(view.count<1||index<=0)return;
+        if(scan.frames[view.count-1].index==index){slider.setValue(slider.maximum());return;}
+        auto it=std::lower_bound(scan.frames.begin(),scan.frames.end(),index,
+                                 [](const Slice &s,int k){return s.index<k;});
+        if(it!=scan.frames.end()&&it->index==index)slider.setValue(int(it-scan.frames.begin())+1);
+    });
     QObject::connect(&mode,&QComboBox::currentIndexChanged,&dialog,refresh);
     QObject::connect(&model,&QComboBox::currentIndexChanged,&dialog,generate);
     for(auto w:{&width,&height,&step})QObject::connect(w,&QDoubleSpinBox::valueChanged,&dialog,generate);
@@ -279,7 +329,7 @@ void review(QWidget *parent,const QString &folder){
         if(view.count<1)return;
         auto name=QFileDialog::getSaveFileName(&dialog,"导出本帧分析",scan.demo?"模拟终点.json":"墙角复核.json","JSON (*.json)");
         if(name.isEmpty())return;
-        auto data=QJsonDocument(report(scan,view.result,scan.frames[view.count-1].index)).toJson();
+        auto data=QJsonDocument(reviewReport(scan,scan.frames[view.count-1].index)).toJson();
         QSaveFile file(name);
         if(!file.open(QIODevice::WriteOnly)||file.write(data)!=data.size()||!file.commit())
             QMessageBox::warning(&dialog,"导出失败","请检查目标目录。");

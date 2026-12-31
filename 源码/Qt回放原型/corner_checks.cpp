@@ -143,6 +143,70 @@ void checkCorners(){
     auto a=analyze(holeScan);
     check(a.end&&a.kind=="side_hole"&&a.firstRimAt>a.lastIndex&&a.firstRimAt<a.confirmationIndex&&
           report(holeScan,a,a.confirmationIndex)["a_first_rim_index"].toInt()==a.firstRimAt,"A evidence");
+    for(bool noise:{false,true}){
+        auto s=simulateContinuation(true,noise);
+        const auto r=analyze(s);
+        check(r.end&&r.kind=="line_corner"&&r.confirmationIndex==36,"first geometric crossing");
+        auto checkAt=[&](const Scan &test,int n){
+            auto before=analyze(test,n);
+            return reviewContinuation(test,before,test.frames[n-1].index);
+        };
+        auto later=checkAt(s,38);
+        check(!checkAt(s,35).through&&!checkAt(s,36).through&&!checkAt(s,37).through&&later.through==38&&
+              later.first==36&&later.observations==3&&later.firstMm<0&&later.throughMm>.65,"causal crossing review");
+        auto exported=reviewReport(s,38),old=report(s,r,38);
+        check(exported["status"]=="b_continuation_conflict"&&exported["candidate_mm"].toArray().isEmpty()&&
+            exported["confirmation_index"].isNull()&&exported["b_original_index"].toInt()==36&&
+            old["candidate_mm"].toArray().size()==3&&exported["b_original_geometry_mm"]==old["candidate_mm"]&&
+            reviewReport(s,35)["candidate_mm"].toArray().isEmpty()&&reviewReport(s,37)==report(s,r,37)&&
+            !exported["motion_control"].toBool()&&exported["analysis_only"].toBool(),
+            "isolate only in the reviewed interval");
+        auto stopped=s;stopped.frames.resize(38);
+        for(int mode=0;mode<7;++mode){
+            auto broken=stopped;auto &next=broken.frames[36];
+            if(mode==0)next.issue="missing pose";
+            if(mode==1)next.id+=9;
+            if(mode==2)next.points.clear();
+            if(mode==3)next.points={*r.end+r.along};
+            if(mode==4)next.points=broken.frames[35].points;
+            if(mode==5)for(auto &p:next.points)p+=r.lateral*2.;
+            if(mode==6)for(auto &p:next.points)p+=r.along*4.;
+            check(!checkAt(broken,38).through,"no bridging, extrapolation, reversal or duplicate evidence");
+        }
+        // A stationary pair of rays with only the brightest near-root samples
+        // shifted along the seam must not count as further travel.
+        auto jitter=stopped;
+        jitter.frames[36].points=jitter.frames[37].points;
+        for(auto &p:jitter.frames[36].points){
+            if(cv::norm((p-*r.end).cross(r.along))<.38)p-=.25*r.along;
+        }
+        check(!checkAt(jitter,38).through,"moving spot without movement of either fitted intercept");
+        auto offset=stopped;
+        for(auto &f:offset.frames){f.index+=900;f.id+=65535-36;if(f.id>65535)f.id-=65535;}
+        auto moved=analyze(offset);auto wrap=reviewContinuation(offset,moved,938);
+        check(!reviewContinuation(offset,moved,937).through&&wrap.through==938&&wrap.shown==38,
+              "review frame numbers and camera counter rollover");
+        offset.reviewIndex=936;
+        for(int i=0;i<170;++i){
+            Slice f;f.index=939+i;f.id=3+i;f.issue="missing pose";offset.frames.push_back(f);
+        }
+        auto frozen=analyze(offset);
+        check(frozen.evidenceCount==36&&frozen.confirmationIndex==936&&
+              reviewContinuation(offset,frozen,1108).through==938,"review historical candidate and later evidence");
+        auto floor=simulateContinuation(false,noise);
+        auto original=analyze(floor);
+        auto warn=reviewContinuation(floor,original,floor.frames.back().index);
+        auto flagged=reviewReport(floor,floor.frames.back().index);
+        check(original.end&&warn.floorAt&&warn.floorFrames>0&&!warn.through&&
+            flagged["b_needs_review"].toBool()&&flagged["candidate_mm"].toArray().size()==3&&
+            flagged["status"]=="line_corner","single extension is ambiguous");
+        for(auto shape:{Plain,EndHole,SideHole}){
+            auto control=simulate(shape,10,5,.5,noise);control.mode=SeamLine;
+            auto g=analyze(control);auto through=control.frames.back().index;
+            check(g.end&&reviewReport(control,through)==report(control,g,through),"preserve normal A/B evidence");
+        }
+    }
+    out<<"T offline review passed: causal post-contact evidence, rollover, gaps, retained candidate"<<Qt::endl;
     out<<"T seam conflict, recovery and A evidence checks passed"<<Qt::endl;
     for(auto shape:{Plain,SideHole,EndHole,Open,Blind,Incomplete}){
         Scan s=simulate(shape);Result r=analyze(s);

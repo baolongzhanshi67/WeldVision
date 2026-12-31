@@ -47,8 +47,18 @@ Mode selectMode(int selection,const QJsonObject &seam);
 std::vector<cv::Point2d> ridges(const cv::Mat &gray,const weld::FitOptions &roi);
 Scan simulate(Shape shape,double width=10,double height=5,double step=.5,bool disturbed=true);
 Scan simulateConflict(bool continuing,bool disturbed);
+Scan simulateContinuation(bool both,bool disturbed);
 Result analyze(const Scan &scan,int through=-1);
 Result analyzeSeamLine(const Scan &scan,int begin,int end);
+// Independent offline consistency check. It never changes the chronological
+// measurement or the original decision, and never supplies a motion point.
+struct Continuation {
+    int shown=0,floorAt=0,floorFrames=0,first=0,through=0,observations=0;
+    double firstMm=0,throughMm=0;
+    std::optional<P> start,finish;
+};
+Continuation reviewContinuation(const Scan &scan,const Result &r,int throughIndex);
+QJsonObject reviewReport(const Scan &scan,int throughIndex);
 QString xyz(const std::optional<P> &p);
 QJsonObject report(const Scan &scan,const Result &r,int through);
 Scan recorded(const QString &folder);
